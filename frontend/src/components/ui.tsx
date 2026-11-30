@@ -702,7 +702,7 @@ export function FieldSelect({
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
           className={cn(
-            'w-full cursor-pointer appearance-none rounded-lg border border-zinc-200/90 bg-white pl-2.5 pr-8 text-[12.5px] text-zinc-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100 dark:focus:border-blue-500/80 dark:focus:ring-blue-500/20',
+            'w-full cursor-pointer appearance-none truncate whitespace-nowrap rounded-lg border border-zinc-200/90 bg-white pl-2.5 pr-8 text-[12.5px] text-zinc-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100 dark:focus:border-blue-500/80 dark:focus:ring-blue-500/20',
             size === 'md' ? 'h-9' : 'h-8',
           )}
         >

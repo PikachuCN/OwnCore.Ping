@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   FileBarChart2,
+  LayoutGrid,
+  List,
   Radio,
   Search,
   Server,
@@ -63,6 +65,10 @@ interface MonitorViewProps {
   ) => void
 }
 
+type MonitorDisplayMode = 'list' | 'card'
+
+const MONITOR_DISPLAY_STORAGE_KEY = 'owncore-ping-monitor-display'
+
 export function MonitorView({
   probeId,
   theme,
@@ -76,6 +82,19 @@ export function MonitorView({
   const [data, setData] = useState<DashboardMonitorResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [tableSearch, setTableSearch] = useState('')
+  const [displayMode, setDisplayMode] = useState<MonitorDisplayMode>(() => {
+    if (typeof window === 'undefined') return 'list'
+    return window.localStorage.getItem(MONITOR_DISPLAY_STORAGE_KEY) === 'card'
+      ? 'card'
+      : 'list'
+  })
+
+  const handleChangeDisplayMode = (next: MonitorDisplayMode) => {
+    setDisplayMode(next)
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(MONITOR_DISPLAY_STORAGE_KEY, next)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -180,7 +199,7 @@ export function MonitorView({
   const alerts = data.recentAlerts ?? []
 
   return (
-    <div className="page-enter flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+    <div className="page-enter flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 lg:overflow-hidden lg:pr-0">
       {/* Row 1: Read-Only Live Policy Strip */}
       <SurfaceCard
         padding="sm"
@@ -188,7 +207,7 @@ export function MonitorView({
         className="shrink-0"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div className="flex min-w-[240px] flex-1 items-center gap-3">
             <div
               className={cn(
                 'relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border',
@@ -202,7 +221,7 @@ export function MonitorView({
               )}
               <Radio className="h-4 w-4" strokeWidth={1.75} />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[13px] font-semibold text-zinc-950 dark:text-zinc-50">
                   {data.monitoringEnabled
@@ -227,13 +246,13 @@ export function MonitorView({
                   并发 {data.policy.concurrency} · 超时 {data.policy.timeoutSec}s
                 </Badge>
               </div>
-              <p className="mt-0.5 truncate text-[11.5px] text-zinc-600 dark:text-zinc-400">
+              <p className="mt-0.5 text-[11.5px] text-zinc-600 sm:truncate dark:text-zinc-400">
                 探测启停与采样策略由管理后台统一调度下发至主控与全部远端探针；公开监控页仅展示只读实时遥测。
               </p>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <SegmentedControl<TimeRange>
               size="xs"
               value={range}
@@ -329,10 +348,10 @@ export function MonitorView({
       </div>
 
       {/* Row 3: ComposedChart (8 cols) + Alert Event Feed (4 cols) */}
-      <div className="grid min-h-[210px] flex-[0.95] basis-0 grid-cols-1 gap-2.5 lg:grid-cols-12">
+      <div className="grid shrink-0 grid-cols-1 gap-2.5 lg:min-h-[210px] lg:flex-[0.95] lg:shrink lg:basis-0 lg:grid-cols-12">
         <SurfaceCard
           padding="none"
-          className="flex min-h-0 flex-col overflow-hidden lg:col-span-8"
+          className="flex h-[240px] min-h-0 flex-col overflow-hidden lg:col-span-8 lg:h-auto"
         >
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 bg-[#F4F4F6]/85 px-3.5 py-2 dark:border-white/[0.07] dark:bg-[#141418]">
             <div className="flex min-w-0 items-center gap-2">
@@ -501,7 +520,7 @@ export function MonitorView({
         {/* Recent Anomaly & Alert Event Feed */}
         <SurfaceCard
           padding="none"
-          className="flex min-h-0 flex-col overflow-hidden lg:col-span-4"
+          className="flex max-h-[220px] min-h-0 flex-col overflow-hidden lg:col-span-4 lg:max-h-none"
         >
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-200/80 bg-[#F4F4F6]/85 px-3 py-2 dark:border-white/[0.07] dark:bg-[#141418]">
             <div className="flex items-center gap-1.5">
@@ -570,10 +589,10 @@ export function MonitorView({
         </SurfaceCard>
       </div>
 
-      {/* Row 4: Live Server Table with Sparklines */}
+      {/* Row 4: Live Server List / Card View with Sparklines */}
       <SurfaceCard
         padding="none"
-        className="flex min-h-[195px] flex-[1.05] basis-0 flex-col overflow-hidden"
+        className="flex shrink-0 flex-col overflow-hidden lg:min-h-[195px] lg:flex-[1.05] lg:shrink lg:basis-0"
       >
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-3 py-2 dark:border-white/[0.07]">
           <div className="flex items-center gap-2">
@@ -581,177 +600,412 @@ export function MonitorView({
               各服务器实时监测指标 ({filteredServers.length})
             </span>
             <span className="hidden text-[11px] text-zinc-400 sm:inline dark:text-zinc-500">
-              点击任意行切换上方延迟与丢包曲线
+              点击任意服务器切换上方延迟与丢包曲线
             </span>
           </div>
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
-            <input
-              type="text"
-              value={tableSearch}
-              onChange={(e) => setTableSearch(e.target.value)}
-              placeholder="过滤服务器、地区、线路..."
-              className="h-7 w-44 rounded-lg border border-zinc-200/90 bg-white pl-7 pr-2 text-[11.5px] text-zinc-900 outline-none focus:border-blue-500 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100"
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
+              <input
+                type="text"
+                value={tableSearch}
+                onChange={(e) => setTableSearch(e.target.value)}
+                placeholder="过滤服务器、地区、线路..."
+                className="h-7 w-44 rounded-lg border border-zinc-200/90 bg-white pl-7 pr-2 text-[11.5px] text-zinc-900 outline-none focus:border-blue-500 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100"
+              />
+            </div>
+            <SegmentedControl<MonitorDisplayMode>
+              size="xs"
+              value={displayMode}
+              onChange={handleChangeDisplayMode}
+              options={[
+                {
+                  value: 'list',
+                  label: '列表',
+                  icon: <List className="h-3 w-3" />,
+                  hint: '高密度数据表格视图',
+                },
+                {
+                  value: 'card',
+                  label: '卡片',
+                  icon: <LayoutGrid className="h-3 w-3" />,
+                  hint: '网格卡片概览视图',
+                },
+              ]}
             />
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-auto">
-          <table className="w-full min-w-[920px] border-collapse text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-[#F4F4F6]/95 backdrop-blur-sm dark:bg-[#141418]/95">
-              <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
-                <th className="w-[210px] px-3 py-2">服务器 / IP</th>
-                <th className="w-[74px] px-2 py-2">地区</th>
-                <th className="w-[96px] px-2 py-2">稳定性评分</th>
-                <th className="w-[88px] px-2 py-2">24h 可用率</th>
-                <th className="w-[84px] px-2 py-2">TCPing</th>
-                <th className="w-[84px] px-2 py-2">ICMP</th>
-                <th className="w-[58px] px-2 py-2">抖动</th>
-                <th className="w-[68px] px-2 py-2">丢包率</th>
-                <th className="w-[90px] px-2 py-2">趋势</th>
-                <th className="min-w-[155px] px-2.5 py-2">路由与骨干</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.05]">
-              {filteredServers.map((s) => {
-                const gMeta = getStabilityGradeMeta(s.stabilityGrade)
-                const active = focusedServerId === s.server.id
-                const pathZh = formatCountryPathZh(s.countryPath)
-                const sparkPoints = (s.sparkline ?? []).map((ms) => ({
-                  avgMs: ms,
-                  reachable: ms > 0,
-                }))
-                return (
-                  <tr
-                    key={s.server.id}
-                    onClick={() =>
-                      setFocusedServerId((cur) =>
-                        cur === s.server.id ? '' : s.server.id,
-                      )
-                    }
-                    className={cn(
-                      'cursor-pointer transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.03]',
-                      active &&
-                        'bg-blue-500/[0.07] shadow-[inset_3px_0_0_#3b82f6] dark:bg-blue-500/[0.11]',
-                    )}
-                  >
-                    <td className="px-3 py-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={cn(
-                            'h-2 w-2 shrink-0 rounded-full',
-                            s.reachable ? 'bg-emerald-500' : 'bg-rose-500',
-                          )}
+        {displayMode === 'list' ? (
+          <div className="min-h-0 flex-1 overflow-auto">
+            <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-[#F4F4F6]/95 backdrop-blur-sm dark:bg-[#141418]/95">
+                <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
+                  <th className="w-[210px] px-3 py-2">服务器 / IP</th>
+                  <th className="w-[74px] px-2 py-2">地区</th>
+                  <th className="w-[96px] px-2 py-2">稳定性评分</th>
+                  <th className="w-[88px] px-2 py-2">24h 可用率</th>
+                  <th className="w-[84px] px-2 py-2">TCPing</th>
+                  <th className="w-[84px] px-2 py-2">ICMP</th>
+                  <th className="w-[58px] px-2 py-2">抖动</th>
+                  <th className="w-[68px] px-2 py-2">丢包率</th>
+                  <th className="w-[90px] px-2 py-2">趋势</th>
+                  <th className="min-w-[155px] px-2.5 py-2">路由与骨干</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.05]">
+                {filteredServers.map((s) => {
+                  const gMeta = getStabilityGradeMeta(s.stabilityGrade)
+                  const active = focusedServerId === s.server.id
+                  const pathZh = formatCountryPathZh(s.countryPath)
+                  const sparkPoints = (s.sparkline ?? []).map((ms) => ({
+                    avgMs: ms,
+                    reachable: ms > 0,
+                  }))
+                  return (
+                    <tr
+                      key={s.server.id}
+                      onClick={() =>
+                        setFocusedServerId((cur) =>
+                          cur === s.server.id ? '' : s.server.id,
+                        )
+                      }
+                      className={cn(
+                        'cursor-pointer transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.03]',
+                        active &&
+                          'bg-blue-500/[0.07] shadow-[inset_3px_0_0_#3b82f6] dark:bg-blue-500/[0.11]',
+                      )}
+                    >
+                      <td className="px-3 py-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              'h-2 w-2 shrink-0 rounded-full',
+                              s.reachable ? 'bg-emerald-500' : 'bg-rose-500',
+                            )}
+                          />
+                          <span className="max-w-[175px] truncate font-medium text-zinc-900 dark:text-zinc-100">
+                            {s.server.name}
+                          </span>
+                        </div>
+                        <div className="truncate pl-3.5 font-mono-code text-[10px] text-zinc-400 dark:text-zinc-500">
+                          {maskHost(s.server.host)}
+                          {s.resolvedIp
+                            ? ` · ${maskIpPort(s.resolvedIp, s.server.tcpPort)}`
+                            : ''}
+                        </div>
+                      </td>
+                      <td className="px-2 py-1.5">
+                        <CountryBadge
+                          code={s.entryCountry}
+                          fallbackName={s.entryCountryName}
+                          labelMode="zh"
+                          size="xs"
                         />
-                        <span className="max-w-[175px] truncate font-medium text-zinc-900 dark:text-zinc-100">
-                          {s.server.name}
-                        </span>
-                      </div>
-                      <div className="truncate pl-3.5 font-mono-code text-[10px] text-zinc-400 dark:text-zinc-500">
-                        {maskHost(s.server.host)}
-                        {s.resolvedIp
-                          ? ` · ${maskIpPort(s.resolvedIp, s.server.tcpPort)}`
-                          : ''}
-                      </div>
-                    </td>
-                    <td className="px-2 py-1.5">
-                      <CountryBadge
-                        code={s.entryCountry}
-                        fallbackName={s.entryCountryName}
-                        labelMode="zh"
-                        size="xs"
-                      />
-                    </td>
-                    <td className="num-tabular px-2 py-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={cn(
-                            'font-mono-code text-[12px] font-semibold',
-                            gMeta.textClass,
-                          )}
-                        >
-                          {s.stabilityScore.toFixed(1)}
-                        </span>
-                        <Badge tone={gMeta.badgeTone} size="xs">
-                          {gMeta.short}
-                        </Badge>
-                      </div>
-                    </td>
-                    <td className="num-tabular px-2 py-1.5">
-                      <span
-                        className={cn(
-                          'font-semibold',
-                          getUptimeColorClass(s.uptimePct24h),
-                        )}
-                      >
-                        {s.uptimePct24h.toFixed(2)}%
-                      </span>
-                    </td>
-                    <td className="num-tabular px-2 py-1.5">
-                      {s.reachable ? (
+                      </td>
+                      <td className="num-tabular px-2 py-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              'font-mono-code text-[12px] font-semibold',
+                              gMeta.textClass,
+                            )}
+                          >
+                            {s.stabilityScore.toFixed(1)}
+                          </span>
+                          <Badge tone={gMeta.badgeTone} size="xs">
+                            {gMeta.short}
+                          </Badge>
+                        </div>
+                      </td>
+                      <td className="num-tabular px-2 py-1.5">
                         <span
                           className={cn(
                             'font-semibold',
-                            getLatencyColorClass(s.tcpAvgMs || s.effectiveMs),
+                            getUptimeColorClass(s.uptimePct24h),
                           )}
                         >
-                          {formatMs(s.tcpAvgMs || s.effectiveMs, 1)}
+                          {s.uptimePct24h.toFixed(2)}%
                         </span>
-                      ) : (
-                        <Badge tone="rose" size="xs">
-                          超时
-                        </Badge>
-                      )}
-                    </td>
-                    <td className="num-tabular px-2 py-1.5">
-                      <span className={getLatencyColorClass(s.icmpAvgMs)}>
-                        {formatMs(s.icmpAvgMs, 1)}
-                      </span>
-                    </td>
-                    <td className="num-tabular px-2 py-1.5 text-zinc-600 dark:text-zinc-300">
-                      {s.effectiveJitterMs.toFixed(1)}ms
-                    </td>
-                    <td className="num-tabular px-2 py-1.5">
-                      <span
-                        className={cn(
-                          'font-semibold',
-                          getLossColorClass(s.effectiveLossPct),
-                        )}
-                      >
-                        {s.effectiveLossPct.toFixed(1)}%
-                      </span>
-                    </td>
-                    <td className="px-2 py-1.5">
-                      <StabilitySparkline
-                        points={sparkPoints}
-                        grade={s.stabilityGrade}
-                      />
-                    </td>
-                    <td className="px-2.5 py-1.5">
-                      <div className="flex flex-wrap items-center gap-1">
-                        {s.isDetour && (
-                          <Badge tone="amber" size="xs">
-                            绕路
-                          </Badge>
-                        )}
-                        {s.primaryCarrier && (
-                          <Badge tone="neutral" size="xs">
-                            {s.primaryCarrier}
-                          </Badge>
-                        )}
-                        {pathZh && (
-                          <span className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                            {pathZh}
+                      </td>
+                      <td className="num-tabular px-2 py-1.5">
+                        {s.reachable ? (
+                          <span
+                            className={cn(
+                              'font-semibold',
+                              getLatencyColorClass(s.tcpAvgMs || s.effectiveMs),
+                            )}
+                          >
+                            {formatMs(s.tcpAvgMs || s.effectiveMs, 1)}
                           </span>
+                        ) : (
+                          <Badge tone="rose" size="xs">
+                            超时
+                          </Badge>
                         )}
+                      </td>
+                      <td className="num-tabular px-2 py-1.5">
+                        <span className={getLatencyColorClass(s.icmpAvgMs)}>
+                          {formatMs(s.icmpAvgMs, 1)}
+                        </span>
+                      </td>
+                      <td className="num-tabular px-2 py-1.5 text-zinc-600 dark:text-zinc-300">
+                        {s.effectiveJitterMs.toFixed(1)}ms
+                      </td>
+                      <td className="num-tabular px-2 py-1.5">
+                        <span
+                          className={cn(
+                            'font-semibold',
+                            getLossColorClass(s.effectiveLossPct),
+                          )}
+                        >
+                          {s.effectiveLossPct.toFixed(1)}%
+                        </span>
+                      </td>
+                      <td className="px-2 py-1.5">
+                        <StabilitySparkline
+                          points={sparkPoints}
+                          grade={s.stabilityGrade}
+                        />
+                      </td>
+                      <td className="px-2.5 py-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {s.isDetour && (
+                            <Badge tone="amber" size="xs">
+                              绕路
+                            </Badge>
+                          )}
+                          {s.primaryCarrier && (
+                            <Badge tone="neutral" size="xs">
+                              {s.primaryCarrier}
+                            </Badge>
+                          )}
+                          {pathZh && (
+                            <span className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                              {pathZh}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+
+            {filteredServers.length === 0 && (
+              <div className="py-10 text-center text-xs text-zinc-400 dark:text-zinc-500">
+                当前过滤条件下没有匹配的服务器
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="min-h-0 flex-1 overflow-y-auto bg-[#FBFBFD]/70 p-3 dark:bg-[#0C0C0F]/60">
+            {filteredServers.length === 0 ? (
+              <div className="flex h-full min-h-[120px] items-center justify-center text-xs text-zinc-400 dark:text-zinc-500">
+                当前过滤条件下没有匹配的服务器
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+                {filteredServers.map((s, idx) => {
+                  const gMeta = getStabilityGradeMeta(s.stabilityGrade)
+                  const active = focusedServerId === s.server.id
+                  const pathZh = formatCountryPathZh(s.countryPath)
+                  const sparkPoints = (s.sparkline ?? []).map((ms) => ({
+                    avgMs: ms,
+                    reachable: ms > 0,
+                  }))
+                  return (
+                    <div
+                      key={s.server.id}
+                      role="button"
+                      tabIndex={0}
+                      style={
+                        {
+                          '--stagger-index': Math.min(idx, 12),
+                        } as CSSProperties
+                      }
+                      onClick={() =>
+                        setFocusedServerId((cur) =>
+                          cur === s.server.id ? '' : s.server.id,
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          setFocusedServerId((cur) =>
+                            cur === s.server.id ? '' : s.server.id,
+                          )
+                        }
+                      }}
+                      className={cn(
+                        'stagger-item card-interactive flex cursor-pointer flex-col gap-2.5 rounded-xl border p-3 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/35 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]',
+                        active
+                          ? 'border-blue-500/55 bg-blue-500/[0.05] ring-1 ring-blue-500/25 dark:border-blue-500/50 dark:bg-blue-500/[0.09]'
+                          : 'border-zinc-200/90 bg-white dark:border-white/[0.08] dark:bg-[#141418]',
+                      )}
+                    >
+                      {/* Card Header */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                'h-2 w-2 shrink-0 rounded-full',
+                                s.reachable ? 'bg-emerald-500' : 'bg-rose-500',
+                              )}
+                            />
+                            <h3 className="truncate text-[12.5px] font-semibold text-zinc-950 dark:text-zinc-50">
+                              {s.server.name}
+                            </h3>
+                            {active && (
+                              <Badge tone="accent" size="xs">
+                                曲线聚焦
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                            <CountryBadge
+                              code={s.entryCountry}
+                              fallbackName={s.entryCountryName}
+                              labelMode="zh"
+                              size="xs"
+                            />
+                            <span className="truncate font-mono-code text-[10px]">
+                              {maskHost(s.server.host)}
+                              {s.resolvedIp
+                                ? ` · ${maskIpPort(s.resolvedIp, s.server.tcpPort)}`
+                                : ''}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="num-tabular flex shrink-0 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              'font-mono-code text-[13px] font-semibold',
+                              gMeta.textClass,
+                            )}
+                          >
+                            {s.stabilityScore.toFixed(1)}
+                          </span>
+                          <Badge tone={gMeta.badgeTone} size="xs">
+                            {gMeta.short}
+                          </Badge>
+                        </div>
                       </div>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+
+                      {/* 4-Column Metrics Inset Grid */}
+                      <div className="num-tabular grid grid-cols-2 gap-x-2.5 gap-y-2 rounded-lg border border-zinc-200/75 bg-[#F4F4F6]/70 px-2.5 py-2 sm:grid-cols-4 dark:border-white/[0.06] dark:bg-[#18181C]/85">
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                            TCPing
+                          </div>
+                          <div className="mt-0.5 truncate">
+                            {s.reachable ? (
+                              <span
+                                className={cn(
+                                  'font-mono-code text-[11.5px] font-semibold',
+                                  getLatencyColorClass(s.tcpAvgMs || s.effectiveMs),
+                                )}
+                              >
+                                {formatMs(s.tcpAvgMs || s.effectiveMs, 1)}
+                              </span>
+                            ) : (
+                              <Badge tone="rose" size="xs">
+                                超时
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                            ICMP
+                          </div>
+                          <div
+                            className={cn(
+                              'mt-0.5 truncate font-mono-code text-[11.5px] font-medium',
+                              getLatencyColorClass(s.icmpAvgMs),
+                            )}
+                          >
+                            {formatMs(s.icmpAvgMs, 1)}
+                          </div>
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                            丢包 / 抖动
+                          </div>
+                          <div className="mt-0.5 flex items-baseline gap-1 truncate font-mono-code text-[11.5px]">
+                            <span
+                              className={cn(
+                                'font-semibold',
+                                getLossColorClass(s.effectiveLossPct),
+                              )}
+                            >
+                              {s.effectiveLossPct.toFixed(1)}%
+                            </span>
+                            <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                              {s.effectiveJitterMs.toFixed(1)}ms
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="min-w-0 sm:text-right">
+                          <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                            24h 可用
+                          </div>
+                          <div
+                            className={cn(
+                              'mt-0.5 truncate font-mono-code text-[11.5px] font-semibold',
+                              getUptimeColorClass(s.uptimePct24h),
+                            )}
+                          >
+                            {s.uptimePct24h.toFixed(2)}%
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Card Footer: Route & Carrier + Sparkline */}
+                      <div className="mt-auto flex items-center justify-between gap-2 border-t border-zinc-200/70 pt-2 dark:border-white/[0.06]">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+                          {s.isDetour && (
+                            <Badge tone="amber" size="xs">
+                              绕路
+                            </Badge>
+                          )}
+                          {s.primaryCarrier && (
+                            <Badge tone="neutral" size="xs">
+                              {s.primaryCarrier}
+                            </Badge>
+                          )}
+                          {pathZh ? (
+                            <span className="truncate text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                              {pathZh}
+                            </span>
+                          ) : !s.primaryCarrier && !s.isDetour ? (
+                            <span className="text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                              暂无路由记录
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="shrink-0">
+                          <StabilitySparkline
+                            points={sparkPoints}
+                            grade={s.stabilityGrade}
+                            width={76}
+                            height={22}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </SurfaceCard>
     </div>
   )

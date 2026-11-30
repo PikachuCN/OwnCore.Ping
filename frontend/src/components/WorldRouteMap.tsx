@@ -893,7 +893,7 @@ export function WorldRouteMap({
               type="button"
               onClick={onToggleFullscreen}
               title={isFullscreen ? '退出全屏' : '全屏查看拓扑地图'}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2 py-1 text-[10.5px] font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:text-white"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-zinc-200/90 bg-white px-2 py-1 text-[10.5px] font-medium text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
               {isFullscreen ? (
                 <>
