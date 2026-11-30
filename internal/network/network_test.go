@@ -1,0 +1,374 @@
+package network
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"owncore.ping/internal/model"
+)
+
+type stubGeoResolver struct {
+	byIP map[string]model.GeoInfo
+}
+
+func (s *stubGeoResolver) LookupIP(ip string) model.GeoInfo {
+	if info, ok := s.byIP[ip]; ok {
+		return info
+	}
+	return model.GeoInfo{IP: ip, IsPrivate: isPrivateIP(ip)}
+}
+
+func (s *stubGeoResolver) IdentifyCarrier(ip string, asn uint, _ string) string {
+	if info, ok := s.byIP[ip]; ok && info.CarrierTag != "" {
+		return info.CarrierTag
+	}
+	switch asn {
+	case 4809:
+		return "CN2 GIA"
+	case 9929:
+		return "联通 9929"
+	case 58807:
+		return "移动 CMIN2"
+	case 4134:
+		return "电信 163"
+	case 2497:
+		return "IIJ"
+	default:
+		return ""
+	}
+}
+
+func TestExtractCountryPathAndCarriers(t *testing.T) {
+	hops := []model.RouteHop{
+		{TTL: 1, IP: "192.168.1.1", IsPrivate: true, CountryCode: "CN", CarrierTag: "LAN"},
+		{TTL: 2, IP: "202.97.33.1", CountryCode: "cn", CarrierTag: "电信 163"},
+		{TTL: 3, IP: "59.43.130.1", CountryCode: "CN", CarrierTag: "CN2 GIA"},
+		{TTL: 4, Timeout: true},
+		{TTL: 5, IP: "203.119.1.1", CountryCode: "HK", CarrierTag: "PCCW"},
+		{TTL: 6, IP: "203.119.2.1", CountryCode: "HK"},
+		{TTL: 7, IP: "210.130.1.1", CountryCode: "JP", CarrierTag: "IIJ"},
+	}
+
+	gotPath := ExtractCountryPath(hops)
+	wantPath := []string{"CN", "HK", "JP"}
+	if !reflect.DeepEqual(gotPath, wantPath) {
+		t.Fatalf("ExtractCountryPath() = %v, want %v", gotPath, wantPath)
+	}
+
+	tags, primary := ExtractCarriers(hops)
+	wantTags := []string{"电信 163", "CN2 GIA", "PCCW", "IIJ"}
+	if !reflect.DeepEqual(tags, wantTags) {
+		t.Fatalf("ExtractCarriers tags = %v, want %v", tags, wantTags)
+	}
+	if primary != "CN2 GIA" {
+		t.Fatalf("ExtractCarriers primary = %q, want CN2 GIA", primary)
+	}
+
+	sig := PathSignature(gotPath, primary)
+	if sig != "CN->HK->JP|CN2 GIA" {
+		t.Fatalf("PathSignature = %q, want %q", sig, "CN->HK->JP|CN2 GIA")
+	}
+}
+
+func TestDetectDetourOriginAware(t *testing.T) {
+	tests := []struct {
+		name       string
+		origin     string
+		path       []string
+		target     string
+		wantDetour bool
+	}{
+		{"direct CN->HK->JP", "CN", []string{"CN", "HK", "JP"}, "JP", false},
+		{"direct CN->JP->US", "CN", []string{"CN", "JP", "US"}, "US", false},
+		{"detour CN->US->JP", "CN", []string{"CN", "US", "JP"}, "JP", true},
+		{"detour anchored by origin CN with first public hop US->SG", "CN", []string{"US", "SG"}, "SG", true},
+		{"detour CN->DE->JP", "CN", []string{"CN", "DE", "JP"}, "JP", true},
+		{"detour CN->US->DE", "CN", []string{"CN", "US", "DE"}, "DE", true},
+		{"direct US->GB->DE from US probe", "US", []string{"US", "GB", "DE"}, "DE", false},
+		{"detour US->JP->DE from US probe", "US", []string{"US", "JP", "DE"}, "DE", true},
+		{"detour DE->US->FR intra-Europe", "DE", []string{"DE", "US", "FR"}, "FR", true},
+		{"detour US->DE->CA intra-NA", "US", []string{"US", "DE", "CA"}, "CA", true},
+		{"backtracking CN->JP->US->JP", "CN", []string{"CN", "JP", "US", "JP"}, "JP", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			detour, reason := DetectDetour(tc.origin, tc.path, tc.target)
+			if detour != tc.wantDetour {
+				t.Fatalf("DetectDetour(%q, %v, %q) = (%v, %q), want %v", tc.origin, tc.path, tc.target, detour, reason, tc.wantDetour)
+			}
+			if detour && reason == "" {
+				t.Fatalf("expected non-empty detour reason")
+			}
+		})
+	}
+}
+
+func TestEnrichTracerouteAndStabilityScore(t *testing.T) {
+	geo := &stubGeoResolver{
+		byIP: map[string]model.GeoInfo{
+			"59.43.80.1":  {IP: "59.43.80.1", CountryCode: "CN", CountryName: "中国", ASN: 4809, CarrierTag: "CN2 GIA"},
+			"154.54.1.1":  {IP: "154.54.1.1", CountryCode: "US", CountryName: "美国", ASN: 174, CarrierTag: "Cogent"},
+			"210.130.1.1": {IP: "210.130.1.1", CountryCode: "JP", CountryName: "日本", ASN: 2497, CarrierTag: "IIJ"},
+		},
+	}
+	snap := model.TracerouteSnapshot{
+		ServerID:    "srv-1",
+		ProbeNodeID: "probe-cn",
+		ResolvedIP:  "210.130.1.1",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "192.168.1.1", RTTMs: 1.0},
+			{TTL: 2, IP: "59.43.80.1", RTTMs: 18.0},
+			{TTL: 3, IP: "154.54.1.1", RTTMs: 140.0},
+			{TTL: 4, IP: "210.130.1.1", RTTMs: 185.0},
+		},
+	}
+
+	EnrichTraceroute(&snap, "CN", geo)
+
+	if snap.EntryCountry != "JP" || snap.EntryASN != 2497 {
+		t.Fatalf("unexpected entry metadata: %+v", snap)
+	}
+	if !snap.Hops[0].IsPrivate {
+		t.Fatalf("expected hop 1 to be private")
+	}
+	if !snap.IsDetour {
+		t.Fatalf("expected CN->US->JP detour to be detected")
+	}
+	if snap.PrimaryCarrier != "CN2 GIA" {
+		t.Fatalf("expected PrimaryCarrier=CN2 GIA, got %q", snap.PrimaryCarrier)
+	}
+	if snap.PathSignature != "CN->US->JP|CN2 GIA" {
+		t.Fatalf("PathSignature = %q, want CN->US->JP|CN2 GIA", snap.PathSignature)
+	}
+
+	score, grade := ComputeStabilityScore(99.8, 35, 2.0, 0, 0, 0)
+	if score < 95 || grade != model.GradeExcellent {
+		t.Fatalf("ComputeStabilityScore(excellent) = (%.1f, %s)", score, grade)
+	}
+	poorScore, poorGrade := ComputeStabilityScore(0, 0, 0, 100, 0, 0)
+	if poorScore != 0 || poorGrade != model.GradePoor {
+		t.Fatalf("ComputeStabilityScore(down) = (%.1f, %s)", poorScore, poorGrade)
+	}
+
+	sampleScore, sampleGrade := ComputeSampleScore(model.ProbeSample{
+		Reachable:         true,
+		EffectiveMs:       30,
+		EffectiveJitterMs: 1.5,
+		EffectiveLossPct:  0,
+	}, "CN2 GIA", []string{"CN2 GIA"}, false)
+	if sampleScore < 90 || sampleGrade != model.GradeExcellent {
+		t.Fatalf("ComputeSampleScore(elite) = (%.2f, %s)", sampleScore, sampleGrade)
+	}
+}
+
+func TestUnixPingAndTracerouteParsers(t *testing.T) {
+	pingOut := `PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.
+64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.4 ms
+64 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=14.6 ms
+64 bytes from 1.1.1.1: icmp_seq=3 ttl=57 time=13.0 ms
+
+--- 1.1.1.1 ping statistics ---
+4 packets transmitted, 3 received, 25% packet loss, time 3004ms`
+
+	minMs, avgMs, maxMs, jitterMs, lossPct, ok := parsePingOutput(pingOut, 4)
+	if !ok {
+		t.Fatalf("parsePingOutput failed")
+	}
+	if minMs != 12.4 || maxMs != 14.6 || lossPct != 25 || avgMs <= 0 || jitterMs <= 0 {
+		t.Fatalf("unexpected parsed ping stats: min=%.2f avg=%.2f max=%.2f jitter=%.2f loss=%.2f",
+			minMs, avgMs, maxMs, jitterMs, lossPct)
+	}
+
+	traceOut := `traceroute to 1.1.1.1 (1.1.1.1), 30 hops max, 60 byte packets
+ 1  192.168.1.1  0.500 ms  0.700 ms
+ 2  * *
+ 3  59.43.80.1  15.200 ms  16.800 ms
+ 4  1.1.1.1  32.000 ms  34.000 ms`
+
+	hops := parseTracerouteOutput(traceOut)
+	if len(hops) != 4 {
+		t.Fatalf("parsed %d hops, want 4: %+v", len(hops), hops)
+	}
+	if hops[0].IP != "192.168.1.1" || !hops[0].IsPrivate || hops[0].RTTMs != 0.6 {
+		t.Fatalf("unexpected hop 1: %+v", hops[0])
+	}
+	if !hops[1].Timeout || hops[1].TTL != 2 {
+		t.Fatalf("unexpected hop 2: %+v", hops[1])
+	}
+	if hops[2].IP != "59.43.80.1" || hops[2].RTTMs != 16 {
+		t.Fatalf("unexpected hop 3: %+v", hops[2])
+	}
+	if hops[3].IP != "1.1.1.1" || hops[3].RTTMs != 33 {
+		t.Fatalf("unexpected hop 4: %+v", hops[3])
+	}
+
+	mtrOut := `Start: 2026-11-30T10:00:00+0000
+HOST: probe-hk        Loss%   Snt   Last   Avg  Best  Wrst StDev
+  1.|-- 10.0.0.1       0.0%     2    0.4   0.5   0.4   0.6   0.1
+  2.|-- ???          100.0%     2    0.0   0.0   0.0   0.0   0.0
+  3.|-- 1.1.1.1        0.0%     2    4.2   4.5   4.2   4.8   0.3`
+	mtrHops := parseTracerouteOutput(mtrOut)
+	if len(mtrHops) != 3 || !mtrHops[1].Timeout || mtrHops[2].IP != "1.1.1.1" || mtrHops[2].RTTMs != 4.5 {
+		t.Fatalf("unexpected mtr parsed hops: %+v", mtrHops)
+	}
+}
+
+func TestMeasureDNSLiteralTCPingAndHTTPProbe(t *testing.T) {
+	ctx := context.Background()
+
+	ip, dnsMs, err := MeasureDNS(ctx, "127.0.0.1", time.Second)
+	if err != nil || ip != "127.0.0.1" || dnsMs != 0 {
+		t.Fatalf("MeasureDNS(127.0.0.1) = (%q, %.2f, %v)", ip, dnsMs, err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("loopback tcp listen blocked in sandbox: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	if probeConn, dErr := net.DialTimeout("tcp", tcpAddr.String(), 300*time.Millisecond); dErr != nil {
+		if isSandboxNetBlocked(dErr) {
+			t.Skipf("loopback tcp dial blocked in sandbox: %v", dErr)
+		}
+		t.Fatalf("unexpected loopback dial error: %v", dErr)
+	} else {
+		_ = probeConn.Close()
+	}
+
+	minMs, avgMs, maxMs, jitterMs, failRate, reachable := TCPing(ctx, "127.0.0.1", tcpAddr.Port, 3, time.Second)
+	if !reachable || failRate != 0 || avgMs < minMs || maxMs < avgMs || jitterMs < 0 {
+		t.Fatalf("unexpected TCPing result: min=%.2f avg=%.2f max=%.2f jitter=%.2f fail=%.2f ok=%v",
+			minMs, avgMs, maxMs, jitterMs, failRate, reachable)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/err" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	okRes := HTTPProbe(ctx, ts.URL, HTTPProbeOptions{Timeout: 2 * time.Second})
+	if !okRes.Reachable || okRes.StatusCode != 200 || okRes.TotalMs < 0 {
+		t.Fatalf("unexpected HTTPProbe 200 result: %+v", okRes)
+	}
+	errRes := HTTPProbe(ctx, ts.URL+"/err", HTTPProbeOptions{Timeout: 2 * time.Second})
+	if errRes.Reachable || errRes.StatusCode != 503 {
+		t.Fatalf("unexpected HTTPProbe 503 result: %+v", errRes)
+	}
+
+	// End-to-end Prober test against local TCP + HTTP listener.
+	prober := NewProber(&stubGeoResolver{})
+	res := prober.ProbeTarget(ctx, model.ServerTarget{
+		ID:          "srv-local",
+		Name:        "Local",
+		Host:        "127.0.0.1",
+		TCPPort:     tcpAddr.Port,
+		HTTPURL:     ts.URL,
+		EnableTCP:   true,
+		EnableICMP:  false,
+		EnableTrace: false,
+		EnableHTTP:  true,
+		Enabled:     true,
+	}, ProbeOptions{
+		ProbeNodeID: "center",
+		Samples:     2,
+		Timeout:     2 * time.Second,
+	})
+	if !res.Sample.Reachable || res.Sample.HTTPStatus != 200 || res.Sample.TCPFailPct != 0 {
+		t.Fatalf("unexpected Prober.ProbeTarget result: %+v", res.Sample)
+	}
+}
+
+func TestWindowsICMPPingAndTracerouteLoopback(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows native iphlpapi.dll test runs on Windows only")
+	}
+
+	icmpMode, traceMode, canICMP, _ := DetectICMPCapability()
+	t.Logf("DetectICMPCapability: icmpMode=%s traceMode=%s canICMP=%v", icmpMode, traceMode, canICMP)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	minMs, avgMs, maxMs, jitterMs, lossPct, err := PingIP(ctx, "127.0.0.1", 2, 1000*time.Millisecond)
+	if err != nil {
+		if strings.Contains(err.Error(), "IcmpCreateFile") {
+			t.Skipf("IcmpCreateFile blocked by Windows sandbox policy: %v", err)
+		}
+		t.Fatalf("PingIP(127.0.0.1) error: %v", err)
+	}
+	if lossPct != 0 || minMs < 0 || avgMs < minMs || maxMs < avgMs || jitterMs < 0 {
+		t.Fatalf("unexpected PingIP stats: min=%.2f avg=%.2f max=%.2f jitter=%.2f loss=%.2f",
+			minMs, avgMs, maxMs, jitterMs, lossPct)
+	}
+
+	hops, err := TracerouteIP(ctx, "127.0.0.1", 5, 1000*time.Millisecond)
+	if err != nil {
+		if strings.Contains(err.Error(), "IcmpCreateFile") {
+			t.Skipf("IcmpCreateFile blocked by Windows sandbox policy: %v", err)
+		}
+		t.Fatalf("TracerouteIP(127.0.0.1) error: %v", err)
+	}
+	if len(hops) != 1 || hops[0].IP != "127.0.0.1" {
+		t.Fatalf("unexpected loopback trace hops: %+v", hops)
+	}
+}
+
+func TestHTTPProbeValidationAndProberOffline(t *testing.T) {
+	ctx := context.Background()
+
+	bad := HTTPProbe(ctx, "ftp://example.com", HTTPProbeOptions{Timeout: time.Second})
+	if bad.Reachable || bad.Error == "" {
+		t.Fatalf("expected invalid scheme error, got %+v", bad)
+	}
+
+	empty := HTTPProbe(ctx, "", HTTPProbeOptions{Timeout: time.Second})
+	if empty.Reachable || empty.Error == "" {
+		t.Fatalf("expected empty url error, got %+v", empty)
+	}
+
+	prober := NewProber(&stubGeoResolver{})
+	res := prober.ProbeTarget(ctx, model.ServerTarget{
+		ID:      "srv-noop",
+		Host:    "127.0.0.1",
+		Enabled: true,
+	}, ProbeOptions{ProbeNodeID: "center"})
+	if res.Sample.Reachable || res.Sample.ErrorMsg == "" || res.Sample.ResolvedIP != "127.0.0.1" {
+		t.Fatalf("unexpected noop probe result: %+v", res.Sample)
+	}
+}
+
+func isSandboxNetBlocked(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "access is denied") ||
+		strings.Contains(msg, "forbidden by its access permissions") ||
+		strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "operation not permitted")
+}

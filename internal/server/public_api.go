@@ -1,0 +1,664 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"owncore.ping/internal/geo"
+	"owncore.ping/internal/model"
+	"owncore.ping/internal/store"
+)
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取系统配置失败")
+		return
+	}
+
+	username, authed := s.authenticateRequest(r)
+	privacyEnforced := !authed && settings.GuestPrivacyMode
+
+	if settings.RequireLogin && !authed {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"siteName":           settings.SiteName,
+			"version":            s.version,
+			"monitoringEnabled":  settings.MonitoringEnabled,
+			"centerProbeEnabled": settings.CenterProbeEnabled,
+			"probeIntervalSec":   settings.ProbeIntervalSec,
+			"samplesPerRound":    settings.SamplesPerRound,
+			"timeoutSec":         settings.TimeoutSec,
+			"routeCheckEvery":    settings.RouteCheckEvery,
+			"requireLogin":       true,
+			"guestPrivacyMode":   settings.GuestPrivacyMode,
+			"privacyEnforced":    privacyEnforced,
+			"authenticated":      false,
+			"adminUser":          "",
+			"probes":             []model.MonitorNode{},
+			"agentCount":         0,
+			"onlineAgentCount":   0,
+			"geoStatus":          nil,
+		})
+		return
+	}
+
+	probes, err := s.store.ListNodes(ctx, "probers")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取探针节点失败")
+		return
+	}
+	agents, err := s.store.ListNodes(ctx, "agents")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取主机节点失败")
+		return
+	}
+
+	onlineAgents := 0
+	for _, a := range agents {
+		if a.Status == model.NodeStatusOnline {
+			onlineAgents++
+		}
+	}
+
+	if privacyEnforced {
+		probes = maskMonitorNodes(probes)
+	}
+
+	var geoStatus *model.GeoDBStatus
+	if s.geo != nil {
+		st := s.geo.Status()
+		if !authed {
+			st.GeoDir = ""
+			st.CountryPath = ""
+			st.ASNPath = ""
+		}
+		geoStatus = &st
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"siteName":           settings.SiteName,
+		"version":            s.version,
+		"monitoringEnabled":  settings.MonitoringEnabled,
+		"centerProbeEnabled": settings.CenterProbeEnabled,
+		"probeIntervalSec":   settings.ProbeIntervalSec,
+		"samplesPerRound":    settings.SamplesPerRound,
+		"timeoutSec":         settings.TimeoutSec,
+		"routeCheckEvery":    settings.RouteCheckEvery,
+		"requireLogin":       settings.RequireLogin,
+		"guestPrivacyMode":   settings.GuestPrivacyMode,
+		"privacyEnforced":    privacyEnforced,
+		"authenticated":      authed,
+		"adminUser":          username,
+		"probes":             probes,
+		"agentCount":         len(agents),
+		"onlineAgentCount":   onlineAgents,
+		"geoStatus":          geoStatus,
+	})
+}
+
+func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	privacy := isPrivacyEnforced(ctx)
+
+	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
+	if probeID == "" {
+		probeID = "all"
+	}
+
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取系统配置失败")
+		return
+	}
+	probes, err := s.store.ListNodes(ctx, "probers")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取探针列表失败")
+		return
+	}
+	agents, err := s.store.ListNodes(ctx, "agents")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取主机列表失败")
+		return
+	}
+	servers, err := s.store.ListAggregatedServers(ctx, probeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "加载服务器总览失败")
+		return
+	}
+
+	probeName := "全部汇聚视图"
+	onlineProbes := 0
+	for _, p := range probes {
+		if p.Status == model.NodeStatusOnline {
+			onlineProbes++
+		}
+		if p.ID == probeID {
+			probeName = p.Name
+		}
+	}
+	onlineAgents := 0
+	for _, a := range agents {
+		if a.Status == model.NodeStatusOnline {
+			onlineAgents++
+		}
+	}
+
+	var onlineServers, detourCount int
+	var sumLat, sumLoss, sumScore float64
+	var latCount, lossCount int
+	reachableList := make([]model.AggregatedServerView, 0, len(servers))
+
+	for _, srv := range servers {
+		if srv.Reachable {
+			onlineServers++
+			reachableList = append(reachableList, srv)
+			if srv.EffectiveMs > 0 {
+				sumLat += srv.EffectiveMs
+				latCount++
+			}
+		}
+		if srv.IsDetour {
+			detourCount++
+		}
+		if srv.LatestTestedUnix > 0 {
+			sumLoss += srv.EffectiveLossPct
+			lossCount++
+		}
+		sumScore += srv.StabilityScore
+	}
+
+	sort.SliceStable(reachableList, func(i, j int) bool {
+		if reachableList[i].EffectiveMs <= 0 {
+			return false
+		}
+		if reachableList[j].EffectiveMs <= 0 {
+			return true
+		}
+		return reachableList[i].EffectiveMs < reachableList[j].EffectiveMs
+	})
+	if len(reachableList) > 10 {
+		reachableList = reachableList[:10]
+	}
+
+	avgLat := 0.0
+	if latCount > 0 {
+		avgLat = round2(sumLat / float64(latCount))
+	}
+	avgLoss := 0.0
+	if lossCount > 0 {
+		avgLoss = round2(sumLoss / float64(lossCount))
+	}
+	avgScore := 0.0
+	if len(servers) > 0 {
+		avgScore = round1(sumScore / float64(len(servers)))
+	}
+
+	if privacy {
+		probes = maskMonitorNodes(probes)
+		servers = maskAggregatedServerViews(servers)
+		reachableList = maskAggregatedServerViews(reachableList)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"probeId":           probeID,
+		"probeName":         probeName,
+		"monitoringEnabled": settings.MonitoringEnabled,
+		"privacyEnforced":   privacy,
+		"generatedAt":       time.Now().UTC().Format(time.RFC3339),
+		"probes":            probes,
+		"servers":           servers,
+		"topFastest":        reachableList,
+		"kpis": map[string]any{
+			"totalServers":   len(servers),
+			"onlineServers":  onlineServers,
+			"offlineServers": len(servers) - onlineServers,
+			"avgLatencyMs":   avgLat,
+			"avgLossPct":     avgLoss,
+			"avgScore":       avgScore,
+			"detourCount":    detourCount,
+			"onlineProbes":   onlineProbes,
+			"totalProbes":    len(probes),
+			"onlineAgents":   onlineAgents,
+			"totalAgents":    len(agents),
+		},
+	})
+}
+
+func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "缺少服务器 ID")
+		return
+	}
+	rangeStr := r.URL.Query().Get("range")
+	probeID := r.URL.Query().Get("probeId")
+
+	detail, err := s.store.GetServerDetail(ctx, id, probeID, rangeStr)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "未找到目标服务器")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "加载服务器详情失败")
+		return
+	}
+	if isPrivacyEnforced(ctx) {
+		detail = maskServerDetailView(detail)
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	privacy := isPrivacyEnforced(ctx)
+
+	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
+	if probeID == "" {
+		probeID = "all"
+	}
+	serverID := strings.TrimSpace(r.URL.Query().Get("serverId"))
+	dur, normRange := store.ParseRangeDuration(r.URL.Query().Get("range"))
+	toUnix := time.Now().UTC().Unix()
+	fromUnix := toUnix - int64(dur.Seconds())
+
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取系统配置失败")
+		return
+	}
+	timeline, err := s.store.QueryTimeline(ctx, serverID, probeID, fromUnix, toUnix, 120)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询监控时间序列失败")
+		return
+	}
+	servers, err := s.store.ListAggregatedServers(ctx, probeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询实时服务器列表失败")
+		return
+	}
+	alerts, err := s.store.ListAlertEvents(ctx, 60, serverID, fromUnix)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询近期告警事件失败")
+		return
+	}
+
+	onlineServers := 0
+	var sumLat, sumLoss, sumUptime float64
+	var latCount, lossCount, upCount int
+	for _, srv := range servers {
+		if srv.Reachable {
+			onlineServers++
+			if srv.EffectiveMs > 0 {
+				sumLat += srv.EffectiveMs
+				latCount++
+			}
+		}
+		if srv.LatestTestedUnix > 0 {
+			sumLoss += srv.EffectiveLossPct
+			lossCount++
+			up := srv.UptimePct24h
+			if up == 0 && srv.Reachable {
+				up = 100
+			}
+			sumUptime += up
+			upCount++
+		}
+	}
+
+	var sumP95 float64
+	var p95Count int
+	for _, pt := range timeline {
+		if pt.P95Ms > 0 {
+			sumP95 += pt.P95Ms
+			p95Count++
+		}
+	}
+	activeAlerts := 0
+	for _, ev := range alerts {
+		if ev.Severity == model.SeverityCritical || ev.Severity == model.SeverityWarn {
+			activeAlerts++
+		}
+	}
+
+	avgLat := 0.0
+	if latCount > 0 {
+		avgLat = round2(sumLat / float64(latCount))
+	}
+	p95Lat := avgLat
+	if p95Count > 0 {
+		p95Lat = round2(sumP95 / float64(p95Count))
+	}
+	avgLoss := 0.0
+	if lossCount > 0 {
+		avgLoss = round2(sumLoss / float64(lossCount))
+	}
+	avgUptime := 0.0
+	if upCount > 0 {
+		avgUptime = round2(sumUptime / float64(upCount))
+	}
+
+	if privacy {
+		servers = maskAggregatedServerViews(servers)
+		alerts = maskAlertEvents(alerts)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"probeId":           probeID,
+		"range":             normRange,
+		"serverId":          serverID,
+		"monitoringEnabled": settings.MonitoringEnabled,
+		"policy": map[string]any{
+			"probeIntervalSec": settings.ProbeIntervalSec,
+			"samplesPerRound":  settings.SamplesPerRound,
+			"timeoutSec":       settings.TimeoutSec,
+			"routeCheckEvery":  settings.RouteCheckEvery,
+			"concurrency":      settings.Concurrency,
+		},
+		"kpis": map[string]any{
+			"totalServers":  len(servers),
+			"onlineServers": onlineServers,
+			"avgLatencyMs":  avgLat,
+			"p95LatencyMs":  p95Lat,
+			"avgLossPct":    avgLoss,
+			"avgUptimePct":  avgUptime,
+			"activeAlerts":  activeAlerts,
+		},
+		"timeline":     timeline,
+		"servers":      servers,
+		"recentAlerts": alerts,
+	})
+}
+
+func (s *Server) handleDashboardAgents(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	privacy := isPrivacyEnforced(ctx)
+
+	agents, err := s.store.ListNodes(ctx, "agents")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询主机探针列表失败")
+		return
+	}
+	online := 0
+	for _, a := range agents {
+		if a.Status == model.NodeStatusOnline {
+			online++
+		}
+	}
+	if privacy {
+		agents = maskMonitorNodes(agents)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agents":          agents,
+		"total":           len(agents),
+		"online":          online,
+		"privacyEnforced": privacy,
+	})
+}
+
+func (s *Server) handleDashboardAgentHistory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "缺少主机节点 ID")
+		return
+	}
+
+	node, err := s.store.GetNode(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "未找到主机节点")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取主机节点失败")
+		return
+	}
+
+	rangeParam := r.URL.Query().Get("range")
+	if strings.TrimSpace(rangeParam) == "" {
+		rangeParam = "6h"
+	}
+	dur, normRange := store.ParseRangeDuration(rangeParam)
+	toUnix := time.Now().UTC().Unix()
+	fromUnix := toUnix - int64(dur.Seconds())
+
+	history, err := s.store.ListHostMetricHistory(ctx, id, fromUnix, toUnix, 180)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询主机历史曲线失败")
+		return
+	}
+
+	nodeOut := *node
+	if isPrivacyEnforced(ctx) {
+		nodeOut = maskMonitorNode(nodeOut)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node":    nodeOut,
+		"range":   normRange,
+		"history": history,
+	})
+}
+
+func (s *Server) handleDashboardReport(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
+	rangeStr := r.URL.Query().Get("range")
+
+	report, err := s.store.BuildStabilityReport(ctx, probeID, rangeStr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "生成稳定性汇报失败")
+		return
+	}
+	if isPrivacyEnforced(ctx) {
+		report = maskStabilitySummary(report)
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleDashboardReportExport(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
+	rangeStr := r.URL.Query().Get("range")
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "md"
+	}
+
+	report, err := s.store.BuildStabilityReport(ctx, probeID, rangeStr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "导出稳定性汇报失败")
+		return
+	}
+	if isPrivacyEnforced(ctx) {
+		report = maskStabilitySummary(report)
+	}
+
+	if format == "json" {
+		b, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "序列化 JSON 失败")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="owncore-report-%s.json"`, report.Range))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+		return
+	}
+
+	md := renderStabilityMarkdown(report)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="owncore-report-%s.md"`, report.Range))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(md))
+}
+
+func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	privacy := isPrivacyEnforced(r.Context())
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	sub := s.hub.SubscribeSSE()
+	defer s.hub.UnsubscribeSSE(sub)
+
+	writeSSEEvent(w, flusher, "connected", map[string]any{
+		"ts": time.Now().UTC().Unix(),
+	})
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case msg := <-sub.Ch:
+			payload := msg.Data
+			if privacy && msg.Event == "alert_event" {
+				if ev, ok := payload.(model.AlertEvent); ok {
+					payload = maskAlertEvent(ev)
+				}
+			}
+			writeSSEEvent(w, flusher, msg.Event, payload)
+		}
+	}
+}
+
+func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, event string, data any) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+	flusher.Flush()
+}
+
+func renderStabilityMarkdown(r *model.StabilitySummary) string {
+	var b strings.Builder
+	b.WriteString("# OwnCore.Ping 网络稳定性监测汇报\n\n")
+	b.WriteString(fmt.Sprintf("- 统计周期: `%s`\n", r.Range))
+	b.WriteString(fmt.Sprintf("- 观测视角: %s (`%s`)\n", r.ProbeNodeName, r.ProbeNodeID))
+	b.WriteString(fmt.Sprintf("- 生成时间: %s\n", r.GeneratedAt))
+	b.WriteString(fmt.Sprintf("- 监测服务器数: %d（当前在线 %d）\n", r.ServerCount, r.OnlineServerCount))
+	b.WriteString(fmt.Sprintf("- 有效样本总数: %d\n", r.TotalSamples))
+	b.WriteString(fmt.Sprintf("- 综合稳定性评分: **%.1f** (%s)\n\n", r.StabilityScore, gradeLabelZh(r.StabilityGrade)))
+
+	b.WriteString("## 核心汇总指标\n\n")
+	b.WriteString("| 指标 | 数值 |\n")
+	b.WriteString("| --- | --- |\n")
+	b.WriteString(fmt.Sprintf("| 整体在线率 | %.2f%% |\n", r.OverallUptimePct))
+	b.WriteString(fmt.Sprintf("| 平均延迟 | %.1f ms |\n", r.OverallAvgLatencyMs))
+	b.WriteString(fmt.Sprintf("| P95 延迟 | %.1f ms |\n", r.OverallP95LatencyMs))
+	b.WriteString(fmt.Sprintf("| 平均抖动 | %.1f ms |\n", r.OverallJitterMs))
+	b.WriteString(fmt.Sprintf("| 平均丢包率 | %.2f%% |\n", r.OverallAvgLossPct))
+	b.WriteString(fmt.Sprintf("| 中断事件总数 | %d |\n", r.TotalOutages))
+	b.WriteString(fmt.Sprintf("| 路由漂移次数 | %d |\n", r.TotalRouteChanges))
+	b.WriteString(fmt.Sprintf("| 告警事件数 | %d |\n\n", r.TotalAlerts))
+
+	if r.Summary != "" {
+		b.WriteString("## 综合结论\n\n")
+		b.WriteString(r.Summary + "\n\n")
+	}
+
+	if len(r.Recommendations) > 0 {
+		b.WriteString("## 运维建议\n\n")
+		for _, rec := range r.Recommendations {
+			b.WriteString("- " + rec + "\n")
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## 服务器稳定性明细\n\n")
+	b.WriteString("| 服务器 | 地址 | 地区/线路 | 在线率 | Avg/P95/Max (ms) | 抖动 (ms) | 丢包率 | 中断 | 漂移 | 评分 |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+	for _, st := range r.Servers {
+		addr := st.Host
+		if st.TCPPort > 0 {
+			addr = fmt.Sprintf("%s:%d", st.Host, st.TCPPort)
+		}
+		region := st.EntryCountryName
+		if region == "" && st.EntryCountry != "" {
+			region = geo.CountryNameZH(st.EntryCountry)
+		}
+		if region == "" {
+			region = "-"
+		}
+		if st.PrimaryCarrier != "" {
+			region += " / " + st.PrimaryCarrier
+		}
+		b.WriteString(fmt.Sprintf(
+			"| %s | `%s` | %s | %.2f%% | %.1f / %.1f / %.1f | %.1f | %.2f%% | %d | %d | %.1f (%s) |\n",
+			escapeMDCell(st.ServerName),
+			escapeMDCell(addr),
+			escapeMDCell(region),
+			st.UptimePct,
+			st.LatencyAvgMs, st.LatencyP95Ms, st.LatencyMaxMs,
+			st.JitterAvgMs,
+			st.LossAvgPct,
+			st.OutageCount,
+			st.RouteChangeCount,
+			st.StabilityScore,
+			gradeLabelZh(st.StabilityGrade),
+		))
+	}
+
+	if len(r.RecentEvents) > 0 {
+		b.WriteString("\n## 近期告警与异常记录\n\n")
+		limit := len(r.RecentEvents)
+		if limit > 30 {
+			limit = 30
+		}
+		for _, ev := range r.RecentEvents[:limit] {
+			b.WriteString(fmt.Sprintf("- [%s] [%s] %s — %s\n", ev.Timestamp, ev.Severity, ev.Title, ev.Detail))
+		}
+	}
+
+	return b.String()
+}
+
+func gradeLabelZh(grade string) string {
+	switch grade {
+	case model.GradeExcellent:
+		return "极佳"
+	case model.GradeGood:
+		return "良好"
+	case model.GradeFair:
+		return "一般"
+	default:
+		return "较差"
+	}
+}
+
+func escapeMDCell(s string) string {
+	s = strings.ReplaceAll(s, "|", "\\|")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}

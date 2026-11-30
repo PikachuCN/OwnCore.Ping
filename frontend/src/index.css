@@ -1,0 +1,256 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light dark;
+  --surface-canvas: #fbfbfd;
+  --surface-card: #ffffff;
+  --surface-subtle: #f4f4f6;
+  --border-hairline: rgba(228, 228, 231, 0.9);
+}
+
+.dark {
+  --surface-canvas: #09090b;
+  --surface-card: #111114;
+  --surface-subtle: #18181c;
+  --border-hairline: rgba(255, 255, 255, 0.08);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--surface-canvas);
+}
+
+body {
+  font-family:
+    "Inter",
+    "Segoe UI Variable Text",
+    "Segoe UI Variable",
+    "Segoe UI",
+    "PingFang SC",
+    "Microsoft YaHei UI",
+    -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.font-mono-code {
+  font-family:
+    "JetBrains Mono",
+    "Cascadia Code",
+    "Cascadia Mono",
+    "Fira Code",
+    Consolas,
+    ui-monospace,
+    SFMono-Regular,
+    monospace;
+}
+
+.num-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Refined neutral scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.26);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.46);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.22);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.4);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Linear / Notion / Apple 60fps micro-motion choreography                    */
+/* -------------------------------------------------------------------------- */
+
+@keyframes page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.page-enter {
+  animation: page-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+@keyframes stagger-item {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.stagger-item {
+  animation: stagger-item 260ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  animation-delay: calc(var(--stagger-index, 0) * 36ms);
+}
+
+@keyframes modal-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-enter {
+  animation: modal-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.backdrop-enter {
+  animation: backdrop-enter 150ms ease-out both;
+}
+
+@keyframes drawer-enter {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.drawer-enter {
+  animation: drawer-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes toast-enter {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.toast-enter {
+  animation: toast-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.card-interactive {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms ease,
+    box-shadow 180ms ease,
+    background-color 180ms ease;
+}
+
+.card-interactive:hover {
+  transform: translateY(-1px);
+  border-color: rgba(161, 161, 170, 0.55);
+  box-shadow: 0 6px 20px -8px rgba(15, 23, 42, 0.12);
+}
+
+.dark .card-interactive:hover {
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 10px 26px -12px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.card-interactive:active {
+  transform: translateY(0);
+}
+
+/* Telemetry & route animations */
+@keyframes route-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.route-flow-anim {
+  animation: route-flow 1.4s linear infinite;
+}
+
+@keyframes radar-ring {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.75;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.radar-ping {
+  animation: radar-ring 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter,
+  .stagger-item,
+  .modal-enter,
+  .backdrop-enter,
+  .drawer-enter,
+  .toast-enter,
+  .route-flow-anim,
+  .radar-ping {
+    animation: none !important;
+  }
+
+  .card-interactive,
+  .card-interactive:hover,
+  .card-interactive:active {
+    transition: none !important;
+    transform: none !important;
+  }
+}

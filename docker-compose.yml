@@ -1,0 +1,41 @@
+services:
+  owncore-ping:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: owncore-ping:latest
+    container_name: owncore-ping
+    restart: unless-stopped
+    ports:
+      - "${OWNCORE_PORT:-8080}:8080"
+    environment:
+      OWNCORE_ADDR: ":8080"
+      OWNCORE_DATA_DIR: "/app/data"
+      OWNCORE_ADMIN_USER: "${OWNCORE_ADMIN_USER:-admin}"
+      OWNCORE_ADMIN_PASS: "${OWNCORE_ADMIN_PASS:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - ./data:/app/data
+    sysctls:
+      - net.ipv4.ping_group_range=0 2147483647
+
+  # Optional remote Probe / Agent container (enable via: docker compose --profile agent up -d)
+  owncore-agent:
+    profiles: ["agent"]
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    image: owncore-agent:latest
+    container_name: owncore-agent
+    restart: unless-stopped
+    environment:
+      OWNCORE_SERVER: "${OWNCORE_SERVER:-ws://owncore-ping:8080/ws/node}"
+      OWNCORE_TOKEN: "${OWNCORE_TOKEN:-}"
+      OWNCORE_MODE: "${OWNCORE_MODE:-both}"
+      OWNCORE_SPOOL_DIR: "/app/spool"
+      OWNCORE_SPOOL_MAX_MB: "${OWNCORE_SPOOL_MAX_MB:-32}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - ./spool:/app/spool
+    sysctls:
+      - net.ipv4.ping_group_range=0 2147483647

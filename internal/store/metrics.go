@@ -1,0 +1,2021 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"owncore.ping/internal/model"
+)
+
+// ParseRangeDuration parses dashboard/report range strings ("1h","6h","24h","48h","7d","14d","30d","90d").
+func ParseRangeDuration(rangeStr string) (time.Duration, string) {
+	switch strings.ToLower(strings.TrimSpace(rangeStr)) {
+	case "1h":
+		return time.Hour, "1h"
+	case "6h":
+		return 6 * time.Hour, "6h"
+	case "12h":
+		return 12 * time.Hour, "12h"
+	case "24h", "1d":
+		return 24 * time.Hour, "24h"
+	case "48h", "2d":
+		return 48 * time.Hour, "48h"
+	case "7d":
+		return 7 * 24 * time.Hour, "7d"
+	case "14d":
+		return 14 * 24 * time.Hour, "14d"
+	case "30d":
+		return 30 * 24 * time.Hour, "30d"
+	case "90d":
+		return 90 * 24 * time.Hour, "90d"
+	default:
+		return 24 * time.Hour, "24h"
+	}
+}
+
+// IngestProbeBatch idempotently records a batch of samples and traceroute snapshots using batchID dedup.
+// Returns (inserted=false, duplicate=true, nil) when batchID was already ingested earlier.
+func (s *Store) IngestProbeBatch(
+	ctx context.Context,
+	nodeID, batchID string,
+	samples []model.ProbeSample,
+	traces []model.TracerouteSnapshot,
+) (inserted bool, duplicate bool, err error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowUnix := time.Now().UTC().Unix()
+	batchID = strings.TrimSpace(batchID)
+	if batchID != "" {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM ingested_batches WHERE batch_id = ?`, batchID).Scan(&exists); err != nil {
+			return false, false, fmt.Errorf("check ingested batch %s: %w", batchID, err)
+		}
+		if exists > 0 {
+			return false, true, nil
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO ingested_batches (batch_id, probe_node_id, ingested_unix) VALUES (?, ?, ?)`,
+			batchID, nodeID, nowUnix,
+		); err != nil {
+			return false, false, fmt.Errorf("record ingested batch %s: %w", batchID, err)
+		}
+	}
+
+	// Build valid server set so replayed batches referencing deleted servers do not fail FK checks.
+	validServers := make(map[string]struct{})
+	srvRows, err := tx.QueryContext(ctx, `SELECT id FROM servers`)
+	if err != nil {
+		return false, false, fmt.Errorf("load valid server ids: %w", err)
+	}
+	for srvRows.Next() {
+		var id string
+		if scanErr := srvRows.Scan(&id); scanErr == nil {
+			validServers[id] = struct{}{}
+		}
+	}
+	srvRows.Close()
+
+	sampleStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO probe_samples (
+	server_id, probe_node_id, ts_unix, resolved_ip, dns_ms,
+	tcp_min_ms, tcp_avg_ms, tcp_max_ms, tcp_jitter_ms, tcp_fail_pct,
+	icmp_min_ms, icmp_avg_ms, icmp_max_ms, icmp_jitter_ms, icmp_loss_pct,
+	http_status, http_ms, effective_ms, effective_jitter_ms, effective_loss_pct,
+	reachable, error_msg
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return false, false, fmt.Errorf("prepare probe_samples insert: %w", err)
+	}
+	defer sampleStmt.Close()
+
+	for _, sample := range samples {
+		if _, ok := validServers[sample.ServerID]; !ok {
+			continue
+		}
+		pNode := sample.ProbeNodeID
+		if pNode == "" {
+			pNode = nodeID
+		}
+		ts := sample.TsUnix
+		if ts <= 0 {
+			ts = nowUnix
+		}
+		if _, err := sampleStmt.ExecContext(ctx,
+			sample.ServerID, pNode, ts, sample.ResolvedIP, sample.DNSMs,
+			sample.TCPMinMs, sample.TCPAvgMs, sample.TCPMaxMs, sample.TCPJitterMs, sample.TCPFailPct,
+			sample.ICMPMinMs, sample.ICMPAvgMs, sample.ICMPMaxMs, sample.ICMPJitterMs, sample.ICMPLossPct,
+			sample.HTTPStatus, sample.HTTPMs, sample.EffectiveMs, sample.EffectiveJitterMs, sample.EffectiveLossPct,
+			boolToInt(sample.Reachable), sample.ErrorMsg,
+		); err != nil {
+			return false, false, fmt.Errorf("insert probe sample (%s/%s): %w", sample.ServerID, pNode, err)
+		}
+	}
+
+	traceStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO traceroute_snapshots (
+	server_id, probe_node_id, ts_unix, resolved_ip,
+	entry_country, entry_country_name, entry_asn, entry_org,
+	hop_count, hops_json, country_path_json, carrier_tags_json,
+	primary_carrier, is_detour, detour_reason, path_signature
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return false, false, fmt.Errorf("prepare traceroute insert: %w", err)
+	}
+	defer traceStmt.Close()
+
+	for _, tr := range traces {
+		if _, ok := validServers[tr.ServerID]; !ok {
+			continue
+		}
+		pNode := tr.ProbeNodeID
+		if pNode == "" {
+			pNode = nodeID
+		}
+		ts := tr.TsUnix
+		if ts <= 0 {
+			ts = nowUnix
+		}
+		hopCount := tr.HopCount
+		if hopCount == 0 && len(tr.Hops) > 0 {
+			hopCount = len(tr.Hops)
+		}
+		if _, err := traceStmt.ExecContext(ctx,
+			tr.ServerID, pNode, ts, tr.ResolvedIP,
+			tr.EntryCountry, tr.EntryCountryName, tr.EntryASN, tr.EntryOrg,
+			hopCount,
+			marshalJSONOrDefault(tr.Hops, "[]"),
+			marshalJSONOrDefault(tr.CountryPath, "[]"),
+			marshalJSONOrDefault(tr.CarrierTags, "[]"),
+			tr.PrimaryCarrier, boolToInt(tr.IsDetour), tr.DetourReason, tr.PathSignature,
+		); err != nil {
+			return false, false, fmt.Errorf("insert traceroute (%s/%s): %w", tr.ServerID, pNode, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}
+
+// InsertProbeSample inserts a single probe sample directly (e.g. from local Center probing).
+func (s *Store) InsertProbeSample(ctx context.Context, sample model.ProbeSample) error {
+	_, _, err := s.IngestProbeBatch(ctx, sample.ProbeNodeID, "", []model.ProbeSample{sample}, nil)
+	return err
+}
+
+// InsertTracerouteSnapshot inserts a single traceroute snapshot directly.
+func (s *Store) InsertTracerouteSnapshot(ctx context.Context, snap model.TracerouteSnapshot) error {
+	_, _, err := s.IngestProbeBatch(ctx, snap.ProbeNodeID, "", nil, []model.TracerouteSnapshot{snap})
+	return err
+}
+
+// GetLatestTraceroute returns the newest traceroute snapshot for (serverID, probeNodeID).
+func (s *Store) GetLatestTraceroute(ctx context.Context, serverID, probeNodeID string) (*model.TracerouteSnapshot, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
+       entry_country, entry_country_name, entry_asn, entry_org,
+       hop_count, hops_json, country_path_json, carrier_tags_json,
+       primary_carrier, is_detour, detour_reason, path_signature
+FROM traceroute_snapshots
+WHERE server_id = ? AND probe_node_id = ?
+ORDER BY ts_unix DESC, id DESC
+LIMIT 1`, serverID, probeNodeID)
+
+	snap, err := scanTracerouteSnapshot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get latest traceroute: %w", err)
+	}
+	return &snap, nil
+}
+
+// InsertHostMetric records a single Agent host telemetry snapshot.
+func (s *Store) InsertHostMetric(ctx context.Context, m model.HostMetric) error {
+	if m.NodeID == "" {
+		return errors.New("host metric nodeId is required")
+	}
+	if m.TsUnix <= 0 {
+		m.TsUnix = time.Now().UTC().Unix()
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	_, err := s.writeDB.ExecContext(ctx, `
+INSERT INTO host_metrics (
+	node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+	mem_used, mem_total, swap_used, swap_total,
+	disk_used, disk_total, net_rx_bps, net_tx_bps,
+	net_rx_total, net_tx_total, tcp_conns, uptime_sec
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.NodeID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
+		int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
+		int64(m.DiskUsed), int64(m.DiskTotal), int64(m.NetRxBps), int64(m.NetTxBps),
+		int64(m.NetRxTotal), int64(m.NetTxTotal), m.TCPConns, int64(m.UptimeSec),
+	)
+	if err != nil {
+		return fmt.Errorf("insert host metric (%s): %w", m.NodeID, err)
+	}
+	return nil
+}
+
+// GetLatestHostMetric returns the most recent HostMetric for nodeID, or nil if none exists.
+func (s *Store) GetLatestHostMetric(ctx context.Context, nodeID string) (*model.HostMetric, error) {
+	row := s.readDB.QueryRowContext(ctx, `
+SELECT id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+       mem_used, mem_total, swap_used, swap_total,
+       disk_used, disk_total, net_rx_bps, net_tx_bps,
+       net_rx_total, net_tx_total, tcp_conns, uptime_sec
+FROM host_metrics
+WHERE node_id = ?
+ORDER BY ts_unix DESC, id DESC
+LIMIT 1`, nodeID)
+
+	m, err := scanHostMetric(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get latest host metric (%s): %w", nodeID, err)
+	}
+	return &m, nil
+}
+
+func (s *Store) loadLatestHostMetricsMap(ctx context.Context) (map[string]model.HostMetric, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+SELECT h.id, h.node_id, h.ts_unix, h.cpu_pct, h.load_1, h.load_5, h.load_15,
+       h.mem_used, h.mem_total, h.swap_used, h.swap_total,
+       h.disk_used, h.disk_total, h.net_rx_bps, h.net_tx_bps,
+       h.net_rx_total, h.net_tx_total, h.tcp_conns, h.uptime_sec
+FROM host_metrics h
+INNER JOIN (
+	SELECT node_id, MAX(id) AS max_id
+	FROM host_metrics
+	GROUP BY node_id
+) latest ON h.id = latest.max_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string]model.HostMetric)
+	for rows.Next() {
+		m, scanErr := scanHostMetric(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		res[m.NodeID] = m
+	}
+	return res, rows.Err()
+}
+
+// ListHostMetricHistory returns time-ordered host metrics for nodeID, adaptively downsampled to <= maxPoints.
+func (s *Store) ListHostMetricHistory(ctx context.Context, nodeID string, fromUnix, toUnix int64, maxPoints int) ([]model.HostMetric, error) {
+	if maxPoints <= 0 {
+		maxPoints = 180
+	}
+	rows, err := s.readDB.QueryContext(ctx, `
+SELECT id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+       mem_used, mem_total, swap_used, swap_total,
+       disk_used, disk_total, net_rx_bps, net_tx_bps,
+       net_rx_total, net_tx_total, tcp_conns, uptime_sec
+FROM host_metrics
+WHERE node_id = ? AND ts_unix >= ? AND ts_unix <= ?
+ORDER BY ts_unix ASC, id ASC`, nodeID, fromUnix, toUnix)
+	if err != nil {
+		return nil, fmt.Errorf("list host metric history (%s): %w", nodeID, err)
+	}
+	defer rows.Close()
+
+	all := make([]model.HostMetric, 0)
+	for rows.Next() {
+		m, scanErr := scanHostMetric(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		all = append(all, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(all) <= maxPoints {
+		return all, nil
+	}
+
+	step := float64(len(all)-1) / float64(maxPoints-1)
+	sampled := make([]model.HostMetric, 0, maxPoints)
+	for i := 0; i < maxPoints; i++ {
+		idx := int(math.Round(float64(i) * step))
+		if idx >= len(all) {
+			idx = len(all) - 1
+		}
+		sampled = append(sampled, all[idx])
+	}
+	return sampled, nil
+}
+
+type rollupKey struct {
+	serverID    string
+	probeNodeID string
+	bucketUnix  int64
+}
+
+type rawRollupAccum struct {
+	sampleCount int
+	okCount     int
+	latencies   []float64
+	sumMs       float64
+	maxMs       float64
+	sumJitter   float64
+	sumLoss     float64
+}
+
+type rollupRow struct {
+	serverID    string
+	probeNodeID string
+	bucketUnix  int64
+	sampleCount int
+	okCount     int
+	avgMs       float64
+	p95Ms       float64
+	maxMs       float64
+	avgJitter   float64
+	avgLoss     float64
+}
+
+// RunDownsampleAndPrune rolls raw probe_samples -> probe_rollup_5m -> probe_rollup_1h
+// and prunes expired records according to settings retention policies.
+func (s *Store) RunDownsampleAndPrune(ctx context.Context, now time.Time, settings model.SystemSettings) error {
+	settings = settings.Normalize()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUnix := now.UTC().Unix()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin downsample tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Aggregate raw probe_samples -> probe_rollup_5m (300s buckets).
+	rawRows, err := tx.QueryContext(ctx, `
+SELECT server_id, probe_node_id, ts_unix, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
+FROM probe_samples`)
+	if err != nil {
+		return fmt.Errorf("query probe_samples for 5m rollup: %w", err)
+	}
+	buckets5m := make(map[rollupKey]*rawRollupAccum)
+	for rawRows.Next() {
+		var srvID, probeID string
+		var ts int64
+		var effMs, effJitter, effLoss float64
+		var reachable int
+		if err := rawRows.Scan(&srvID, &probeID, &ts, &effMs, &effJitter, &effLoss, &reachable); err != nil {
+			rawRows.Close()
+			return err
+		}
+		key := rollupKey{
+			serverID:    srvID,
+			probeNodeID: probeID,
+			bucketUnix:  (ts / 300) * 300,
+		}
+		acc := buckets5m[key]
+		if acc == nil {
+			acc = &rawRollupAccum{}
+			buckets5m[key] = acc
+		}
+		acc.sampleCount++
+		acc.sumLoss += effLoss
+		if reachable != 0 {
+			acc.okCount++
+			if effMs > 0 {
+				acc.latencies = append(acc.latencies, effMs)
+				acc.sumMs += effMs
+				if effMs > acc.maxMs {
+					acc.maxMs = effMs
+				}
+			}
+			acc.sumJitter += effJitter
+		}
+	}
+	rawRows.Close()
+
+	if len(buckets5m) > 0 {
+		stmt5m, err := tx.PrepareContext(ctx, `
+INSERT INTO probe_rollup_5m (
+	server_id, probe_node_id, bucket_unix, sample_count, ok_count,
+	avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
+	sample_count = excluded.sample_count,
+	ok_count = excluded.ok_count,
+	avg_ms = excluded.avg_ms,
+	p95_ms = excluded.p95_ms,
+	max_ms = excluded.max_ms,
+	avg_jitter_ms = excluded.avg_jitter_ms,
+	avg_loss_pct = excluded.avg_loss_pct`)
+		if err != nil {
+			return fmt.Errorf("prepare 5m rollup upsert: %w", err)
+		}
+		for key, acc := range buckets5m {
+			var avgMs, p95Ms, avgJitter float64
+			if len(acc.latencies) > 0 {
+				avgMs = acc.sumMs / float64(len(acc.latencies))
+				p95Ms = percentileFloat64(acc.latencies, 0.95)
+			}
+			if acc.okCount > 0 {
+				avgJitter = acc.sumJitter / float64(acc.okCount)
+			}
+			avgLoss := acc.sumLoss / float64(acc.sampleCount)
+			if _, err := stmt5m.ExecContext(ctx,
+				key.serverID, key.probeNodeID, key.bucketUnix,
+				acc.sampleCount, acc.okCount,
+				round2(avgMs), round2(p95Ms), round2(acc.maxMs), round2(avgJitter), round2(avgLoss),
+			); err != nil {
+				stmt5m.Close()
+				return fmt.Errorf("upsert 5m rollup: %w", err)
+			}
+		}
+		stmt5m.Close()
+	}
+
+	// 2. Aggregate probe_rollup_5m -> probe_rollup_1h (3600s buckets).
+	r5Rows, err := tx.QueryContext(ctx, `
+SELECT server_id, probe_node_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+FROM probe_rollup_5m`)
+	if err != nil {
+		return fmt.Errorf("query probe_rollup_5m for 1h rollup: %w", err)
+	}
+	type hourAccum struct {
+		sampleCount int
+		okCount     int
+		weightedMs  float64
+		weightedJit float64
+		weightedLos float64
+		p95Values   []float64
+		maxMs       float64
+	}
+	buckets1h := make(map[rollupKey]*hourAccum)
+	for r5Rows.Next() {
+		var r rollupRow
+		if err := r5Rows.Scan(&r.serverID, &r.probeNodeID, &r.bucketUnix, &r.sampleCount, &r.okCount,
+			&r.avgMs, &r.p95Ms, &r.maxMs, &r.avgJitter, &r.avgLoss); err != nil {
+			r5Rows.Close()
+			return err
+		}
+		key := rollupKey{
+			serverID:    r.serverID,
+			probeNodeID: r.probeNodeID,
+			bucketUnix:  (r.bucketUnix / 3600) * 3600,
+		}
+		acc := buckets1h[key]
+		if acc == nil {
+			acc = &hourAccum{}
+			buckets1h[key] = acc
+		}
+		acc.sampleCount += r.sampleCount
+		acc.okCount += r.okCount
+		if r.okCount > 0 {
+			acc.weightedMs += r.avgMs * float64(r.okCount)
+			acc.weightedJit += r.avgJitter * float64(r.okCount)
+		}
+		if r.sampleCount > 0 {
+			acc.weightedLos += r.avgLoss * float64(r.sampleCount)
+		}
+		if r.p95Ms > 0 {
+			acc.p95Values = append(acc.p95Values, r.p95Ms)
+		}
+		if r.maxMs > acc.maxMs {
+			acc.maxMs = r.maxMs
+		}
+	}
+	r5Rows.Close()
+
+	if len(buckets1h) > 0 {
+		stmt1h, err := tx.PrepareContext(ctx, `
+INSERT INTO probe_rollup_1h (
+	server_id, probe_node_id, bucket_unix, sample_count, ok_count,
+	avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
+	sample_count = excluded.sample_count,
+	ok_count = excluded.ok_count,
+	avg_ms = excluded.avg_ms,
+	p95_ms = excluded.p95_ms,
+	max_ms = excluded.max_ms,
+	avg_jitter_ms = excluded.avg_jitter_ms,
+	avg_loss_pct = excluded.avg_loss_pct`)
+		if err != nil {
+			return fmt.Errorf("prepare 1h rollup upsert: %w", err)
+		}
+		for key, acc := range buckets1h {
+			var avgMs, avgJitter, avgLoss, p95Ms float64
+			if acc.okCount > 0 {
+				avgMs = acc.weightedMs / float64(acc.okCount)
+				avgJitter = acc.weightedJit / float64(acc.okCount)
+			}
+			if acc.sampleCount > 0 {
+				avgLoss = acc.weightedLos / float64(acc.sampleCount)
+			}
+			if len(acc.p95Values) > 0 {
+				p95Ms = percentileFloat64(acc.p95Values, 0.95)
+			}
+			if _, err := stmt1h.ExecContext(ctx,
+				key.serverID, key.probeNodeID, key.bucketUnix,
+				acc.sampleCount, acc.okCount,
+				round2(avgMs), round2(p95Ms), round2(acc.maxMs), round2(avgJitter), round2(avgLoss),
+			); err != nil {
+				stmt1h.Close()
+				return fmt.Errorf("upsert 1h rollup: %w", err)
+			}
+		}
+		stmt1h.Close()
+	}
+
+	// 3. Prune expired tiers.
+	rawCutoff := nowUnix - int64(settings.RawRetentionHours)*3600
+	rollup5mCutoff := nowUnix - int64(settings.Rollup5mRetentionDays)*86400
+	rollup1hCutoff := nowUnix - int64(settings.Rollup1hRetentionDays)*86400
+	batchCutoff := nowUnix - 7*86400
+
+	prunes := []struct {
+		query  string
+		cutoff int64
+	}{
+		{`DELETE FROM probe_samples WHERE ts_unix < ?`, rawCutoff},
+		{`DELETE FROM host_metrics WHERE ts_unix < ?`, rawCutoff},
+		{`DELETE FROM probe_rollup_5m WHERE bucket_unix < ?`, rollup5mCutoff},
+		{`DELETE FROM traceroute_snapshots WHERE ts_unix < ?`, rollup5mCutoff},
+		{`DELETE FROM probe_rollup_1h WHERE bucket_unix < ?`, rollup1hCutoff},
+		{`DELETE FROM alert_events WHERE ts_unix < ?`, rollup1hCutoff},
+		{`DELETE FROM ingested_batches WHERE ingested_unix < ?`, batchCutoff},
+	}
+	for _, p := range prunes {
+		if _, err := tx.ExecContext(ctx, p.query, p.cutoff); err != nil {
+			return fmt.Errorf("prune (%s): %w", p.query, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit downsample and prune: %w", err)
+	}
+
+	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum(200)`)
+	return nil
+}
+
+// QueryTimeline routes time-series queries across raw (<=48h), 5m rollup (<=14d), and 1h rollup (>14d) tiers,
+// adaptively bucketing into <= maxPoints points for smooth frontend charts.
+func (s *Store) QueryTimeline(
+	ctx context.Context,
+	serverID, probeNodeID string,
+	fromUnix, toUnix int64,
+	maxPoints int,
+) ([]model.TimelinePoint, error) {
+	if toUnix <= 0 {
+		toUnix = time.Now().UTC().Unix()
+	}
+	if fromUnix <= 0 || fromUnix >= toUnix {
+		fromUnix = toUnix - 24*3600
+	}
+	if maxPoints <= 0 {
+		maxPoints = 120
+	}
+
+	span := toUnix - fromUnix
+	if span <= 48*3600 {
+		pts, err := s.queryTimelineRaw(ctx, serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+		if err != nil {
+			return nil, err
+		}
+		if len(pts) > 0 {
+			return pts, nil
+		}
+		return s.queryTimelineRollup(ctx, "probe_rollup_5m", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	}
+
+	if span <= 14*86400 {
+		pts, err := s.queryTimelineRollup(ctx, "probe_rollup_5m", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+		if err != nil {
+			return nil, err
+		}
+		if len(pts) > 0 {
+			return pts, nil
+		}
+		return s.queryTimelineRaw(ctx, serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	}
+
+	pts, err := s.queryTimelineRollup(ctx, "probe_rollup_1h", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	if err != nil {
+		return nil, err
+	}
+	if len(pts) > 0 {
+		return pts, nil
+	}
+	pts5m, err := s.queryTimelineRollup(ctx, "probe_rollup_5m", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	if err != nil {
+		return nil, err
+	}
+	if len(pts5m) > 0 {
+		return pts5m, nil
+	}
+	return s.queryTimelineRaw(ctx, serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+}
+
+func (s *Store) queryTimelineRaw(
+	ctx context.Context,
+	serverID, probeNodeID string,
+	fromUnix, toUnix int64,
+	maxPoints int,
+) ([]model.TimelinePoint, error) {
+	query := `
+SELECT server_id, ts_unix, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
+FROM probe_samples
+WHERE ts_unix >= ? AND ts_unix <= ?`
+	args := []any{fromUnix, toUnix}
+	if serverID != "" {
+		query += ` AND server_id = ?`
+		args = append(args, serverID)
+	}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` ORDER BY ts_unix ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query raw timeline: %w", err)
+	}
+	defer rows.Close()
+
+	bucketSec := computeBucketSizeSec(fromUnix, toUnix, maxPoints, 15)
+	type bucketAgg struct {
+		tsUnix        int64
+		latencies     []float64
+		sumMs         float64
+		maxMs         float64
+		sumJitter     float64
+		sumLoss       float64
+		sampleCount   int
+		okCount       int
+		onlineServers map[string]struct{}
+		totalServers  map[string]struct{}
+	}
+	byBucket := make(map[int64]*bucketAgg)
+	var keys []int64
+
+	for rows.Next() {
+		var srvID string
+		var ts int64
+		var effMs, effJitter, effLoss float64
+		var reachable int
+		if err := rows.Scan(&srvID, &ts, &effMs, &effJitter, &effLoss, &reachable); err != nil {
+			return nil, err
+		}
+		b := (ts / bucketSec) * bucketSec
+		agg := byBucket[b]
+		if agg == nil {
+			agg = &bucketAgg{
+				tsUnix:        b,
+				onlineServers: make(map[string]struct{}),
+				totalServers:  make(map[string]struct{}),
+			}
+			byBucket[b] = agg
+			keys = append(keys, b)
+		}
+		agg.sampleCount++
+		agg.sumLoss += effLoss
+		agg.totalServers[srvID] = struct{}{}
+		if reachable != 0 {
+			agg.okCount++
+			agg.onlineServers[srvID] = struct{}{}
+			if effMs > 0 {
+				agg.latencies = append(agg.latencies, effMs)
+				agg.sumMs += effMs
+				if effMs > agg.maxMs {
+					agg.maxMs = effMs
+				}
+			}
+			agg.sumJitter += effJitter
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]model.TimelinePoint, 0, len(keys))
+	for _, k := range keys {
+		agg := byBucket[k]
+		var avgMs, p95Ms, jitterMs, lossPct, uptimePct float64
+		if len(agg.latencies) > 0 {
+			avgMs = agg.sumMs / float64(len(agg.latencies))
+			p95Ms = percentileFloat64(agg.latencies, 0.95)
+		}
+		if agg.okCount > 0 {
+			jitterMs = agg.sumJitter / float64(agg.okCount)
+		}
+		if agg.sampleCount > 0 {
+			lossPct = agg.sumLoss / float64(agg.sampleCount)
+			uptimePct = (float64(agg.okCount) / float64(agg.sampleCount)) * 100.0
+		}
+		out = append(out, model.TimelinePoint{
+			TsUnix:      agg.tsUnix,
+			Timestamp:   unixToRFC3339(agg.tsUnix),
+			AvgMs:       round2(avgMs),
+			P95Ms:       round2(p95Ms),
+			MaxMs:       round2(agg.maxMs),
+			JitterMs:    round2(jitterMs),
+			LossPct:     round2(lossPct),
+			UptimePct:   round2(uptimePct),
+			OnlineCount: len(agg.onlineServers),
+			TotalCount:  len(agg.totalServers),
+			Reachable:   agg.okCount > 0,
+			SampleCount: agg.sampleCount,
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) queryTimelineRollup(
+	ctx context.Context,
+	tableName, serverID, probeNodeID string,
+	fromUnix, toUnix int64,
+	maxPoints int,
+) ([]model.TimelinePoint, error) {
+	if tableName != "probe_rollup_5m" && tableName != "probe_rollup_1h" {
+		return nil, fmt.Errorf("invalid rollup table %q", tableName)
+	}
+	minStep := int64(300)
+	if tableName == "probe_rollup_1h" {
+		minStep = 3600
+	}
+
+	query := fmt.Sprintf(`
+SELECT server_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+FROM %s
+WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
+	args := []any{fromUnix, toUnix}
+	if serverID != "" {
+		query += ` AND server_id = ?`
+		args = append(args, serverID)
+	}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` ORDER BY bucket_unix ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query %s timeline: %w", tableName, err)
+	}
+	defer rows.Close()
+
+	bucketSec := computeBucketSizeSec(fromUnix, toUnix, maxPoints, minStep)
+	type bucketAgg struct {
+		tsUnix        int64
+		sampleCount   int
+		okCount       int
+		weightedMs    float64
+		weightedJit   float64
+		weightedLoss  float64
+		p95Vals       []float64
+		maxMs         float64
+		onlineServers map[string]struct{}
+		totalServers  map[string]struct{}
+	}
+	byBucket := make(map[int64]*bucketAgg)
+	var keys []int64
+
+	for rows.Next() {
+		var srvID string
+		var bUnix int64
+		var sCount, okCount int
+		var avgMs, p95Ms, maxMs, avgJit, avgLoss float64
+		if err := rows.Scan(&srvID, &bUnix, &sCount, &okCount, &avgMs, &p95Ms, &maxMs, &avgJit, &avgLoss); err != nil {
+			return nil, err
+		}
+		b := (bUnix / bucketSec) * bucketSec
+		agg := byBucket[b]
+		if agg == nil {
+			agg = &bucketAgg{
+				tsUnix:        b,
+				onlineServers: make(map[string]struct{}),
+				totalServers:  make(map[string]struct{}),
+			}
+			byBucket[b] = agg
+			keys = append(keys, b)
+		}
+		agg.sampleCount += sCount
+		agg.okCount += okCount
+		agg.totalServers[srvID] = struct{}{}
+		if okCount > 0 {
+			agg.onlineServers[srvID] = struct{}{}
+			agg.weightedMs += avgMs * float64(okCount)
+			agg.weightedJit += avgJit * float64(okCount)
+		}
+		if sCount > 0 {
+			agg.weightedLoss += avgLoss * float64(sCount)
+		}
+		if p95Ms > 0 {
+			agg.p95Vals = append(agg.p95Vals, p95Ms)
+		}
+		if maxMs > agg.maxMs {
+			agg.maxMs = maxMs
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]model.TimelinePoint, 0, len(keys))
+	for _, k := range keys {
+		agg := byBucket[k]
+		var avgMs, p95Ms, jitterMs, lossPct, uptimePct float64
+		if agg.okCount > 0 {
+			avgMs = agg.weightedMs / float64(agg.okCount)
+			jitterMs = agg.weightedJit / float64(agg.okCount)
+		}
+		if agg.sampleCount > 0 {
+			lossPct = agg.weightedLoss / float64(agg.sampleCount)
+			uptimePct = (float64(agg.okCount) / float64(agg.sampleCount)) * 100.0
+		}
+		if len(agg.p95Vals) > 0 {
+			p95Ms = percentileFloat64(agg.p95Vals, 0.95)
+		}
+		out = append(out, model.TimelinePoint{
+			TsUnix:      agg.tsUnix,
+			Timestamp:   unixToRFC3339(agg.tsUnix),
+			AvgMs:       round2(avgMs),
+			P95Ms:       round2(p95Ms),
+			MaxMs:       round2(agg.maxMs),
+			JitterMs:    round2(jitterMs),
+			LossPct:     round2(lossPct),
+			UptimePct:   round2(uptimePct),
+			OnlineCount: len(agg.onlineServers),
+			TotalCount:  len(agg.totalServers),
+			Reachable:   agg.okCount > 0,
+			SampleCount: agg.sampleCount,
+		})
+	}
+	return out, nil
+}
+
+// ListAggregatedServers constructs the dashboard server list for either "all" vantage points
+// or a single specific probeNodeID, including 24h uptime, sparklines, route info, and bound agent info.
+func (s *Store) ListAggregatedServers(ctx context.Context, probeNodeID string) ([]model.AggregatedServerView, error) {
+	probeNodeID = strings.TrimSpace(probeNodeID)
+	if probeNodeID == "" {
+		probeNodeID = "all"
+	}
+
+	servers, err := s.ListServers(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := s.ListNodes(ctx, "all")
+	if err != nil {
+		return nil, err
+	}
+	nodeMap := make(map[string]model.MonitorNode, len(nodes))
+	proberNodes := make([]model.MonitorNode, 0, len(nodes))
+	for _, n := range nodes {
+		nodeMap[n.ID] = n
+		if n.CanRunProbes() {
+			proberNodes = append(proberNodes, n)
+		}
+	}
+
+	latestSamples, err := s.loadLatestSamplesMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	latestTraces, err := s.loadLatestTracesMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	nowUnix := time.Now().UTC().Unix()
+	uptime24h, err := s.load24hUptimeMap(ctx, probeNodeID, nowUnix-24*3600)
+	if err != nil {
+		return nil, err
+	}
+	sparklines, err := s.loadRecentSparklines(ctx, probeNodeID, 24)
+	if err != nil {
+		return nil, err
+	}
+
+	views := make([]model.AggregatedServerView, 0, len(servers))
+	for _, srv := range servers {
+		assignedProbes := resolveAssignedProbes(srv, proberNodes)
+		if probeNodeID != "all" {
+			// Filter to requested vantage point.
+			var filtered []model.MonitorNode
+			for _, pn := range assignedProbes {
+				if pn.ID == probeNodeID {
+					filtered = append(filtered, pn)
+					break
+				}
+			}
+			if len(filtered) == 0 {
+				if n, ok := nodeMap[probeNodeID]; ok {
+					filtered = []model.MonitorNode{n}
+				}
+			}
+			assignedProbes = filtered
+		}
+
+		view := buildAggregatedView(srv, probeNodeID, assignedProbes, nodeMap, latestSamples, latestTraces, uptime24h[srv.ID], sparklines[srv.ID])
+		views = append(views, view)
+	}
+
+	sort.SliceStable(views, func(i, j int) bool {
+		if views[i].Reachable != views[j].Reachable {
+			return views[i].Reachable
+		}
+		if views[i].StabilityScore != views[j].StabilityScore {
+			return views[i].StabilityScore > views[j].StabilityScore
+		}
+		if views[i].EffectiveMs > 0 && views[j].EffectiveMs > 0 && views[i].EffectiveMs != views[j].EffectiveMs {
+			return views[i].EffectiveMs < views[j].EffectiveMs
+		}
+		return views[i].Server.SortOrder < views[j].Server.SortOrder
+	})
+	for i := range views {
+		views[i].Rank = i + 1
+	}
+
+	return views, nil
+}
+
+// GetServerDetail loads comprehensive per-probe breakdown, traceroute hops, timeline, bound agent telemetry,
+// and recent alert events for one target server.
+func (s *Store) GetServerDetail(ctx context.Context, serverID, probeNodeID, rangeStr string) (*model.ServerDetailView, error) {
+	srv, err := s.GetServer(ctx, serverID)
+	if err != nil {
+		return nil, err
+	}
+	probeNodeID = strings.TrimSpace(probeNodeID)
+	if probeNodeID == "" {
+		probeNodeID = "all"
+	}
+
+	dur, normRange := ParseRangeDuration(rangeStr)
+	nowUnix := time.Now().UTC().Unix()
+	fromUnix := nowUnix - int64(dur.Seconds())
+
+	nodes, err := s.ListNodes(ctx, "all")
+	if err != nil {
+		return nil, err
+	}
+	nodeMap := make(map[string]model.MonitorNode, len(nodes))
+	proberNodes := make([]model.MonitorNode, 0, len(nodes))
+	for _, n := range nodes {
+		nodeMap[n.ID] = n
+		if n.CanRunProbes() {
+			proberNodes = append(proberNodes, n)
+		}
+	}
+
+	latestSamples, err := s.loadLatestSamplesMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	latestTraces, err := s.loadLatestTracesMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	uptime24h, err := s.load24hUptimeMap(ctx, probeNodeID, nowUnix-24*3600)
+	if err != nil {
+		return nil, err
+	}
+	sparklines, err := s.loadRecentSparklines(ctx, probeNodeID, 24)
+	if err != nil {
+		return nil, err
+	}
+
+	assignedProbes := resolveAssignedProbes(*srv, proberNodes)
+	summary := buildAggregatedView(*srv, probeNodeID, assignedProbes, nodeMap, latestSamples, latestTraces, uptime24h[srv.ID], sparklines[srv.ID])
+
+	timeline, err := s.QueryTimeline(ctx, srv.ID, probeNodeID, fromUnix, nowUnix, 120)
+	if err != nil {
+		return nil, err
+	}
+
+	var boundAgent *model.MonitorNode
+	var agentHistory []model.HostMetric
+	if srv.BoundAgentID != "" {
+		if n, ok := nodeMap[srv.BoundAgentID]; ok {
+			cp := n
+			boundAgent = &cp
+			hist, hErr := s.ListHostMetricHistory(ctx, n.ID, fromUnix, nowUnix, 120)
+			if hErr == nil {
+				agentHistory = hist
+			}
+		}
+	}
+
+	recentAlerts, err := s.ListAlertEvents(ctx, 30, srv.ID, fromUnix)
+	if err != nil {
+		return nil, err
+	}
+
+	return &model.ServerDetailView{
+		Summary:      summary,
+		Range:        normRange,
+		PerProbe:     summary.PerProbe,
+		Timeline:     timeline,
+		BoundAgent:   boundAgent,
+		AgentHistory: agentHistory,
+		RecentAlerts: recentAlerts,
+	}, nil
+}
+
+// BuildStabilityReport computes comprehensive per-server and overall stability statistics
+// over a report window ("24h", "7d", "30d", "90d") for all probes or one probeNodeID.
+func (s *Store) BuildStabilityReport(ctx context.Context, probeNodeID, rangeStr string) (*model.StabilitySummary, error) {
+	probeNodeID = strings.TrimSpace(probeNodeID)
+	if probeNodeID == "" {
+		probeNodeID = "all"
+	}
+	dur, normRange := ParseRangeDuration(rangeStr)
+	now := time.Now().UTC()
+	toUnix := now.Unix()
+	fromUnix := toUnix - int64(dur.Seconds())
+
+	probeName := "全部汇聚视图"
+	if probeNodeID != "all" {
+		if n, err := s.GetNode(ctx, probeNodeID); err == nil && n != nil {
+			probeName = n.Name
+		} else {
+			probeName = probeNodeID
+		}
+	}
+
+	servers, err := s.ListServers(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+
+	traceStats, err := s.loadTraceWindowStats(ctx, probeNodeID, fromUnix, toUnix)
+	if err != nil {
+		return nil, err
+	}
+
+	recentEvents, err := s.ListAlertEvents(ctx, 100, "", fromUnix)
+	if err != nil {
+		return nil, err
+	}
+
+	globalTimeline, err := s.QueryTimeline(ctx, "", probeNodeID, fromUnix, toUnix, 96)
+	if err != nil {
+		return nil, err
+	}
+
+	span := toUnix - fromUnix
+	useRaw := span <= 48*3600
+	rollupTable := "probe_rollup_5m"
+	if span > 14*86400 {
+		rollupTable = "probe_rollup_1h"
+	}
+
+	serverStats := make([]model.ServerStabilityStat, 0, len(servers))
+	gradeDist := map[string]int{
+		model.GradeExcellent: 0,
+		model.GradeGood:      0,
+		model.GradeFair:      0,
+		model.GradePoor:      0,
+	}
+
+	var totalSamples int
+	var totalOk int
+	var onlineCount int
+	var sumAvgLatency float64
+	var latencyServers int
+	var sumP95Latency float64
+	var p95Servers int
+	var sumJitter float64
+	var jitterServers int
+	var sumLoss float64
+	var lossServers int
+	var sumScore float64
+	var totalOutages int
+	var totalRouteChanges int
+
+	for _, srv := range servers {
+		var st model.ServerStabilityStat
+		if useRaw {
+			st, err = s.computeServerStatRaw(ctx, srv, probeNodeID, fromUnix, toUnix)
+			if err != nil {
+				return nil, err
+			}
+			if st.SampleCount == 0 {
+				st, err = s.computeServerStatRollup(ctx, "probe_rollup_5m", srv, probeNodeID, fromUnix, toUnix)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			st, err = s.computeServerStatRollup(ctx, rollupTable, srv, probeNodeID, fromUnix, toUnix)
+			if err != nil {
+				return nil, err
+			}
+			if st.SampleCount == 0 && rollupTable == "probe_rollup_1h" {
+				st, err = s.computeServerStatRollup(ctx, "probe_rollup_5m", srv, probeNodeID, fromUnix, toUnix)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if st.SampleCount == 0 {
+				st, err = s.computeServerStatRaw(ctx, srv, probeNodeID, fromUnix, toUnix)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		if ts, ok := traceStats[srv.ID]; ok {
+			st.RouteCheckCount = ts.checkCount
+			st.RouteChangeCount = ts.changeCount
+			st.DetourCount = ts.detourCount
+			if ts.latest != nil {
+				st.EntryCountry = ts.latest.EntryCountry
+				st.EntryCountryName = ts.latest.EntryCountryName
+				st.EntryASN = ts.latest.EntryASN
+				st.EntryOrg = ts.latest.EntryOrg
+				st.PrimaryCarrier = ts.latest.PrimaryCarrier
+				st.LatestPath = ts.latest.CountryPath
+				st.LatestDetour = ts.latest.IsDetour
+				st.LatestDetourReason = ts.latest.DetourReason
+				if st.ResolvedIP == "" {
+					st.ResolvedIP = ts.latest.ResolvedIP
+				}
+			}
+		}
+
+		if st.SampleCount > 0 {
+			st.StabilityScore, st.StabilityGrade = model.ScoreStability(
+				st.UptimePct, st.LatencyAvgMs, st.JitterAvgMs, st.LossAvgPct,
+				st.RouteChangeCount, st.DetourCount,
+			)
+		} else {
+			st.StabilityScore = 0
+			st.StabilityGrade = model.GradePoor
+		}
+
+		tl, tlErr := s.QueryTimeline(ctx, srv.ID, probeNodeID, fromUnix, toUnix, 48)
+		if tlErr == nil {
+			st.Timeline = tl
+		}
+
+		serverStats = append(serverStats, st)
+		gradeDist[st.StabilityGrade]++
+		totalSamples += st.SampleCount
+		totalOk += st.OkCount
+		totalOutages += st.OutageCount
+		totalRouteChanges += st.RouteChangeCount
+		if st.LatestReachable {
+			onlineCount++
+		}
+		if st.LatencyAvgMs > 0 {
+			sumAvgLatency += st.LatencyAvgMs
+			latencyServers++
+		}
+		if st.LatencyP95Ms > 0 {
+			sumP95Latency += st.LatencyP95Ms
+			p95Servers++
+		}
+		if st.SampleCount > 0 {
+			sumJitter += st.JitterAvgMs
+			jitterServers++
+			sumLoss += st.LossAvgPct
+			lossServers++
+		}
+		sumScore += st.StabilityScore
+	}
+
+	sort.SliceStable(serverStats, func(i, j int) bool {
+		if serverStats[i].StabilityScore != serverStats[j].StabilityScore {
+			return serverStats[i].StabilityScore > serverStats[j].StabilityScore
+		}
+		return serverStats[i].LatencyAvgMs < serverStats[j].LatencyAvgMs
+	})
+
+	report := &model.StabilitySummary{
+		Range:             normRange,
+		ProbeNodeID:       probeNodeID,
+		ProbeNodeName:     probeName,
+		GeneratedAt:       now.Format(time.RFC3339),
+		FromUnix:          fromUnix,
+		ToUnix:            toUnix,
+		ServerCount:       len(serverStats),
+		OnlineServerCount: onlineCount,
+		TotalSamples:      totalSamples,
+		GradeDistribution: gradeDist,
+		TotalOutages:      totalOutages,
+		TotalRouteChanges: totalRouteChanges,
+		TotalAlerts:       len(recentEvents),
+		Timeline:          globalTimeline,
+		Servers:           serverStats,
+		RecentEvents:      recentEvents,
+	}
+
+	if totalSamples > 0 {
+		report.OverallUptimePct = round2((float64(totalOk) / float64(totalSamples)) * 100.0)
+	}
+	if latencyServers > 0 {
+		report.OverallAvgLatencyMs = round2(sumAvgLatency / float64(latencyServers))
+	}
+	if p95Servers > 0 {
+		report.OverallP95LatencyMs = round2(sumP95Latency / float64(p95Servers))
+	}
+	if jitterServers > 0 {
+		report.OverallJitterMs = round2(sumJitter / float64(jitterServers))
+	}
+	if lossServers > 0 {
+		report.OverallAvgLossPct = round2(sumLoss / float64(lossServers))
+	}
+	if len(serverStats) > 0 {
+		report.StabilityScore = round1(sumScore / float64(len(serverStats)))
+		report.StabilityGrade = model.GradeForScore(report.StabilityScore)
+		best := serverStats[0]
+		worst := serverStats[len(serverStats)-1]
+		report.BestServerID = best.ServerID
+		report.BestServerName = best.ServerName
+		report.BestServerScore = best.StabilityScore
+		report.WorstServerID = worst.ServerID
+		report.WorstServerName = worst.ServerName
+		report.WorstServerScore = worst.StabilityScore
+	} else {
+		report.StabilityGrade = model.GradePoor
+	}
+
+	report.Summary, report.Recommendations = buildReportNarrative(report)
+	return report, nil
+}
+
+func (s *Store) computeServerStatRaw(
+	ctx context.Context,
+	srv model.ServerTarget,
+	probeNodeID string,
+	fromUnix, toUnix int64,
+) (model.ServerStabilityStat, error) {
+	st := model.ServerStabilityStat{
+		ServerID:   srv.ID,
+		ServerName: srv.Name,
+		GroupName:  srv.GroupName,
+		Host:       srv.Host,
+		TCPPort:    srv.TCPPort,
+	}
+
+	query := `
+SELECT probe_node_id, ts_unix, resolved_ip, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
+FROM probe_samples
+WHERE server_id = ? AND ts_unix >= ? AND ts_unix <= ?`
+	args := []any{srv.ID, fromUnix, toUnix}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` ORDER BY ts_unix ASC, id ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return st, fmt.Errorf("compute raw stability stat (%s): %w", srv.ID, err)
+	}
+	defer rows.Close()
+
+	var latencies []float64
+	var sumLat, sumJitter, sumLoss float64
+	prevReachableByProbe := make(map[string]bool)
+	seenProbe := make(map[string]bool)
+
+	for rows.Next() {
+		var pNode, resolvedIP string
+		var ts int64
+		var effMs, effJit, effLoss float64
+		var reachInt int
+		if err := rows.Scan(&pNode, &ts, &resolvedIP, &effMs, &effJit, &effLoss, &reachInt); err != nil {
+			return st, err
+		}
+		reachable := reachInt != 0
+		st.SampleCount++
+		sumLoss += effLoss
+		if effLoss > st.LossMaxPct {
+			st.LossMaxPct = effLoss
+		}
+		if resolvedIP != "" {
+			st.ResolvedIP = resolvedIP
+		}
+		if reachable {
+			st.OkCount++
+			if effMs > 0 {
+				latencies = append(latencies, effMs)
+				sumLat += effMs
+			}
+			sumJitter += effJit
+		} else {
+			st.FailCount++
+			if !seenProbe[pNode] || prevReachableByProbe[pNode] {
+				st.OutageCount++
+			}
+		}
+		seenProbe[pNode] = true
+		prevReachableByProbe[pNode] = reachable
+		st.LatestReachable = reachable
+		st.LatestLatencyMs = round2(effMs)
+		st.LatestTestedAt = unixToRFC3339(ts)
+	}
+	if err := rows.Err(); err != nil {
+		return st, err
+	}
+
+	if st.SampleCount > 0 {
+		st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
+		st.LossAvgPct = round2(sumLoss / float64(st.SampleCount))
+		st.LossMaxPct = round2(st.LossMaxPct)
+	}
+	if st.OkCount > 0 {
+		st.JitterAvgMs = round2(sumJitter / float64(st.OkCount))
+	}
+	if len(latencies) > 0 {
+		sort.Float64s(latencies)
+		st.LatencyMinMs = round2(latencies[0])
+		st.LatencyAvgMs = round2(sumLat / float64(len(latencies)))
+		st.LatencyP50Ms = round2(percentileSorted(latencies, 0.50))
+		st.LatencyP95Ms = round2(percentileSorted(latencies, 0.95))
+		st.LatencyP99Ms = round2(percentileSorted(latencies, 0.99))
+		st.LatencyMaxMs = round2(latencies[len(latencies)-1])
+	}
+
+	return st, nil
+}
+
+func (s *Store) computeServerStatRollup(
+	ctx context.Context,
+	tableName string,
+	srv model.ServerTarget,
+	probeNodeID string,
+	fromUnix, toUnix int64,
+) (model.ServerStabilityStat, error) {
+	st := model.ServerStabilityStat{
+		ServerID:   srv.ID,
+		ServerName: srv.Name,
+		GroupName:  srv.GroupName,
+		Host:       srv.Host,
+		TCPPort:    srv.TCPPort,
+	}
+
+	query := fmt.Sprintf(`
+SELECT probe_node_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+FROM %s
+WHERE server_id = ? AND bucket_unix >= ? AND bucket_unix <= ?`, tableName)
+	args := []any{srv.ID, fromUnix, toUnix}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` ORDER BY bucket_unix ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return st, fmt.Errorf("compute %s stability stat (%s): %w", tableName, srv.ID, err)
+	}
+	defer rows.Close()
+
+	var avgSamples, p95Samples []float64
+	var weightedMs, weightedJit, weightedLoss float64
+	minMs := math.MaxFloat64
+	prevOkByProbe := make(map[string]bool)
+	seenProbe := make(map[string]bool)
+
+	for rows.Next() {
+		var pNode string
+		var bUnix int64
+		var sCount, okCount int
+		var avgMs, p95Ms, maxMs, avgJit, avgLoss float64
+		if err := rows.Scan(&pNode, &bUnix, &sCount, &okCount, &avgMs, &p95Ms, &maxMs, &avgJit, &avgLoss); err != nil {
+			return st, err
+		}
+		st.SampleCount += sCount
+		st.OkCount += okCount
+		st.FailCount += sCount - okCount
+		weightedLoss += avgLoss * float64(sCount)
+		if avgLoss > st.LossMaxPct {
+			st.LossMaxPct = avgLoss
+		}
+		if okCount > 0 {
+			weightedMs += avgMs * float64(okCount)
+			weightedJit += avgJit * float64(okCount)
+			if avgMs > 0 {
+				avgSamples = append(avgSamples, avgMs)
+				if avgMs < minMs {
+					minMs = avgMs
+				}
+			}
+			if p95Ms > 0 {
+				p95Samples = append(p95Samples, p95Ms)
+			}
+			if maxMs > st.LatencyMaxMs {
+				st.LatencyMaxMs = maxMs
+			}
+		} else {
+			if !seenProbe[pNode] || prevOkByProbe[pNode] {
+				st.OutageCount++
+			}
+		}
+		seenProbe[pNode] = true
+		prevOkByProbe[pNode] = okCount > 0
+		st.LatestReachable = okCount > 0
+		st.LatestLatencyMs = round2(avgMs)
+		st.LatestTestedAt = unixToRFC3339(bUnix)
+	}
+	if err := rows.Err(); err != nil {
+		return st, err
+	}
+
+	if st.SampleCount > 0 {
+		st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
+		st.LossAvgPct = round2(weightedLoss / float64(st.SampleCount))
+		st.LossMaxPct = round2(st.LossMaxPct)
+	}
+	if st.OkCount > 0 {
+		st.LatencyAvgMs = round2(weightedMs / float64(st.OkCount))
+		st.JitterAvgMs = round2(weightedJit / float64(st.OkCount))
+	}
+	if len(avgSamples) > 0 {
+		sort.Float64s(avgSamples)
+		if minMs < math.MaxFloat64 {
+			st.LatencyMinMs = round2(minMs)
+		}
+		st.LatencyP50Ms = round2(percentileSorted(avgSamples, 0.50))
+	}
+	if len(p95Samples) > 0 {
+		sort.Float64s(p95Samples)
+		st.LatencyP95Ms = round2(percentileSorted(p95Samples, 0.95))
+		st.LatencyP99Ms = round2(percentileSorted(p95Samples, 0.99))
+	}
+	st.LatencyMaxMs = round2(st.LatencyMaxMs)
+
+	return st, nil
+}
+
+type samplePairKey struct {
+	serverID    string
+	probeNodeID string
+}
+
+func (s *Store) loadLatestSamplesMap(ctx context.Context) (map[samplePairKey]model.ProbeSample, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+SELECT p.id, p.server_id, p.probe_node_id, p.ts_unix, p.resolved_ip, p.dns_ms,
+       p.tcp_min_ms, p.tcp_avg_ms, p.tcp_max_ms, p.tcp_jitter_ms, p.tcp_fail_pct,
+       p.icmp_min_ms, p.icmp_avg_ms, p.icmp_max_ms, p.icmp_jitter_ms, p.icmp_loss_pct,
+       p.http_status, p.http_ms, p.effective_ms, p.effective_jitter_ms, p.effective_loss_pct,
+       p.reachable, p.error_msg
+FROM probe_samples p
+INNER JOIN (
+	SELECT server_id, probe_node_id, MAX(id) AS max_id
+	FROM probe_samples
+	GROUP BY server_id, probe_node_id
+) latest ON p.id = latest.max_id`)
+	if err != nil {
+		return nil, fmt.Errorf("load latest samples: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[samplePairKey]model.ProbeSample)
+	for rows.Next() {
+		var sample model.ProbeSample
+		var reach int
+		if err := rows.Scan(
+			&sample.ID, &sample.ServerID, &sample.ProbeNodeID, &sample.TsUnix, &sample.ResolvedIP, &sample.DNSMs,
+			&sample.TCPMinMs, &sample.TCPAvgMs, &sample.TCPMaxMs, &sample.TCPJitterMs, &sample.TCPFailPct,
+			&sample.ICMPMinMs, &sample.ICMPAvgMs, &sample.ICMPMaxMs, &sample.ICMPJitterMs, &sample.ICMPLossPct,
+			&sample.HTTPStatus, &sample.HTTPMs, &sample.EffectiveMs, &sample.EffectiveJitterMs, &sample.EffectiveLossPct,
+			&reach, &sample.ErrorMsg,
+		); err != nil {
+			return nil, err
+		}
+		sample.Reachable = reach != 0
+		sample.Timestamp = unixToRFC3339(sample.TsUnix)
+		res[samplePairKey{serverID: sample.ServerID, probeNodeID: sample.ProbeNodeID}] = sample
+	}
+	return res, rows.Err()
+}
+
+func (s *Store) loadLatestTracesMap(ctx context.Context) (map[samplePairKey]model.TracerouteSnapshot, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+SELECT t.id, t.server_id, t.probe_node_id, t.ts_unix, t.resolved_ip,
+       t.entry_country, t.entry_country_name, t.entry_asn, t.entry_org,
+       t.hop_count, t.hops_json, t.country_path_json, t.carrier_tags_json,
+       t.primary_carrier, t.is_detour, t.detour_reason, t.path_signature
+FROM traceroute_snapshots t
+INNER JOIN (
+	SELECT server_id, probe_node_id, MAX(id) AS max_id
+	FROM traceroute_snapshots
+	GROUP BY server_id, probe_node_id
+) latest ON t.id = latest.max_id`)
+	if err != nil {
+		return nil, fmt.Errorf("load latest traces: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[samplePairKey]model.TracerouteSnapshot)
+	for rows.Next() {
+		snap, scanErr := scanTracerouteSnapshot(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		res[samplePairKey{serverID: snap.ServerID, probeNodeID: snap.ProbeNodeID}] = snap
+	}
+	return res, rows.Err()
+}
+
+func (s *Store) load24hUptimeMap(ctx context.Context, probeNodeID string, fromUnix int64) (map[string]float64, error) {
+	query := `
+SELECT server_id, COUNT(1) AS total, SUM(CASE WHEN reachable != 0 THEN 1 ELSE 0 END) AS ok
+FROM probe_samples
+WHERE ts_unix >= ?`
+	args := []any{fromUnix}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` GROUP BY server_id`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]float64)
+	for rows.Next() {
+		var srvID string
+		var total, ok int
+		if err := rows.Scan(&srvID, &total, &ok); err != nil {
+			return nil, err
+		}
+		if total > 0 {
+			out[srvID] = round2((float64(ok) / float64(total)) * 100.0)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) loadRecentSparklines(ctx context.Context, probeNodeID string, maxPerServer int) (map[string][]float64, error) {
+	if maxPerServer <= 0 {
+		maxPerServer = 24
+	}
+	fromUnix := time.Now().UTC().Add(-6 * time.Hour).Unix()
+	query := `
+SELECT server_id, ts_unix, effective_ms, reachable
+FROM probe_samples
+WHERE ts_unix >= ?`
+	args := []any{fromUnix}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` ORDER BY ts_unix ASC, id ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	raw := make(map[string][]float64)
+	for rows.Next() {
+		var srvID string
+		var ts int64
+		var effMs float64
+		var reach int
+		if err := rows.Scan(&srvID, &ts, &effMs, &reach); err != nil {
+			return nil, err
+		}
+		if reach == 0 {
+			raw[srvID] = append(raw[srvID], 0)
+		} else {
+			raw[srvID] = append(raw[srvID], round2(effMs))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string][]float64, len(raw))
+	for srvID, vals := range raw {
+		if len(vals) > maxPerServer {
+			vals = vals[len(vals)-maxPerServer:]
+		}
+		out[srvID] = vals
+	}
+	return out, nil
+}
+
+type traceWindowAgg struct {
+	checkCount  int
+	changeCount int
+	detourCount int
+	latest      *model.TracerouteSnapshot
+}
+
+func (s *Store) loadTraceWindowStats(ctx context.Context, probeNodeID string, fromUnix, toUnix int64) (map[string]traceWindowAgg, error) {
+	query := `
+SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
+       entry_country, entry_country_name, entry_asn, entry_org,
+       hop_count, hops_json, country_path_json, carrier_tags_json,
+       primary_carrier, is_detour, detour_reason, path_signature
+FROM traceroute_snapshots
+WHERE ts_unix >= ? AND ts_unix <= ?`
+	args := []any{fromUnix, toUnix}
+	if probeNodeID != "" && probeNodeID != "all" {
+		query += ` AND probe_node_id = ?`
+		args = append(args, probeNodeID)
+	}
+	query += ` ORDER BY ts_unix ASC, id ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("load trace window stats: %w", err)
+	}
+	defer rows.Close()
+
+	res := make(map[string]traceWindowAgg)
+	lastSig := make(map[samplePairKey]string)
+	for rows.Next() {
+		snap, scanErr := scanTracerouteSnapshot(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		agg := res[snap.ServerID]
+		agg.checkCount++
+		if snap.IsDetour {
+			agg.detourCount++
+		}
+		pk := samplePairKey{serverID: snap.ServerID, probeNodeID: snap.ProbeNodeID}
+		if snap.PathSignature != "" {
+			if prev, exists := lastSig[pk]; exists && prev != "" && prev != snap.PathSignature {
+				agg.changeCount++
+			}
+			lastSig[pk] = snap.PathSignature
+		}
+		cp := snap
+		agg.latest = &cp
+		res[snap.ServerID] = agg
+	}
+	return res, rows.Err()
+}
+
+func resolveAssignedProbes(srv model.ServerTarget, probers []model.MonitorNode) []model.MonitorNode {
+	if len(srv.ProbeNodeIDs) == 0 {
+		return probers
+	}
+	allowed := make(map[string]struct{}, len(srv.ProbeNodeIDs))
+	for _, id := range srv.ProbeNodeIDs {
+		allowed[id] = struct{}{}
+	}
+	out := make([]model.MonitorNode, 0, len(srv.ProbeNodeIDs))
+	for _, pn := range probers {
+		if _, ok := allowed[pn.ID]; ok {
+			out = append(out, pn)
+		}
+	}
+	return out
+}
+
+func buildAggregatedView(
+	srv model.ServerTarget,
+	viewProbeID string,
+	assignedProbes []model.MonitorNode,
+	nodeMap map[string]model.MonitorNode,
+	latestSamples map[samplePairKey]model.ProbeSample,
+	latestTraces map[samplePairKey]model.TracerouteSnapshot,
+	uptime24h float64,
+	sparkline []float64,
+) model.AggregatedServerView {
+	view := model.AggregatedServerView{
+		Server:       srv,
+		ProbeNodeID:  viewProbeID,
+		TotalProbes:  len(assignedProbes),
+		UptimePct24h: uptime24h,
+		Sparkline:    sparkline,
+		PerProbe:     make([]model.ProbeMetricSummary, 0, len(assignedProbes)),
+	}
+	if srv.BoundAgentID != "" {
+		if agentNode, ok := nodeMap[srv.BoundAgentID]; ok {
+			cp := agentNode
+			view.BoundAgent = &cp
+		}
+	}
+
+	var bestSample *model.ProbeSample
+	var bestProbe *model.MonitorNode
+	var bestTrace *model.TracerouteSnapshot
+	var fallbackSample *model.ProbeSample
+	var fallbackTrace *model.TracerouteSnapshot
+
+	for i := range assignedProbes {
+		pn := assignedProbes[i]
+		pk := samplePairKey{serverID: srv.ID, probeNodeID: pn.ID}
+		summary := model.ProbeMetricSummary{
+			ProbeNodeID:     pn.ID,
+			ProbeName:       pn.Name,
+			ProbeRegionCode: pn.RegionCode,
+			ProbeRegionName: pn.RegionName,
+			ProbeStatus:     pn.Status,
+			OriginLatitude:  pn.Latitude,
+			OriginLongitude: pn.Longitude,
+		}
+		if smp, ok := latestSamples[pk]; ok {
+			cp := smp
+			summary.LatestSample = &cp
+			if fallbackSample == nil || cp.TsUnix > fallbackSample.TsUnix {
+				fallbackSample = &cp
+			}
+			if cp.Reachable {
+				view.OnlineProbes++
+				sc, gr := model.ScoreStability(100, cp.EffectiveMs, cp.EffectiveJitterMs, cp.EffectiveLossPct, 0, 0)
+				summary.StabilityScore = sc
+				summary.StabilityGrade = gr
+				if bestSample == nil || (cp.EffectiveMs > 0 && (bestSample.EffectiveMs <= 0 || cp.EffectiveMs < bestSample.EffectiveMs)) {
+					bestSample = &cp
+					pCopy := pn
+					bestProbe = &pCopy
+				}
+			} else {
+				summary.StabilityScore = 0
+				summary.StabilityGrade = model.GradePoor
+			}
+		}
+		if tr, ok := latestTraces[pk]; ok {
+			cp := tr
+			summary.LatestTrace = &cp
+			if fallbackTrace == nil || cp.TsUnix > fallbackTrace.TsUnix {
+				fallbackTrace = &cp
+			}
+			if bestProbe != nil && bestProbe.ID == pn.ID {
+				bestTrace = &cp
+			}
+		}
+		view.PerProbe = append(view.PerProbe, summary)
+	}
+
+	chosenSample := bestSample
+	if chosenSample == nil {
+		chosenSample = fallbackSample
+	}
+	if bestProbe != nil {
+		if tr, ok := latestTraces[samplePairKey{serverID: srv.ID, probeNodeID: bestProbe.ID}]; ok {
+			cp := tr
+			bestTrace = &cp
+		}
+	}
+	chosenTrace := bestTrace
+	if chosenTrace == nil {
+		chosenTrace = fallbackTrace
+	}
+
+	if chosenSample != nil {
+		view.ResolvedIP = chosenSample.ResolvedIP
+		view.Reachable = chosenSample.Reachable
+		view.DNSLatencyMs = chosenSample.DNSMs
+		view.TCPMinMs = chosenSample.TCPMinMs
+		view.TCPAvgMs = chosenSample.TCPAvgMs
+		view.TCPMaxMs = chosenSample.TCPMaxMs
+		view.TCPJitterMs = chosenSample.TCPJitterMs
+		view.TCPFailPct = chosenSample.TCPFailPct
+		view.ICMPMinMs = chosenSample.ICMPMinMs
+		view.ICMPAvgMs = chosenSample.ICMPAvgMs
+		view.ICMPMaxMs = chosenSample.ICMPMaxMs
+		view.ICMPJitterMs = chosenSample.ICMPJitterMs
+		view.ICMPLossPct = chosenSample.ICMPLossPct
+		view.HTTPStatus = chosenSample.HTTPStatus
+		view.HTTPMs = chosenSample.HTTPMs
+		view.EffectiveMs = chosenSample.EffectiveMs
+		view.EffectiveJitterMs = chosenSample.EffectiveJitterMs
+		view.EffectiveLossPct = chosenSample.EffectiveLossPct
+		view.LatestTestedAt = chosenSample.Timestamp
+		view.LatestTestedUnix = chosenSample.TsUnix
+		view.LatestError = chosenSample.ErrorMsg
+	}
+
+	if bestProbe != nil {
+		view.BestProbeNodeID = bestProbe.ID
+		view.BestProbeName = bestProbe.Name
+		view.BestOriginCountry = bestProbe.RegionCode
+		view.BestOriginLat = bestProbe.Latitude
+		view.BestOriginLng = bestProbe.Longitude
+	} else if len(assignedProbes) > 0 {
+		view.BestProbeNodeID = assignedProbes[0].ID
+		view.BestProbeName = assignedProbes[0].Name
+		view.BestOriginCountry = assignedProbes[0].RegionCode
+		view.BestOriginLat = assignedProbes[0].Latitude
+		view.BestOriginLng = assignedProbes[0].Longitude
+	}
+
+	detourCount := 0
+	if chosenTrace != nil {
+		if view.ResolvedIP == "" {
+			view.ResolvedIP = chosenTrace.ResolvedIP
+		}
+		view.EntryCountry = chosenTrace.EntryCountry
+		view.EntryCountryName = chosenTrace.EntryCountryName
+		view.EntryASN = chosenTrace.EntryASN
+		view.EntryOrg = chosenTrace.EntryOrg
+		view.PrimaryCarrier = chosenTrace.PrimaryCarrier
+		view.CarrierTags = chosenTrace.CarrierTags
+		view.CountryPath = chosenTrace.CountryPath
+		view.HopCount = chosenTrace.HopCount
+		view.IsDetour = chosenTrace.IsDetour
+		view.DetourReason = chosenTrace.DetourReason
+		if chosenTrace.IsDetour {
+			detourCount = 1
+		}
+	}
+
+	effectiveUptime := view.UptimePct24h
+	if effectiveUptime == 0 && view.Reachable {
+		effectiveUptime = 100
+	}
+	if chosenSample != nil {
+		view.StabilityScore, view.StabilityGrade = model.ScoreStability(
+			effectiveUptime, view.EffectiveMs, view.EffectiveJitterMs, view.EffectiveLossPct, 0, detourCount,
+		)
+	} else {
+		view.StabilityScore = 0
+		view.StabilityGrade = model.GradePoor
+	}
+
+	return view
+}
+
+func buildReportNarrative(r *model.StabilitySummary) (string, []string) {
+	if r.ServerCount == 0 || r.TotalSamples == 0 {
+		return "所选时间窗口内暂无有效监测样本，请确认后台持续监测已开启且探针节点在线。", []string{
+			"检查管理后台运行总控中的全局持续监测开关与探针在线状态。",
+		}
+	}
+
+	summary := fmt.Sprintf(
+		"在 %s 统计周期内（视角：%s），共监测 %d 台服务器，采集 %d 次有效样本；整体在线率 %.2f%%，平均延迟 %.1f ms（P95 %.1f ms），平均丢包 %.2f%%，综合稳定性评分 %.1f。",
+		r.Range, r.ProbeNodeName, r.ServerCount, r.TotalSamples,
+		r.OverallUptimePct, r.OverallAvgLatencyMs, r.OverallP95LatencyMs, r.OverallAvgLossPct, r.StabilityScore,
+	)
+
+	var recs []string
+	if r.TotalOutages > 0 {
+		recs = append(recs, fmt.Sprintf("周期内检测到 %d 次中断事件，建议核查最差服务器 %s（评分 %.1f）的链路稳定性与主机负载。", r.TotalOutages, r.WorstServerName, r.WorstServerScore))
+	}
+	if r.TotalRouteChanges > 0 {
+		recs = append(recs, fmt.Sprintf("监测到 %d 次路由路径漂移，建议在详情抽屉核对各探针点的逐跳 Traceroute 记录。", r.TotalRouteChanges))
+	}
+	if r.OverallAvgLossPct >= 2.0 {
+		recs = append(recs, fmt.Sprintf("整体平均丢包率为 %.2f%%，建议排查高峰时段跨网出口拥塞或切换更优骨干线路。", r.OverallAvgLossPct))
+	}
+	if len(recs) == 0 {
+		recs = append(recs, "全部监测目标运行平稳，延迟与丢包处于健康区间，可继续保持当前探测周期与告警阈值。")
+	}
+	return summary, recs
+}
+
+func scanTracerouteSnapshot(sc rowScanner) (model.TracerouteSnapshot, error) {
+	var tr model.TracerouteSnapshot
+	var hopsJSON, pathJSON, carrierJSON string
+	var isDetour int
+	if err := sc.Scan(
+		&tr.ID, &tr.ServerID, &tr.ProbeNodeID, &tr.TsUnix, &tr.ResolvedIP,
+		&tr.EntryCountry, &tr.EntryCountryName, &tr.EntryASN, &tr.EntryOrg,
+		&tr.HopCount, &hopsJSON, &pathJSON, &carrierJSON,
+		&tr.PrimaryCarrier, &isDetour, &tr.DetourReason, &tr.PathSignature,
+	); err != nil {
+		return model.TracerouteSnapshot{}, err
+	}
+	tr.IsDetour = intToBool(isDetour)
+	tr.Timestamp = unixToRFC3339(tr.TsUnix)
+	if hopsJSON != "" {
+		_ = json.Unmarshal([]byte(hopsJSON), &tr.Hops)
+	}
+	if pathJSON != "" {
+		_ = json.Unmarshal([]byte(pathJSON), &tr.CountryPath)
+	}
+	if carrierJSON != "" {
+		_ = json.Unmarshal([]byte(carrierJSON), &tr.CarrierTags)
+	}
+	return tr, nil
+}
+
+func scanHostMetric(sc rowScanner) (model.HostMetric, error) {
+	var m model.HostMetric
+	var memU, memT, swapU, swapT, diskU, diskT, rxB, txB, rxT, txT, up int64
+	if err := sc.Scan(
+		&m.ID, &m.NodeID, &m.TsUnix, &m.CPUPct, &m.Load1, &m.Load5, &m.Load15,
+		&memU, &memT, &swapU, &swapT, &diskU, &diskT,
+		&rxB, &txB, &rxT, &txT, &m.TCPConns, &up,
+	); err != nil {
+		return model.HostMetric{}, err
+	}
+	m.MemUsed = uint64(maxInt64(0, memU))
+	m.MemTotal = uint64(maxInt64(0, memT))
+	m.SwapUsed = uint64(maxInt64(0, swapU))
+	m.SwapTotal = uint64(maxInt64(0, swapT))
+	m.DiskUsed = uint64(maxInt64(0, diskU))
+	m.DiskTotal = uint64(maxInt64(0, diskT))
+	m.NetRxBps = uint64(maxInt64(0, rxB))
+	m.NetTxBps = uint64(maxInt64(0, txB))
+	m.NetRxTotal = uint64(maxInt64(0, rxT))
+	m.NetTxTotal = uint64(maxInt64(0, txT))
+	m.UptimeSec = uint64(maxInt64(0, up))
+	m.Timestamp = unixToRFC3339(m.TsUnix)
+	return m, nil
+}
+
+func computeBucketSizeSec(fromUnix, toUnix int64, maxPoints int, minStep int64) int64 {
+	if minStep < 1 {
+		minStep = 1
+	}
+	span := toUnix - fromUnix
+	if span <= 0 || maxPoints <= 0 {
+		return minStep
+	}
+	ideal := span / int64(maxPoints)
+	if ideal <= minStep {
+		return minStep
+	}
+	// Round up to a clean multiple of minStep.
+	rem := ideal % minStep
+	if rem > 0 {
+		ideal += minStep - rem
+	}
+	return ideal
+}
+
+func percentileFloat64(vals []float64, p float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := make([]float64, len(vals))
+	copy(cp, vals)
+	sort.Float64s(cp)
+	return percentileSorted(cp, p)
+}
+
+func percentileSorted(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	if p <= 0 {
+		return sorted[0]
+	}
+	if p >= 1 {
+		return sorted[len(sorted)-1]
+	}
+	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

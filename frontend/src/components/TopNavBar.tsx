@@ -1,0 +1,392 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  ChevronDown,
+  Cpu,
+  Eye,
+  EyeOff,
+  FileBarChart2,
+  Globe2,
+  Lock,
+  Moon,
+  Radio,
+  Search,
+  Shield,
+  Sun,
+} from 'lucide-react'
+import type { DashboardTab, MonitorNode, ThemeMode } from '../types/api'
+import { getCountryNameZh } from '../utils/geoCoords'
+import { usePrivacy } from '../utils/privacy'
+import { CountryBadge } from './CountryBadge'
+import { BrandLogo, SegmentedControl, cn } from './ui'
+
+interface TopNavBarProps {
+  siteName: string
+  monitoringEnabled: boolean
+  sseConnected: boolean
+  isDemo: boolean
+  activeTab: DashboardTab
+  onSelectTab: (tab: DashboardTab) => void
+  probes: MonitorNode[]
+  activeProbeId: string
+  onSelectProbe: (probeId: string) => void
+  serverCount: number
+  onlineServerCount: number
+  agentCount: number
+  onlineAgentCount: number
+  theme: ThemeMode
+  onToggleTheme: () => void
+  onOpenCommandPalette: () => void
+  onOpenAdmin: () => void
+  authenticated: boolean
+}
+
+export function TopNavBar({
+  siteName,
+  monitoringEnabled,
+  sseConnected,
+  isDemo,
+  activeTab,
+  onSelectTab,
+  probes,
+  activeProbeId,
+  onSelectProbe,
+  serverCount,
+  onlineServerCount,
+  agentCount,
+  onlineAgentCount,
+  theme,
+  onToggleTheme,
+  onOpenCommandPalette,
+  onOpenAdmin,
+  authenticated,
+}: TopNavBarProps) {
+  const { privacyMode, enforced, togglePrivacyMode } = usePrivacy()
+  const [probeMenuOpen, setProbeMenuOpen] = useState(false)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!probeMenuOpen) return
+    const handleOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setProbeMenuOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', handleOutside)
+    return () => window.removeEventListener('mousedown', handleOutside)
+  }, [probeMenuOpen])
+
+  const onlineProbes = probes.filter((p) => p.status === 'online').length
+  const selectedProbe =
+    activeProbeId !== 'all'
+      ? probes.find((p) => p.id === activeProbeId) ?? null
+      : null
+
+  return (
+    <header className="flex h-13 shrink-0 items-center justify-between gap-1.5 border-b border-zinc-200/90 bg-white/95 px-2.5 backdrop-blur-md sm:gap-3 sm:px-4 dark:border-white/[0.08] dark:bg-[#0C0C0F]/95">
+      {/* Left: Brand + Live Status Pill + Vantage Point Switcher */}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5 lg:flex-none">
+        <button
+          type="button"
+          onClick={() => onSelectTab('topology')}
+          className="flex shrink-0 cursor-pointer items-center gap-1.5 text-left sm:gap-2"
+        >
+          <BrandLogo className="h-7 w-7" />
+          <span className="text-[13px] font-semibold tracking-[-0.02em] text-zinc-950 sm:text-[14px] dark:text-zinc-50">
+            {siteName || 'OwnCore.Ping'}
+          </span>
+        </button>
+
+        {/* Live Status Pill */}
+        <span
+          title={
+            monitoringEnabled
+              ? sseConnected
+                ? '后台 7×24 监测运行中 · 实时数据流已连接'
+                : '后台监测运行中'
+              : '全局持续监测已由管理员暂停'
+          }
+          className={cn(
+            'hidden shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium md:inline-flex',
+            monitoringEnabled
+              ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300'
+              : 'border-zinc-200/90 bg-zinc-100/90 text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-400',
+          )}
+        >
+          <span className="relative flex h-1.5 w-1.5">
+            {monitoringEnabled && (
+              <span className="radar-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+            )}
+            <span
+              className={cn(
+                'relative inline-flex h-1.5 w-1.5 rounded-full',
+                monitoringEnabled ? 'bg-emerald-500' : 'bg-zinc-400',
+              )}
+            />
+          </span>
+          <span>{monitoringEnabled ? '持续监测中' : '已暂停'}</span>
+        </span>
+
+        {isDemo && (
+          <span className="hidden shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 xl:inline-flex dark:border-amber-400/25 dark:text-amber-300">
+            演示数据
+          </span>
+        )}
+
+        <span className="hidden h-4 w-px shrink-0 bg-zinc-200/90 md:inline-block dark:bg-white/[0.08]" />
+
+        {/* Vantage Point Switcher */}
+        <div ref={menuRef} className="relative min-w-0">
+          <button
+            type="button"
+            onClick={() => setProbeMenuOpen((v) => !v)}
+            className={cn(
+              'flex h-8 w-full max-w-[104px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-medium transition sm:max-w-[175px] sm:gap-2 sm:px-2.5 sm:text-[12px] md:max-w-[200px] xl:max-w-[235px]',
+              probeMenuOpen
+                ? 'border-blue-500/50 bg-blue-500/[0.06] text-zinc-950 dark:border-blue-400/45 dark:bg-blue-500/[0.1] dark:text-zinc-50'
+                : 'border-zinc-200/90 bg-[#FBFBFD] text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-200 dark:hover:border-white/[0.16] dark:hover:bg-[#18181D]',
+            )}
+          >
+            {selectedProbe ? (
+              <>
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                    selectedProbe.status === 'online'
+                      ? 'bg-emerald-500'
+                      : 'bg-zinc-400 dark:bg-zinc-600',
+                  )}
+                />
+                {selectedProbe.regionCode && (
+                  <span className="hidden sm:inline-flex">
+                    <CountryBadge
+                      code={selectedProbe.regionCode}
+                      labelMode="zh"
+                      size="xs"
+                    />
+                  </span>
+                )}
+                <span className="truncate">{selectedProbe.name}</span>
+              </>
+            ) : (
+              <>
+                <Globe2 className="h-3.5 w-3.5 shrink-0 text-blue-500" strokeWidth={1.75} />
+                <span className="truncate">全部汇聚视图</span>
+                <span className="num-tabular hidden shrink-0 rounded bg-zinc-200/80 px-1 py-px text-[10px] text-zinc-600 sm:inline dark:bg-white/[0.08] dark:text-zinc-300">
+                  {onlineProbes}/{probes.length}
+                </span>
+              </>
+            )}
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+          </button>
+
+          {probeMenuOpen && (
+            <div className="modal-enter absolute left-0 top-full z-40 mt-1.5 w-72 overflow-hidden rounded-xl border border-zinc-200/90 bg-white p-1.5 shadow-[0_18px_42px_-12px_rgba(15,23,42,0.2)] dark:border-white/[0.1] dark:bg-[#141418] dark:shadow-[0_24px_56px_-12px_rgba(0,0,0,0.85)]">
+              <div className="px-2 py-1 text-[10.5px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
+                切换探测点视角
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectProbe('all')
+                  setProbeMenuOpen(false)
+                }}
+                className={cn(
+                  'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] transition',
+                  activeProbeId === 'all'
+                    ? 'bg-blue-500/10 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                    : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Globe2 className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                  <div className="min-w-0">
+                    <div className="truncate">全部汇聚视图</div>
+                    <div className="text-[10.5px] font-normal text-zinc-400 dark:text-zinc-500">
+                      自动汇总多探针最优延迟与路径
+                    </div>
+                  </div>
+                </div>
+                <span className="num-tabular shrink-0 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                  {onlineProbes} 在线
+                </span>
+              </button>
+
+              {probes.length > 0 && (
+                <div className="my-1 h-px bg-zinc-200/75 dark:bg-white/[0.07]" />
+              )}
+
+              <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                {probes.map((p) => {
+                  const active = activeProbeId === p.id
+                  const online = p.status === 'online'
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectProbe(p.id)
+                        setProbeMenuOpen(false)
+                      }}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition',
+                        active
+                          ? 'bg-blue-500/10 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                          : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
+                      )}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 shrink-0 rounded-full',
+                            online ? 'bg-emerald-500' : 'bg-zinc-400 dark:bg-zinc-600',
+                          )}
+                        />
+                        <CountryBadge
+                          code={p.regionCode}
+                          fallbackName={p.regionName}
+                          labelMode="zh"
+                          size="xs"
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate">{p.name}</div>
+                          <div className="truncate text-[10px] font-normal text-zinc-400 dark:text-zinc-500">
+                            {p.regionName || getCountryNameZh(p.regionCode)} ·{' '}
+                            {p.role === 'center' ? '主控本机' : p.role === 'both' ? '双向探针' : '远端探针'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={cn(
+                          'shrink-0 text-[10px]',
+                          online
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-zinc-400 dark:text-zinc-500',
+                        )}
+                      >
+                        {online ? '在线' : '离线'}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Center: 4 Primary Dashboard Sub-Tabs */}
+      <nav aria-label="监控视图切换" className="hidden lg:flex">
+        <SegmentedControl<DashboardTab>
+          size="sm"
+          value={activeTab}
+          onChange={onSelectTab}
+          options={[
+            {
+              value: 'topology',
+              label: '路由拓扑',
+              icon: <Globe2 className="h-3.5 w-3.5" strokeWidth={1.75} />,
+              badge:
+                serverCount > 0 ? `${onlineServerCount}/${serverCount}` : undefined,
+            },
+            {
+              value: 'monitor',
+              label: '实时监控',
+              icon: <Radio className="h-3.5 w-3.5" strokeWidth={1.75} />,
+            },
+            {
+              value: 'agents',
+              label: '主机探针',
+              icon: <Cpu className="h-3.5 w-3.5" strokeWidth={1.75} />,
+              badge:
+                agentCount > 0 ? `${onlineAgentCount}/${agentCount}` : undefined,
+            },
+            {
+              value: 'report',
+              label: '稳定性汇报',
+              icon: <FileBarChart2 className="h-3.5 w-3.5" strokeWidth={1.75} />,
+            },
+          ]}
+        />
+      </nav>
+
+      {/* Right: Ctrl+K, Privacy Toggle, Theme Toggle, /admin Link */}
+      <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          title="快捷检索服务器、探针与主机 (Ctrl+K)"
+          className="flex h-8 w-8 cursor-pointer items-center justify-center gap-2 rounded-lg border border-zinc-200/90 bg-[#FBFBFD] text-[12px] text-zinc-500 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:w-auto sm:px-2.5 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-400 dark:hover:border-white/[0.16] dark:hover:text-zinc-100"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+          <span className="hidden xl:inline">检索</span>
+          <kbd className="hidden rounded border border-zinc-200/90 bg-white px-1 py-px font-mono-code text-[10px] text-zinc-400 sm:inline dark:border-white/[0.08] dark:bg-white/[0.05]">
+            Ctrl K
+          </kbd>
+        </button>
+
+        <button
+          type="button"
+          onClick={togglePrivacyMode}
+          disabled={enforced}
+          aria-pressed={privacyMode}
+          title={
+            enforced
+              ? '管理员已开启游客强制隐私脱敏（登录后可查看完整地址）'
+              : privacyMode
+                ? '隐私模式已开启：域名与 IP 已局部打码（点击关闭）'
+                : '开启隐私模式：部分隐藏服务器域名与 IP，便于截图分享'
+          }
+          className={cn(
+            'flex h-8 w-8 items-center justify-center gap-1.5 rounded-lg border text-[12px] font-medium transition md:w-auto md:px-2.5',
+            enforced ? 'cursor-default' : 'cursor-pointer',
+            privacyMode
+              ? 'border-violet-500/35 bg-violet-500/10 text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/15 dark:text-violet-300'
+              : 'border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:text-zinc-100',
+          )}
+        >
+          {enforced ? (
+            <Lock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+          ) : privacyMode ? (
+            <EyeOff className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+          ) : (
+            <Eye className="h-3.5 w-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
+          )}
+          <span className="hidden md:inline">
+            {enforced ? '强制脱敏' : privacyMode ? '已脱敏' : '隐私'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? '切换至浅色模式' : '切换至深色模式'}
+          aria-label="切换明暗主题"
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-zinc-200/90 bg-white text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:text-white"
+        >
+          {theme === 'dark' ? (
+            <Sun className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
+          ) : (
+            <Moon className="h-3.5 w-3.5 text-zinc-600" strokeWidth={1.75} />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenAdmin}
+          title="管理后台"
+          className="flex h-8 w-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white text-[12px] font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 sm:w-auto sm:px-2.5 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-200 dark:hover:border-white/[0.16] dark:hover:bg-[#1A1A20] dark:hover:text-white"
+        >
+          <Shield
+            className={cn(
+              'h-3.5 w-3.5 shrink-0',
+              authenticated ? 'text-blue-500' : 'text-zinc-400',
+            )}
+            strokeWidth={1.75}
+          />
+          <span className="hidden sm:inline">管理后台</span>
+        </button>
+      </div>
+    </header>
+  )
+}

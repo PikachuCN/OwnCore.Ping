@@ -1,0 +1,407 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  Database,
+  Download,
+  KeyRound,
+  Save,
+  Shield,
+  Upload,
+} from 'lucide-react'
+import { api } from '../../api/client'
+import {
+  Badge,
+  Button,
+  FieldInput,
+  PageHeader,
+  SectionHeader,
+  SettingRow,
+  SurfaceCard,
+  ToggleSwitch,
+} from '../../components/ui'
+import type { GeoDBStatus, SystemSettings } from '../../types/api'
+import {
+  extractErrorMessage,
+  formatBytes,
+  formatDateTime,
+} from '../../utils/format'
+
+interface AdminSystemPageProps {
+  onSettingsChanged: (settings: SystemSettings) => void
+  onGeoStatusChanged: (status: GeoDBStatus) => void
+  onNotify: (
+    type: 'info' | 'success' | 'warning' | 'error',
+    title: string,
+    detail?: string,
+  ) => void
+}
+
+export function AdminSystemPage({
+  onSettingsChanged,
+  onGeoStatusChanged,
+  onNotify,
+}: AdminSystemPageProps) {
+  const [settings, setSettings] = useState<SystemSettings | null>(null)
+  const [geoStatus, setGeoStatus] = useState<GeoDBStatus | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  // Password form
+  const [oldPassword, setOldPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [changingPwd, setChangingPwd] = useState(false)
+
+  // GeoDB operations
+  const [downloadingGeo, setDownloadingGeo] = useState(false)
+  const [uploadingKind, setUploadingKind] = useState<'country' | 'asn' | null>(null)
+  const countryFileRef = useRef<HTMLInputElement | null>(null)
+  const asnFileRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.all([api.getAdminSettings(), api.getGeoStatus()])
+      .then(([sRes, gRes]) => {
+        if (!cancelled) {
+          setSettings(sRes.settings)
+          setGeoStatus(gRes)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onNotify('error', '加载系统安全配置失败', extractErrorMessage(err))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [onNotify])
+
+  const handleSaveSettings = async () => {
+    if (!settings) return
+    setSaving(true)
+    try {
+      const res = await api.updateAdminSettings(settings)
+      setSettings(res.settings)
+      onSettingsChanged(res.settings)
+      onNotify('success', '访问控制与站点设置已保存')
+    } catch (err) {
+      onNotify('error', '保存设置失败', extractErrorMessage(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleChangePassword = async () => {
+    if (!oldPassword || !newPassword) {
+      onNotify('warning', '请填写原密码与新密码')
+      return
+    }
+    if (newPassword.length < 8) {
+      onNotify('warning', '新密码长度至少为 8 位')
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      onNotify('warning', '两次输入的新密码不一致')
+      return
+    }
+    setChangingPwd(true)
+    try {
+      await api.changePassword(oldPassword, newPassword)
+      setOldPassword('')
+      setNewPassword('')
+      setConfirmPassword('')
+      onNotify('success', '管理员密码已修改')
+    } catch (err) {
+      onNotify('error', '修改密码失败', extractErrorMessage(err))
+    } finally {
+      setChangingPwd(false)
+    }
+  }
+
+  const handleDownloadGeo = async (target: 'all' | 'country' | 'asn' = 'all') => {
+    setDownloadingGeo(true)
+    try {
+      const status = await api.downloadGeoDBs(target)
+      setGeoStatus(status)
+      onGeoStatusChanged(status)
+      onNotify('success', '离线 GeoIP / ASN 数据库更新完成', status.message)
+    } catch (err) {
+      onNotify('error', '在线下载 GeoDB 失败', extractErrorMessage(err))
+    } finally {
+      setDownloadingGeo(false)
+    }
+  }
+
+  const handleUploadGeo = async (kind: 'country' | 'asn', file?: File | null) => {
+    if (!file) return
+    setUploadingKind(kind)
+    try {
+      const status = await api.uploadGeoDB(kind, file)
+      setGeoStatus(status)
+      onGeoStatusChanged(status)
+      onNotify(
+        'success',
+        `已成功导入 ${kind === 'country' ? 'Country' : 'ASN'} MMDB 数据库`,
+      )
+    } catch (err) {
+      onNotify('error', '上传 MMDB 文件失败', extractErrorMessage(err))
+    } finally {
+      setUploadingKind(null)
+    }
+  }
+
+  if (loading || !settings) {
+    return (
+      <div className="py-16 text-center text-xs text-zinc-400">
+        正在加载安全与 GeoIP 配置...
+      </div>
+    )
+  }
+
+  return (
+    <div className="page-enter space-y-4 pb-6">
+      <PageHeader
+        step="05"
+        title="安全访问控制与离线 GeoIP 数据库"
+        description="控制全站公开/私有访问边界、游客隐私脱敏策略、管理员凭证以及 MaxMind 离线 MMDB 库"
+        actions={
+          <Button
+            variant="accent"
+            size="sm"
+            loading={saving}
+            onClick={() => void handleSaveSettings()}
+          >
+            {!saving && <Save className="h-3.5 w-3.5" />}
+            <span>保存访问设置</span>
+          </Button>
+        }
+      />
+
+      {/* Access Control & Privacy */}
+      <SurfaceCard padding="md" className="space-y-3">
+        <SectionHeader
+          icon={<Shield className="h-3.5 w-3.5" />}
+          title="站点标识与前台访问边界"
+          subtitle="所有脱敏与访问保护均在服务端 API 与 SSE 层同步执行"
+        />
+
+        <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+          <FieldInput
+            label="站点标题"
+            value={settings.siteName}
+            onChange={(e) => setSettings({ ...settings, siteName: e.target.value })}
+            placeholder="OwnCore.Ping"
+          />
+          <FieldInput
+            label="离线 GeoIP 数据目录"
+            mono
+            value={settings.geoDir}
+            onChange={(e) => setSettings({ ...settings, geoDir: e.target.value })}
+            placeholder="./data/geo"
+          />
+        </div>
+
+        <SettingRow
+          borderTop
+          label="全站强制登录（私有部署模式）"
+          description="开启后，未登录访客无法访问公开监控大屏、API 及实时 SSE 流，将自动跳转至登录页"
+          control={
+            <ToggleSwitch
+              checked={settings.requireLogin}
+              onChange={(checked) =>
+                setSettings({ ...settings, requireLogin: checked })
+              }
+            />
+          }
+        />
+
+        <SettingRow
+          borderTop
+          label="游客默认强制隐私脱敏"
+          description="开启后，未登录游客看到的域名、解析 IP、路由跳数 IP 与告警详情均由服务端自动打码，且不可关闭"
+          control={
+            <ToggleSwitch
+              checked={settings.guestPrivacyMode}
+              onChange={(checked) =>
+                setSettings({ ...settings, guestPrivacyMode: checked })
+              }
+            />
+          }
+        />
+      </SurfaceCard>
+
+      {/* Admin Password Change */}
+      <SurfaceCard padding="md" className="space-y-3.5">
+        <SectionHeader
+          icon={<KeyRound className="h-3.5 w-3.5" />}
+          title="修改管理员登录密码"
+          subtitle="密码使用 bcrypt 安全哈希存储于 SQLite，修改后立即生效"
+        />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <FieldInput
+            label="当前密码"
+            type="password"
+            value={oldPassword}
+            onChange={(e) => setOldPassword(e.target.value)}
+            placeholder="请输入当前密码"
+          />
+          <FieldInput
+            label="新密码（至少 8 位）"
+            type="password"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="请输入新密码"
+          />
+          <FieldInput
+            label="确认新密码"
+            type="password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="再次输入新密码"
+          />
+        </div>
+        <div className="flex justify-end">
+          <Button
+            variant="primary"
+            size="sm"
+            loading={changingPwd}
+            onClick={() => void handleChangePassword()}
+          >
+            更新管理员密码
+          </Button>
+        </div>
+      </SurfaceCard>
+
+      {/* Offline GeoIP / ASN MMDB Management */}
+      <SurfaceCard padding="md" className="space-y-4">
+        <SectionHeader
+          icon={<Database className="h-3.5 w-3.5" />}
+          title="离线 GeoIP2 / ASN 数据库（MMDB）"
+          subtitle="用于离线精准识别每跳路由的国家、城市、ASN 与 CN2 GIA / 9929 / CMIN2 骨干网标签，支持热重载"
+          right={
+            <Button
+              variant="accent"
+              size="xs"
+              loading={downloadingGeo}
+              onClick={() => void handleDownloadGeo('all')}
+            >
+              {!downloadingGeo && <Download className="h-3.5 w-3.5" />}
+              <span>{downloadingGeo ? '正在多镜像下载...' : '一键在线更新全部'}</span>
+            </Button>
+          }
+        />
+
+        {geoStatus && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {/* Country MMDB */}
+            <SurfaceCard padding="sm" tone="subtle" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                    Country 地理库 (country.mmdb)
+                  </span>
+                </div>
+                <Badge
+                  tone={geoStatus.countryLoaded ? 'emerald' : 'amber'}
+                  dot
+                  size="xs"
+                >
+                  {geoStatus.countryLoaded ? '已加载' : '未就绪'}
+                </Badge>
+              </div>
+              <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div>体积：{geoStatus.countrySize > 0 ? formatBytes(geoStatus.countrySize) : '—'}</div>
+                <div>更新：{geoStatus.countryUpdatedAt ? formatDateTime(geoStatus.countryUpdatedAt) : '—'}</div>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={downloadingGeo}
+                  onClick={() => void handleDownloadGeo('country')}
+                >
+                  <Download className="h-3 w-3" />
+                  <span>在线下载</span>
+                </Button>
+                <input
+                  ref={countryFileRef}
+                  type="file"
+                  accept=".mmdb"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleUploadGeo('country', e.target.files?.[0])
+                    e.target.value = ''
+                  }}
+                />
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={uploadingKind === 'country'}
+                  onClick={() => countryFileRef.current?.click()}
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>本地上传 .mmdb</span>
+                </Button>
+              </div>
+            </SurfaceCard>
+
+            {/* ASN MMDB */}
+            <SurfaceCard padding="sm" tone="subtle" className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                    ASN 运营商库 (GeoLite2-ASN.mmdb)
+                  </span>
+                </div>
+                <Badge
+                  tone={geoStatus.asnLoaded ? 'emerald' : 'amber'}
+                  dot
+                  size="xs"
+                >
+                  {geoStatus.asnLoaded ? '已加载' : '未就绪'}
+                </Badge>
+              </div>
+              <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div>体积：{geoStatus.asnSize > 0 ? formatBytes(geoStatus.asnSize) : '—'}</div>
+                <div>更新：{geoStatus.asnUpdatedAt ? formatDateTime(geoStatus.asnUpdatedAt) : '—'}</div>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={downloadingGeo}
+                  onClick={() => void handleDownloadGeo('asn')}
+                >
+                  <Download className="h-3 w-3" />
+                  <span>在线下载</span>
+                </Button>
+                <input
+                  ref={asnFileRef}
+                  type="file"
+                  accept=".mmdb"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleUploadGeo('asn', e.target.files?.[0])
+                    e.target.value = ''
+                  }}
+                />
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={uploadingKind === 'asn'}
+                  onClick={() => asnFileRef.current?.click()}
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>本地上传 .mmdb</span>
+                </Button>
+              </div>
+            </SurfaceCard>
+          </div>
+        )}
+      </SurfaceCard>
+    </div>
+  )
+}

@@ -1,0 +1,361 @@
+package scheduler
+
+import (
+	"context"
+	"log"
+	"sync"
+	"time"
+
+	"owncore.ping/internal/hub"
+	"owncore.ping/internal/model"
+	"owncore.ping/internal/store"
+)
+
+// ProbeOptions controls one local probing round executed by Center.
+type ProbeOptions struct {
+	SamplesPerRound int
+	Timeout         time.Duration
+	MaxTraceHops    int
+	RunTrace        bool
+}
+
+// LocalProber abstracts Center's local network probing and on-demand traceroute engine.
+type LocalProber interface {
+	ProbeTarget(ctx context.Context, target model.ServerTarget, probeNodeID, originCountry string, opts ProbeOptions) (model.ProbeSample, *model.TracerouteSnapshot)
+	RunTrace(ctx context.Context, target model.ServerTarget, probeNodeID, originCountry string, maxHops int, timeout time.Duration) *model.TracerouteSnapshot
+}
+
+// Options allows tuning periodic intervals (useful for tests).
+type Options struct {
+	DownsampleInterval time.Duration
+	StaleCheckInterval time.Duration
+	StaleNodeTimeout   time.Duration
+	LocalCapabilities  *model.NodeCapabilities
+}
+
+// Scheduler runs Center's local probing loop, 3-tier downsampling & pruning job,
+// and stale remote node offline detection.
+type Scheduler struct {
+	store  *store.Store
+	hub    *hub.Hub
+	prober LocalProber
+	opts   Options
+
+	configCh chan struct{}
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+
+	mu          sync.Mutex
+	started     bool
+	roundCounts map[string]int
+}
+
+// New creates a Scheduler bound to store, hub, and an optional local network prober.
+func New(st *store.Store, h *hub.Hub, prober LocalProber, opts Options) *Scheduler {
+	if opts.DownsampleInterval <= 0 {
+		opts.DownsampleInterval = 5 * time.Minute
+	}
+	if opts.StaleCheckInterval <= 0 {
+		opts.StaleCheckInterval = 10 * time.Second
+	}
+	if opts.StaleNodeTimeout <= 0 {
+		opts.StaleNodeTimeout = 35 * time.Second
+	}
+	return &Scheduler{
+		store:       st,
+		hub:         h,
+		prober:      prober,
+		opts:        opts,
+		configCh:    make(chan struct{}, 1),
+		roundCounts: make(map[string]int),
+	}
+}
+
+// Start launches all background scheduler loops until ctx is canceled or Stop is called.
+func (s *Scheduler) Start(ctx context.Context) {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	s.started = true
+	s.mu.Unlock()
+
+	s.wg.Add(3)
+	go func() {
+		defer s.wg.Done()
+		s.probeLoop(runCtx)
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.downsampleLoop(runCtx)
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.staleNodeLoop(runCtx)
+	}()
+}
+
+// Stop cancels all background loops and waits for clean termination.
+func (s *Scheduler) Stop() {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.cancel = nil
+	s.started = false
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+}
+
+// NotifyConfigChanged wakes the local probing loop immediately when admin updates settings or targets.
+func (s *Scheduler) NotifyConfigChanged() {
+	select {
+	case s.configCh <- struct{}{}:
+	default:
+	}
+}
+
+// TriggerLocalTrace dispatches an asynchronous on-demand traceroute from Center's local probe
+// if center_probe_enabled is true and a LocalProber is attached.
+func (s *Scheduler) TriggerLocalTrace(ctx context.Context, srv model.ServerTarget) bool {
+	if s.prober == nil || s.store == nil || s.hub == nil {
+		return false
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil || !settings.CenterProbeEnabled {
+		return false
+	}
+
+	go func() {
+		traceCtx, cancel := context.WithTimeout(context.Background(), time.Duration(maxInt(settings.TimeoutSec*4, 25))*time.Second)
+		defer cancel()
+
+		centerNode := s.loadCenterNode(traceCtx, settings)
+		snap := s.prober.RunTrace(
+			traceCtx,
+			srv,
+			model.DefaultCenterNodeID,
+			centerNode.RegionCode,
+			settings.MaxTraceHops,
+			time.Duration(settings.TimeoutSec)*time.Second,
+		)
+		if snap == nil {
+			return
+		}
+		if err := s.hub.EmitLocalProbeResult(traceCtx, centerNode, nil, snap); err != nil {
+			log.Printf("[scheduler] emit local on-demand trace for %s failed: %v", srv.ID, err)
+		}
+	}()
+	return true
+}
+
+// RunProbeRoundOnce executes one immediate local probing pass (also useful in tests).
+func (s *Scheduler) RunProbeRoundOnce(ctx context.Context) error {
+	if s.prober == nil || s.store == nil || s.hub == nil {
+		return nil
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if !settings.MonitoringEnabled || !settings.CenterProbeEnabled {
+		return nil
+	}
+
+	nowUnix := time.Now().UTC().Unix()
+	_ = s.store.UpdateNodeHeartbeat(ctx, model.DefaultCenterNodeID, model.NodeStatusOnline, "center", "", s.opts.LocalCapabilities, nil, nowUnix)
+
+	targets, err := s.store.ListServersForProbe(ctx, model.DefaultCenterNodeID)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	centerNode := s.loadCenterNode(ctx, settings)
+	concurrency := settings.Concurrency
+	if concurrency < 1 {
+		concurrency = 4
+	}
+	if concurrency > len(targets) {
+		concurrency = len(targets)
+	}
+
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, srv := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		target := srv
+		runTrace := false
+		if target.EnableTrace {
+			s.mu.Lock()
+			rc := s.roundCounts[target.ID]
+			if rc == 0 || (settings.RouteCheckEvery > 0 && rc%settings.RouteCheckEvery == 0) {
+				runTrace = true
+			}
+			s.roundCounts[target.ID] = rc + 1
+			s.mu.Unlock()
+		}
+
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			roundTimeout := time.Duration(maxInt(settings.TimeoutSec*(settings.SamplesPerRound+2), 15)) * time.Second
+			if runTrace {
+				roundTimeout += 20 * time.Second
+			}
+			pCtx, cancel := context.WithTimeout(ctx, roundTimeout)
+			defer cancel()
+
+			sample, trace := s.prober.ProbeTarget(pCtx, target, model.DefaultCenterNodeID, centerNode.RegionCode, ProbeOptions{
+				SamplesPerRound: settings.SamplesPerRound,
+				Timeout:         time.Duration(settings.TimeoutSec) * time.Second,
+				MaxTraceHops:    settings.MaxTraceHops,
+				RunTrace:        runTrace,
+			})
+			if err := s.hub.EmitLocalProbeResult(pCtx, centerNode, &sample, trace); err != nil {
+				log.Printf("[scheduler] persist local probe result for %s failed: %v", target.ID, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+// RunDownsampleOnce runs one 5m/1h rollup and retention pruning pass immediately.
+func (s *Scheduler) RunDownsampleOnce(ctx context.Context) error {
+	if s.store == nil {
+		return nil
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return err
+	}
+	return s.store.RunDownsampleAndPrune(ctx, time.Now().UTC(), settings)
+}
+
+// CheckStaleNodesOnce marks timed-out remote nodes offline and emits offline notifications.
+func (s *Scheduler) CheckStaleNodesOnce(ctx context.Context) ([]model.MonitorNode, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	cutoff := time.Now().UTC().Add(-s.opts.StaleNodeTimeout).Unix()
+	stale, err := s.store.MarkStaleNodesOffline(ctx, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range stale {
+		if s.hub != nil {
+			s.hub.DisconnectNode(n.ID)
+			s.hub.NotifyNodeOffline(ctx, n)
+		}
+	}
+	return stale, nil
+}
+
+func (s *Scheduler) probeLoop(ctx context.Context) {
+	// Small startup delay so server binds cleanly before first local probe round.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(1 * time.Second):
+	case <-s.configCh:
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		settings, err := s.store.GetSettings(ctx)
+		if err != nil {
+			settings = model.DefaultSystemSettings()
+		}
+
+		if settings.MonitoringEnabled && settings.CenterProbeEnabled && s.prober != nil {
+			if err := s.RunProbeRoundOnce(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("[scheduler] local probe round error: %v", err)
+			}
+		}
+
+		waitDur := time.Duration(maxInt(settings.ProbeIntervalSec, 5)) * time.Second
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		case <-s.configCh:
+			timer.Stop()
+		}
+	}
+}
+
+func (s *Scheduler) downsampleLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.opts.DownsampleInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			if err := s.RunDownsampleOnce(runCtx); err != nil && ctx.Err() == nil {
+				log.Printf("[scheduler] downsample & prune error: %v", err)
+			}
+			cancel()
+		}
+	}
+}
+
+func (s *Scheduler) staleNodeLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.opts.StaleCheckInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, err := s.CheckStaleNodesOnce(runCtx); err != nil && ctx.Err() == nil {
+				log.Printf("[scheduler] stale node scan error: %v", err)
+			}
+			cancel()
+		}
+	}
+}
+
+func (s *Scheduler) loadCenterNode(ctx context.Context, settings model.SystemSettings) model.MonitorNode {
+	if n, err := s.store.GetNode(ctx, model.DefaultCenterNodeID); err == nil && n != nil {
+		return *n
+	}
+	return model.MonitorNode{
+		ID:         model.DefaultCenterNodeID,
+		Name:       settings.CenterName,
+		Role:       model.RoleCenter,
+		RegionCode: settings.CenterRegionCode,
+		RegionName: settings.CenterRegionName,
+		Latitude:   settings.CenterLatitude,
+		Longitude:  settings.CenterLongitude,
+		Status:     model.NodeStatusOnline,
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

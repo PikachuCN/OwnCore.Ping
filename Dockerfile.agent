@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1
+
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY internal/model ./internal/model
+COPY internal/protocol ./internal/protocol
+COPY internal/geo ./internal/geo
+COPY internal/network ./internal/network
+COPY internal/telemetry ./internal/telemetry
+COPY internal/spool ./internal/spool
+COPY cmd/owncore-agent ./cmd/owncore-agent
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/owncore-agent ./cmd/owncore-agent
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata iputils-ping traceroute
+WORKDIR /app
+COPY --from=builder /out/owncore-agent /app/owncore-agent
+RUN mkdir -p /app/spool
+VOLUME ["/app/spool"]
+ENV OWNCORE_MODE=both \
+    OWNCORE_SPOOL_DIR=/app/spool \
+    OWNCORE_SPOOL_MAX_MB=32
+ENTRYPOINT ["/app/owncore-agent"]

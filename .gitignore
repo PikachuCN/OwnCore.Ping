@@ -1,0 +1,36 @@
+# Runtime data & SQLite databases
+/data/
+/spool/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Build outputs
+/build/
+/dist/
+/bin/
+*.exe
+*.out
+*.test
+coverage.out
+
+# Frontend dependencies & builds
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
