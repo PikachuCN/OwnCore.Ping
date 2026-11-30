@@ -54,8 +54,8 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
-	dsn := buildDSN(path, isMemory)
-	writeDB, err := sql.Open("sqlite", dsn)
+	writeDSN := buildWriteDSN(path, isMemory)
+	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
@@ -68,29 +68,10 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite writer: %w", err)
 	}
 
-	var readDB *sql.DB
-	if isMemory {
-		readDB = writeDB
-	} else {
-		readDB, err = sql.Open("sqlite", dsn)
-		if err != nil {
-			_ = writeDB.Close()
-			return nil, fmt.Errorf("open sqlite reader: %w", err)
-		}
-		readDB.SetMaxOpenConns(8)
-		readDB.SetMaxIdleConns(4)
-		readDB.SetConnMaxLifetime(5 * time.Minute)
-		if err := readDB.Ping(); err != nil {
-			_ = readDB.Close()
-			_ = writeDB.Close()
-			return nil, fmt.Errorf("ping sqlite reader: %w", err)
-		}
-	}
-
 	s := &Store{
 		path:    path,
 		writeDB: writeDB,
-		readDB:  readDB,
+		readDB:  writeDB,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -99,6 +80,23 @@ func Open(path string) (*Store, error) {
 	if err := runMigrations(ctx, s.writeDB); err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+
+	if !isMemory {
+		readDB, err := sql.Open("sqlite", buildReadDSN(path))
+		if err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		readDB.SetMaxOpenConns(8)
+		readDB.SetMaxIdleConns(4)
+		readDB.SetConnMaxLifetime(5 * time.Minute)
+		if err := readDB.Ping(); err != nil {
+			_ = readDB.Close()
+			_ = s.Close()
+			return nil, fmt.Errorf("ping sqlite reader: %w", err)
+		}
+		s.readDB = readDB
 	}
 
 	secret, err := s.ensureSessionSecret(ctx)
@@ -127,12 +125,17 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-func buildDSN(path string, isMemory bool) string {
+func buildWriteDSN(path string, isMemory bool) string {
 	if isMemory {
-		return ":memory:?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+		return ":memory:?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate"
 	}
 	cleaned := filepath.ToSlash(path)
-	return fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=auto_vacuum(INCREMENTAL)", cleaned)
+	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=auto_vacuum(INCREMENTAL)&_txlock=immediate", cleaned)
+}
+
+func buildReadDSN(path string) string {
+	cleaned := filepath.ToSlash(path)
+	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)", cleaned)
 }
 
 // Close flushes WAL checkpoints and closes all SQLite connections.

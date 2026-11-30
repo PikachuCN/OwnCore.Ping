@@ -198,9 +198,10 @@ type agentRunner struct {
 	ackMu      sync.Mutex
 	ackWaiters map[string]chan protocol.BatchAck
 
-	configChangedCh chan struct{}
-	replayCh        chan struct{}
-	traceSem        chan struct{}
+	configChangedCh     chan struct{}
+	hostConfigChangedCh chan struct{}
+	replayCh            chan struct{}
+	traceSem            chan struct{}
 }
 
 func newAgentRunner(cfg agentConfig) (*agentRunner, error) {
@@ -245,10 +246,11 @@ func newAgentRunner(cfg agentConfig) (*agentRunner, error) {
 		caps:            caps,
 		hostMeta:        meta,
 		heartbeat:       defaultHeartbeatSec,
-		ackWaiters:      make(map[string]chan protocol.BatchAck),
-		configChangedCh: make(chan struct{}, 1),
-		replayCh:        make(chan struct{}, 1),
-		traceSem:        make(chan struct{}, 4),
+		ackWaiters:          make(map[string]chan protocol.BatchAck),
+		configChangedCh:     make(chan struct{}, 1),
+		hostConfigChangedCh: make(chan struct{}, 1),
+		replayCh:            make(chan struct{}, 1),
+		traceSem:            make(chan struct{}, 4),
 	}, nil
 }
 
@@ -749,18 +751,37 @@ func (r *agentRunner) hostMetricLoop(ctx context.Context) {
 	if r.collector == nil {
 		return
 	}
+	lastIntervalSec := 0
 	for {
 		intervalSec := defaultHostInterval
 		if cfg, ok := r.getConfigSync(); ok && cfg.Policy.HostMetricIntervalSec >= 2 {
 			intervalSec = cfg.Policy.HostMetricIntervalSec
 		}
+		lastIntervalSec = intervalSec
 
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Duration(intervalSec) * time.Second):
+		timer := time.NewTimer(time.Duration(intervalSec) * time.Second)
+		reconfigure := false
+		for !reconfigure {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-r.hostConfigChangedCh:
+				newInterval := defaultHostInterval
+				if cfg, ok := r.getConfigSync(); ok && cfg.Policy.HostMetricIntervalSec >= 2 {
+					newInterval = cfg.Policy.HostMetricIntervalSec
+				}
+				if newInterval != lastIntervalSec {
+					timer.Stop()
+					reconfigure = true
+				}
+			case <-timer.C:
+				goto sampleNow
+			}
 		}
+		continue
 
+	sampleNow:
 		sess := r.getSession()
 		if sess == nil {
 			continue
@@ -886,6 +907,10 @@ func (r *agentRunner) getSession() *wsSession {
 func (r *agentRunner) signalConfigChanged() {
 	select {
 	case r.configChangedCh <- struct{}{}:
+	default:
+	}
+	select {
+	case r.hostConfigChangedCh <- struct{}{}:
 	default:
 	}
 }

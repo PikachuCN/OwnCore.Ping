@@ -122,7 +122,7 @@ func TestAgentWSProtocolAndSpoolReplay(t *testing.T) {
 					RegionCode:    "HK",
 					Policy: protocol.ProbePolicy{
 						MonitoringEnabled:     true,
-						IntervalSec:           5,
+						IntervalSec:           60,
 						SamplesPerRound:       2,
 						TimeoutSec:            2,
 						RouteCheckEvery:       100,
@@ -224,6 +224,17 @@ func TestAgentWSProtocolAndSpoolReplay(t *testing.T) {
 
 	select {
 	case <-doneCh:
+		// Wait for the agent to receive and apply BatchAck for both replayed and live batches before shutting down.
+		drainDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(drainDeadline) {
+			runner.ackMu.Lock()
+			pendingAcks := len(runner.ackWaiters)
+			runner.ackMu.Unlock()
+			if runner.spool.PendingCount() == 0 && pendingAcks == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		cancel()
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for agent handshake, live batch, host metric, and spool replay")
