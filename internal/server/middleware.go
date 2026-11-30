@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"owncore.ping/internal/model"
@@ -656,5 +657,165 @@ func maskStabilitySummary(r *model.StabilitySummary) *model.StabilitySummary {
 		cp.Recommendations = recs
 	}
 	cp.RecentEvents = maskAlertEvents(cp.RecentEvents)
+	return &cp
+}
+
+type textReplacement struct {
+	raw    string
+	masked string
+}
+
+func applyTextReplacements(s string, replacements []textReplacement) string {
+	if strings.TrimSpace(s) == "" {
+		return s
+	}
+	for _, rep := range replacements {
+		if rep.raw != "" && rep.raw != rep.masked {
+			s = strings.ReplaceAll(s, rep.raw, rep.masked)
+		}
+	}
+	return MaskText(s)
+}
+
+func sortTextReplacements(reps []textReplacement) {
+	sort.SliceStable(reps, func(i, j int) bool {
+		return len(reps[i].raw) > len(reps[j].raw)
+	})
+}
+
+func maskTimeWindowAnalysis(a *model.TimeWindowAnalysis) *model.TimeWindowAnalysis {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	cp.PrivacyEnforced = true
+	cp.ProbeNodeName = MaskText(cp.ProbeNodeName)
+
+	var replacements []textReplacement
+	if len(cp.Servers) > 0 {
+		srvs := make([]model.ServerWindowBreakdown, len(cp.Servers))
+		for i, st := range cp.Servers {
+			rawHost := st.Host
+			rawName := st.ServerName
+			st.Host = MaskHost(st.Host)
+			st.TCPPort = 0
+			if strings.EqualFold(strings.TrimSpace(rawName), strings.TrimSpace(rawHost)) {
+				st.ServerName = st.Host
+			} else {
+				st.ServerName = MaskText(rawName)
+			}
+			if st.ResolvedIP != "" {
+				st.ResolvedIP = MaskIP(st.ResolvedIP)
+			}
+			if rawName != "" && rawName != st.ServerName {
+				replacements = append(replacements, textReplacement{raw: rawName, masked: st.ServerName})
+			}
+			if rawHost != "" && rawHost != st.Host {
+				replacements = append(replacements, textReplacement{raw: rawHost, masked: st.Host})
+			}
+			srvs[i] = st
+		}
+		cp.Servers = srvs
+	}
+	sortTextReplacements(replacements)
+
+	cp.Summary = applyTextReplacements(cp.Summary, replacements)
+	if len(cp.Recommendations) > 0 {
+		recs := make([]string, len(cp.Recommendations))
+		for i, rec := range cp.Recommendations {
+			recs[i] = applyTextReplacements(rec, replacements)
+		}
+		cp.Recommendations = recs
+	}
+	return &cp
+}
+
+func maskWindowReport(r *model.WindowReport) *model.WindowReport {
+	return maskWindowReportWithServers(r, nil)
+}
+
+func maskWindowReportWithServers(r *model.WindowReport, knownServers []model.ServerTarget) *model.WindowReport {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.PrivacyEnforced = true
+	cp.ProbeNodeName = MaskText(cp.ProbeNodeName)
+	if cp.NotifyError != "" {
+		cp.NotifyError = MaskText(cp.NotifyError)
+	}
+
+	maskedNameByID := make(map[string]string, len(cp.Servers)+len(knownServers))
+	var replacements []textReplacement
+
+	// Pre-populate replacements from known servers so compact archive lists (without Servers slice)
+	// still thoroughly scrub bare domains and server names referenced in WorstDegradedServerName/Summary.
+	for _, srv := range knownServers {
+		rawHost := srv.Host
+		rawName := srv.Name
+		maskedHost := MaskHost(rawHost)
+		maskedName := MaskText(rawName)
+		if strings.EqualFold(strings.TrimSpace(rawName), strings.TrimSpace(rawHost)) {
+			maskedName = maskedHost
+		}
+		if srv.ID != "" {
+			maskedNameByID[srv.ID] = maskedName
+		}
+		if rawName != "" && rawName != maskedName {
+			replacements = append(replacements, textReplacement{raw: rawName, masked: maskedName})
+		}
+		if rawHost != "" && rawHost != maskedHost {
+			replacements = append(replacements, textReplacement{raw: rawHost, masked: maskedHost})
+		}
+	}
+
+	if len(cp.Servers) > 0 {
+		srvs := make([]model.WindowReportServerStat, len(cp.Servers))
+		for i, st := range cp.Servers {
+			rawHost := st.Host
+			rawName := st.ServerName
+			st.Host = MaskHost(st.Host)
+			st.TCPPort = 0
+			if strings.EqualFold(strings.TrimSpace(rawName), strings.TrimSpace(rawHost)) {
+				st.ServerName = st.Host
+			} else {
+				st.ServerName = MaskText(rawName)
+			}
+			if st.ResolvedIP != "" {
+				st.ResolvedIP = MaskIP(st.ResolvedIP)
+			}
+			if st.ServerID != "" {
+				maskedNameByID[st.ServerID] = st.ServerName
+			}
+			if rawName != "" && rawName != st.ServerName {
+				replacements = append(replacements, textReplacement{raw: rawName, masked: st.ServerName})
+			}
+			if rawHost != "" && rawHost != st.Host {
+				replacements = append(replacements, textReplacement{raw: rawHost, masked: st.Host})
+			}
+			srvs[i] = st
+		}
+		cp.Servers = srvs
+	}
+	sortTextReplacements(replacements)
+
+	if cp.WorstDegradedServerID != "" {
+		if masked, ok := maskedNameByID[cp.WorstDegradedServerID]; ok {
+			cp.WorstDegradedServerName = masked
+		} else {
+			cp.WorstDegradedServerName = applyTextReplacements(cp.WorstDegradedServerName, replacements)
+		}
+	} else {
+		cp.WorstDegradedServerName = applyTextReplacements(cp.WorstDegradedServerName, replacements)
+	}
+
+	cp.Summary = applyTextReplacements(cp.Summary, replacements)
+	if len(cp.Recommendations) > 0 {
+		recs := make([]string, len(cp.Recommendations))
+		for i, rec := range cp.Recommendations {
+			recs[i] = applyTextReplacements(rec, replacements)
+		}
+		cp.Recommendations = recs
+	}
 	return &cp
 }

@@ -9,9 +9,12 @@ import type {
   CreateNodeResponse,
   DashboardMonitorResponse,
   DashboardOverviewResponse,
+  DayTypeFilter,
   GeoDBStatus,
   MonitorNode,
   ReportRange,
+  ReportTimeWindow,
+  ReportWindowsResponse,
   RotateTokenResponse,
   ServerDetailView,
   ServerTarget,
@@ -19,15 +22,21 @@ import type {
   StabilitySummary,
   SystemSettings,
   TimeRange,
+  TimeWindowAnalysis,
+  WindowArchivesResponse,
+  WindowReport,
 } from '../types/api'
 import {
+  buildDemoWindowArchives,
   DEMO_ALERT_CHANNELS,
   DEMO_ALERT_EVENTS,
   DEMO_ALERT_RULES,
   DEMO_DB_STATS,
   DEMO_GEO_STATUS,
   DEMO_NODES,
+  DEMO_REPORT_WINDOWS,
   DEMO_SETTINGS,
+  generateDemoWindowReport,
   getDemoAgentHistory,
   getDemoAgents,
   getDemoBootstrap,
@@ -35,6 +44,7 @@ import {
   getDemoOverview,
   getDemoReport,
   getDemoServerDetail,
+  getDemoWindowAnalysis,
 } from './demoData'
 
 export function isDemoMode(): boolean {
@@ -98,6 +108,12 @@ let demoServers: ServerTarget[] = getDemoOverview('all').servers.map((s) => ({
 }))
 let demoRules: AlertRule[] = [...DEMO_ALERT_RULES]
 let demoChannels: AlertChannel[] = [...DEMO_ALERT_CHANNELS]
+let demoReportWindows: ReportTimeWindow[] = DEMO_REPORT_WINDOWS.map((w) => ({
+  ...w,
+  channelIds: [...w.channelIds],
+  probeNodeIds: [...w.probeNodeIds],
+}))
+let demoWindowArchives: WindowReport[] = buildDemoWindowArchives(demoReportWindows)
 
 export const api = {
   /* ------------------------------ Public APIs ------------------------------ */
@@ -193,6 +209,124 @@ export const api = {
     format: 'md' | 'json',
   ): string {
     return `/api/dashboard/report/export?probeId=${encodeURIComponent(probeId)}&range=${encodeURIComponent(range)}&format=${format}`
+  },
+
+  async getPublicReportWindows(): Promise<ReportWindowsResponse> {
+    if (isDemoMode()) {
+      return {
+        windows: demoReportWindows
+          .filter((w) => w.enabled)
+          .sort((a, b) => a.sortOrder - b.sortOrder)
+          .map((w) => ({ ...w, channelIds: [] })),
+        timezone: demoSettings.reportTimezone || 'Asia/Shanghai',
+        enabled: demoSettings.windowReportEnabled ?? true,
+        windowReportEnabled: demoSettings.windowReportEnabled ?? true,
+      }
+    }
+    const res = await request<ReportWindowsResponse>('/api/dashboard/reports/windows')
+    return {
+      ...res,
+      windows: res.windows ?? [],
+    }
+  },
+
+  async getWindowAnalysis(params: {
+    probeId?: string
+    range?: ReportRange
+    dayType?: DayTypeFilter
+    group?: string
+    serverId?: string
+  }): Promise<TimeWindowAnalysis> {
+    if (isDemoMode()) {
+      return getDemoWindowAnalysis(params, demoReportWindows)
+    }
+    const qs = new URLSearchParams()
+    qs.set('probeId', params.probeId || 'all')
+    if (params.range) qs.set('range', params.range)
+    if (params.dayType) qs.set('dayType', params.dayType)
+    if (params.group) qs.set('group', params.group)
+    if (params.serverId) qs.set('serverId', params.serverId)
+    return request<TimeWindowAnalysis>(
+      `/api/dashboard/reports/windows/analysis?${qs.toString()}`,
+    )
+  },
+
+  getWindowAnalysisExportUrl(params: {
+    probeId?: string
+    range?: ReportRange
+    dayType?: DayTypeFilter
+    group?: string
+    format: 'md' | 'json'
+  }): string {
+    const qs = new URLSearchParams()
+    qs.set('probeId', params.probeId || 'all')
+    if (params.range) qs.set('range', params.range)
+    if (params.dayType) qs.set('dayType', params.dayType)
+    if (params.group) qs.set('group', params.group)
+    qs.set('format', params.format)
+    return `/api/dashboard/reports/windows/analysis/export?${qs.toString()}`
+  },
+
+  async listWindowArchives(params?: {
+    probeId?: string
+    windowId?: string
+    dateFrom?: string
+    dateTo?: string
+    limit?: number
+  }): Promise<WindowArchivesResponse> {
+    if (isDemoMode()) {
+      const list = demoWindowArchives.filter((r) => {
+        if (params?.probeId && r.probeNodeId !== params.probeId) return false
+        if (params?.windowId && r.windowId !== params.windowId) return false
+        if (params?.dateFrom && r.reportDate < params.dateFrom) return false
+        if (params?.dateTo && r.reportDate > params.dateTo) return false
+        return true
+      })
+      const limited = params?.limit ? list.slice(0, params.limit) : list
+      return {
+        reports: limited,
+        total: list.length,
+        privacyEnforced: false,
+      }
+    }
+    const qs = new URLSearchParams()
+    if (params?.probeId) qs.set('probeId', params.probeId)
+    if (params?.windowId) qs.set('windowId', params.windowId)
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom)
+    if (params?.dateTo) qs.set('dateTo', params.dateTo)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const query = qs.toString()
+    const res = await request<WindowArchivesResponse>(
+      `/api/dashboard/reports/windows/archives${query ? `?${query}` : ''}`,
+    )
+    const reports = res.reports ?? []
+    return {
+      ...res,
+      reports,
+      total: res.total ?? reports.length,
+    }
+  },
+
+  async getWindowArchiveDetail(id: string): Promise<WindowReport> {
+    if (isDemoMode()) {
+      const hit =
+        demoWindowArchives.find((r) => r.id === id) ?? demoWindowArchives[0]
+      if (!hit) {
+        throw new ApiError(404, '未找到对应时段归档报告')
+      }
+      return hit
+    }
+    const res = await request<WindowReport | { report: WindowReport }>(
+      `/api/dashboard/reports/windows/archives/${encodeURIComponent(id)}`,
+    )
+    if ('report' in res && res.report) {
+      return res.report
+    }
+    return res as WindowReport
+  },
+
+  getWindowArchiveExportUrl(id: string, format: 'md' | 'json'): string {
+    return `/api/dashboard/reports/windows/archives/${encodeURIComponent(id)}/export?format=${format}`
   },
 
   /* ------------------------------ Auth APIs ------------------------------ */
@@ -601,6 +735,232 @@ export const api = {
       `/api/admin/alerts/events?limit=${limit}`,
     )
     return res.events ?? []
+  },
+
+  /* ------------------------- Admin Window Reports ------------------------ */
+
+  async listAdminReportWindows(): Promise<ReportWindowsResponse> {
+    if (isDemoMode()) {
+      return {
+        windows: [...demoReportWindows].sort((a, b) => a.sortOrder - b.sortOrder),
+        timezone: demoSettings.reportTimezone || 'Asia/Shanghai',
+        enabled: demoSettings.windowReportEnabled ?? true,
+        windowReportEnabled: demoSettings.windowReportEnabled ?? true,
+      }
+    }
+    const res = await request<ReportWindowsResponse>('/api/admin/reports/windows')
+    return {
+      ...res,
+      windows: res.windows ?? [],
+    }
+  },
+
+  async createReportWindow(
+    payload: Omit<ReportTimeWindow, 'id' | 'createdAt' | 'updatedAt'>,
+  ): Promise<ReportTimeWindow> {
+    if (isDemoMode()) {
+      const nowIso = new Date().toISOString()
+      const created: ReportTimeWindow = {
+        ...payload,
+        id: `win-${Date.now().toString(36)}`,
+        channelIds: [...(payload.channelIds ?? [])],
+        probeNodeIds: [...(payload.probeNodeIds ?? [])],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }
+      if (created.isBaseline) {
+        demoReportWindows = demoReportWindows.map((w) => ({ ...w, isBaseline: false }))
+      }
+      demoReportWindows = [...demoReportWindows, created]
+      return created
+    }
+    const res = await request<ReportTimeWindow | { window: ReportTimeWindow }>(
+      '/api/admin/reports/windows',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    )
+    return 'window' in res && res.window ? res.window : (res as ReportTimeWindow)
+  },
+
+  async updateReportWindow(
+    id: string,
+    payload: ReportTimeWindow,
+  ): Promise<ReportTimeWindow> {
+    if (isDemoMode()) {
+      const updated: ReportTimeWindow = {
+        ...payload,
+        id,
+        channelIds: [...(payload.channelIds ?? [])],
+        probeNodeIds: [...(payload.probeNodeIds ?? [])],
+        updatedAt: new Date().toISOString(),
+      }
+      demoReportWindows = demoReportWindows.map((w) => {
+        if (w.id === id) return updated
+        return updated.isBaseline ? { ...w, isBaseline: false } : w
+      })
+      return updated
+    }
+    const res = await request<ReportTimeWindow | { window: ReportTimeWindow }>(
+      `/api/admin/reports/windows/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    )
+    return 'window' in res && res.window ? res.window : (res as ReportTimeWindow)
+  },
+
+  async deleteReportWindow(id: string): Promise<void> {
+    if (isDemoMode()) {
+      demoReportWindows = demoReportWindows.filter((w) => w.id !== id)
+      return
+    }
+    await request(`/api/admin/reports/windows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  async updateWindowReportConfig(payload: {
+    windowReportEnabled: boolean
+    reportTimezone: string
+  }): Promise<{ settings: SystemSettings }> {
+    if (isDemoMode()) {
+      demoSettings = {
+        ...demoSettings,
+        windowReportEnabled: payload.windowReportEnabled,
+        reportTimezone: payload.reportTimezone || 'Asia/Shanghai',
+      }
+      return { settings: demoSettings }
+    }
+    return request<{ settings: SystemSettings }>('/api/admin/reports/windows/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  async listAdminWindowArchives(params?: {
+    probeId?: string
+    windowId?: string
+    limit?: number
+  }): Promise<WindowArchivesResponse> {
+    if (isDemoMode()) {
+      const list = demoWindowArchives.filter((r) => {
+        if (params?.probeId && r.probeNodeId !== params.probeId) return false
+        if (params?.windowId && r.windowId !== params.windowId) return false
+        return true
+      })
+      const limited = params?.limit ? list.slice(0, params.limit) : list
+      return {
+        reports: limited,
+        total: list.length,
+        privacyEnforced: false,
+      }
+    }
+    const qs = new URLSearchParams()
+    if (params?.probeId) qs.set('probeId', params.probeId)
+    if (params?.windowId) qs.set('windowId', params.windowId)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const query = qs.toString()
+    const res = await request<WindowArchivesResponse>(
+      `/api/admin/reports/windows/archives${query ? `?${query}` : ''}`,
+    )
+    const reports = res.reports ?? []
+    return {
+      ...res,
+      reports,
+      total: res.total ?? reports.length,
+    }
+  },
+
+  async generateWindowReports(payload: {
+    windowId?: string
+    reportDate?: string
+    probeNodeId?: string
+    notify?: boolean
+  }): Promise<{ reports: WindowReport[]; count: number }> {
+    if (isDemoMode()) {
+      const targetWins = payload.windowId
+        ? demoReportWindows.filter((w) => w.id === payload.windowId)
+        : demoReportWindows.filter((w) => w.enabled)
+      const now = new Date()
+      const pad = (n: number) => String(n).padStart(2, '0')
+      const reportDate =
+        payload.reportDate ||
+        `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+      const probeNodeId = payload.probeNodeId || 'all'
+      const generated = targetWins.map((w) =>
+        generateDemoWindowReport(
+          w,
+          reportDate,
+          probeNodeId,
+          'manual',
+          Boolean(payload.notify),
+          0,
+        ),
+      )
+      const genIds = new Set(generated.map((r) => r.id))
+      demoWindowArchives = [
+        ...generated,
+        ...demoWindowArchives.filter((r) => !genIds.has(r.id)),
+      ]
+      return { reports: generated, count: generated.length }
+    }
+    const res = await request<{ reports: WindowReport[]; count?: number }>(
+      '/api/admin/reports/windows/generate',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    )
+    const reports = res.reports ?? []
+    return {
+      reports,
+      count: res.count ?? reports.length,
+    }
+  },
+
+  async notifyWindowArchive(
+    id: string,
+    channelIds?: string[],
+  ): Promise<{ ok: boolean; report: WindowReport }> {
+    if (isDemoMode()) {
+      let updated: WindowReport | null = null
+      demoWindowArchives = demoWindowArchives.map((r) => {
+        if (r.id === id) {
+          updated = {
+            ...r,
+            notifyStatus: 'sent',
+            notifyError: undefined,
+            updatedAt: new Date().toISOString(),
+          }
+          return updated
+        }
+        return r
+      })
+      if (!updated) {
+        throw new ApiError(404, '未找到对应时段归档报告')
+      }
+      return { ok: true, report: updated }
+    }
+    return request<{ ok: boolean; report: WindowReport }>(
+      `/api/admin/reports/windows/archives/${encodeURIComponent(id)}/notify`,
+      {
+        method: 'POST',
+        body: JSON.stringify(channelIds && channelIds.length > 0 ? { channelIds } : {}),
+      },
+    )
+  },
+
+  async deleteWindowArchive(id: string): Promise<void> {
+    if (isDemoMode()) {
+      demoWindowArchives = demoWindowArchives.filter((r) => r.id !== id)
+      return
+    }
+    await request(`/api/admin/reports/windows/archives/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
   },
 
   /* ----------------------------- Admin GeoIP ----------------------------- */

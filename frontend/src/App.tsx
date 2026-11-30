@@ -12,6 +12,7 @@ import { AdminLoginPage } from './pages/admin/AdminLoginPage'
 import { AdminNodesPage } from './pages/admin/AdminNodesPage'
 import { AdminServersPage } from './pages/admin/AdminServersPage'
 import { AdminSystemPage } from './pages/admin/AdminSystemPage'
+import { AdminWindowReportsPage } from './pages/admin/AdminWindowReportsPage'
 import { AgentsView } from './pages/dashboard/AgentsView'
 import { MonitorView } from './pages/dashboard/MonitorView'
 import { StabilityReportView } from './pages/dashboard/StabilityReportView'
@@ -41,7 +42,14 @@ function parsePathname(pathname: string): RouteState {
   const clean = pathname.replace(/\/+$/, '') || '/'
   if (clean === '/admin' || clean.startsWith('/admin/')) {
     const seg = clean.slice('/admin'.length).replace(/^\//, '')
-    const validAdmin: AdminTab[] = ['control', 'servers', 'nodes', 'alerts', 'system']
+    const validAdmin: AdminTab[] = [
+      'control',
+      'servers',
+      'nodes',
+      'alerts',
+      'window-reports',
+      'system',
+    ]
     const adminTab = validAdmin.includes(seg as AdminTab)
       ? (seg as AdminTab)
       : 'control'
@@ -435,6 +443,9 @@ export function App() {
             />
           )}
           {route.adminTab === 'alerts' && <AdminAlertsPage onNotify={notify} />}
+          {route.adminTab === 'window-reports' && (
+            <AdminWindowReportsPage onNotify={notify} />
+          )}
           {route.adminTab === 'system' && (
             <AdminSystemPage
               onSettingsChanged={handleAdminSettingsChanged}

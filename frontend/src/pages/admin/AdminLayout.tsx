@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import {
   ArrowLeft,
   Bell,
+  CalendarClock,
   Cpu,
   Database,
   LogOut,
@@ -84,6 +85,11 @@ export function AdminLayout({
       icon: Bell,
     },
     {
+      id: 'window-reports',
+      label: '时段报告',
+      icon: CalendarClock,
+    },
+    {
       id: 'system',
       label: '安全与 GeoIP',
       icon: Shield,
@@ -129,7 +135,7 @@ export function AdminLayout({
           </button>
         </div>
 
-        {/* 5 Admin Module Links */}
+        {/* 6 Admin Module Links */}
         <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-1">
           <div className="mx-1.5 mb-1.5 flex items-center gap-2">
             <div className="h-px flex-1 bg-zinc-200/80 dark:bg-white/[0.06]" />

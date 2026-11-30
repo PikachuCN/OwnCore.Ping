@@ -1,9 +1,18 @@
 export type ThemeMode = 'dark' | 'light'
 
 export type DashboardTab = 'topology' | 'monitor' | 'agents' | 'report'
-export type AdminTab = 'control' | 'servers' | 'nodes' | 'alerts' | 'system'
+export type AdminTab =
+  | 'control'
+  | 'servers'
+  | 'nodes'
+  | 'alerts'
+  | 'window-reports'
+  | 'system'
 export type TimeRange = '1h' | '6h' | '24h' | '7d' | '30d'
 export type ReportRange = '24h' | '7d' | '30d'
+export type DayTypeFilter = 'all' | 'weekday' | 'weekend'
+export type DeltaSeverity = 'stable' | 'elevated' | 'degraded' | 'improved'
+export type WindowProbeScope = 'all_aggregate' | 'all_and_each' | 'custom'
 
 export interface ToastItem {
   id: string
@@ -48,6 +57,8 @@ export interface SystemSettings {
   requireLogin: boolean
   guestPrivacyMode: boolean
   geoDir: string
+  windowReportEnabled?: boolean
+  reportTimezone?: string
 }
 
 export interface NodeCapabilities {
@@ -435,6 +446,236 @@ export interface DBStats {
   traceSnapshotCount: number
   hostMetricCount: number
   alertEventCount: number
+  windowReportCount?: number
+}
+
+/* -------------------------------------------------------------------------- */
+/* Time-Window Ping Analysis & Auto-Generated Reports                         */
+/* -------------------------------------------------------------------------- */
+
+export interface ReportTimeWindow {
+  id: string
+  name: string
+  slug: string
+  startMinute: number
+  endMinute: number
+  startTime: string
+  endTime: string
+  isBaseline: boolean
+  enabled: boolean
+  autoArchive: boolean
+  autoNotify: boolean
+  channelIds: string[]
+  probeScope: WindowProbeScope
+  probeNodeIds: string[]
+  sortOrder: number
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface MetricDelta {
+  available: boolean
+  referenceLabel?: string
+  refAvgMs: number
+  refP95Ms: number
+  refJitterMs: number
+  refLossPct: number
+  refUptimePct: number
+  refScore: number
+  avgMsDelta: number
+  avgMsPct: number
+  p95MsDelta: number
+  p95MsPct: number
+  jitterMsDelta: number
+  lossPctDelta: number
+  uptimePctDelta: number
+  scoreDelta: number
+  severity: DeltaSeverity
+}
+
+export interface WindowMetricBucket {
+  windowId: string
+  windowName: string
+  startTime: string
+  endTime: string
+  isBaseline: boolean
+  sampleCount: number
+  okCount: number
+  uptimePct: number
+  latencyMinMs: number
+  latencyAvgMs: number
+  latencyP50Ms: number
+  latencyP95Ms: number
+  latencyMaxMs: number
+  jitterAvgMs: number
+  lossAvgPct: number
+  outageCount: number
+  routeChangeCount: number
+  detourCount: number
+  stabilityScore: number
+  stabilityGrade: string
+  vsBaseline: MetricDelta
+}
+
+export interface HourlyProfilePoint {
+  hour: number
+  label: string
+  windowId?: string
+  windowName?: string
+  sampleCount: number
+  avgMs: number
+  p95Ms: number
+  maxMs: number
+  jitterMs: number
+  lossPct: number
+  uptimePct: number
+}
+
+export interface DailyWindowTrendPoint {
+  date: string
+  windowId: string
+  windowName: string
+  avgMs: number
+  p95Ms: number
+  jitterMs: number
+  lossPct: number
+  uptimePct: number
+  stabilityScore: number
+  sampleCount: number
+}
+
+export interface ServerWindowBreakdown {
+  serverId: string
+  serverName: string
+  groupName?: string
+  host: string
+  resolvedIp?: string
+  tcpPort: number
+  entryCountry?: string
+  entryCountryName?: string
+  primaryCarrier?: string
+  baselineWindowId?: string
+  baselineAvgMs: number
+  worstWindowId?: string
+  worstWindowName?: string
+  worstDeltaAvgMs: number
+  worstDeltaPct: number
+  worstSeverity: DeltaSeverity
+  windows: WindowMetricBucket[]
+  dailyTrends?: DailyWindowTrendPoint[]
+}
+
+export interface TimeWindowAnalysis {
+  range: string
+  dayType: DayTypeFilter
+  groupName?: string
+  serverId?: string
+  probeNodeId: string
+  probeNodeName: string
+  timezone: string
+  baselineWindowId?: string
+  baselineLabel: string
+  privacyEnforced?: boolean
+  generatedAt: string
+  fromUnix: number
+  toUnix: number
+  availableGroups: string[]
+  totalSamples: number
+  serverCount: number
+  windows: WindowMetricBucket[]
+  hourlyProfile: HourlyProfilePoint[]
+  dailyTrends: DailyWindowTrendPoint[]
+  servers: ServerWindowBreakdown[]
+  summary?: string
+  recommendations?: string[]
+}
+
+export interface WindowReportServerStat {
+  serverId: string
+  serverName: string
+  groupName?: string
+  host: string
+  resolvedIp?: string
+  tcpPort: number
+  entryCountry?: string
+  entryCountryName?: string
+  primaryCarrier?: string
+  sampleCount: number
+  okCount: number
+  uptimePct: number
+  latencyMinMs: number
+  latencyAvgMs: number
+  latencyP50Ms: number
+  latencyP95Ms: number
+  latencyMaxMs: number
+  jitterAvgMs: number
+  lossAvgPct: number
+  outageCount: number
+  routeChangeCount: number
+  detourCount: number
+  stabilityScore: number
+  stabilityGrade: string
+  vsBaseline: MetricDelta
+  vsYesterday: MetricDelta
+  vs7dAvg: MetricDelta
+}
+
+export interface WindowReport {
+  id: string
+  windowId: string
+  windowName: string
+  windowSlug: string
+  startTime: string
+  endTime: string
+  timezone: string
+  reportDate: string
+  isWeekend: boolean
+  probeNodeId: string
+  probeNodeName: string
+  fromUnix: number
+  toUnix: number
+  triggerSource: 'auto' | 'backfill' | 'manual'
+  notifyStatus: 'skipped' | 'sent' | 'failed'
+  notifyError?: string
+  privacyEnforced?: boolean
+  serverCount: number
+  totalSamples: number
+  overallUptimePct: number
+  overallAvgLatencyMs: number
+  overallP95LatencyMs: number
+  overallMaxLatencyMs: number
+  overallJitterMs: number
+  overallAvgLossPct: number
+  totalOutages: number
+  totalRouteChanges: number
+  stabilityScore: number
+  stabilityGrade: string
+  vsBaseline: MetricDelta
+  vsYesterday: MetricDelta
+  vs7dAvg: MetricDelta
+  worstDegradedServerId?: string
+  worstDegradedServerName?: string
+  worstDegradedDeltaMs?: number
+  worstDegradedDeltaPct?: number
+  summary?: string
+  recommendations?: string[]
+  timeline?: TimelinePoint[]
+  servers?: WindowReportServerStat[]
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ReportWindowsResponse {
+  windows: ReportTimeWindow[]
+  timezone: string
+  enabled?: boolean
+  windowReportEnabled?: boolean
+}
+
+export interface WindowArchivesResponse {
+  reports: WindowReport[]
+  total: number
+  privacyEnforced?: boolean
 }
 
 /* -------------------------------------------------------------------------- */

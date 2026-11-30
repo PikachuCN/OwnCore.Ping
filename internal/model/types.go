@@ -3,6 +3,7 @@ package model
 import (
 	"math"
 	"strings"
+	"time"
 )
 
 // Node role constants.
@@ -111,6 +112,8 @@ type SystemSettings struct {
 	RequireLogin          bool    `json:"requireLogin"`
 	GuestPrivacyMode      bool    `json:"guestPrivacyMode"`
 	GeoDir                string  `json:"geoDir"`
+	WindowReportEnabled   bool    `json:"windowReportEnabled"`
+	ReportTimezone        string  `json:"reportTimezone"`
 }
 
 // DefaultSystemSettings returns balanced production defaults for 7x24 monitoring.
@@ -137,6 +140,8 @@ func DefaultSystemSettings() SystemSettings {
 		RequireLogin:          false,
 		GuestPrivacyMode:      true,
 		GeoDir:                "./data/geo",
+		WindowReportEnabled:   true,
+		ReportTimezone:        "Asia/Shanghai",
 	}
 }
 
@@ -210,6 +215,18 @@ func (s SystemSettings) Normalize() SystemSettings {
 	}
 	if strings.TrimSpace(s.GeoDir) == "" {
 		s.GeoDir = def.GeoDir
+	}
+	tz := strings.TrimSpace(s.ReportTimezone)
+	if tz == "" || len(tz) > 64 || strings.ContainsAny(tz, " \t\r\n\\") || strings.Contains(tz, "..") || strings.HasPrefix(tz, "/") {
+		s.ReportTimezone = def.ReportTimezone
+	} else if _, err := time.LoadLocation(tz); err != nil {
+		if _, defErr := time.LoadLocation(def.ReportTimezone); defErr == nil {
+			s.ReportTimezone = def.ReportTimezone
+		} else {
+			s.ReportTimezone = tz
+		}
+	} else {
+		s.ReportTimezone = tz
 	}
 	return s
 }
@@ -629,6 +646,7 @@ type DBStats struct {
 	TraceSnapshotCount int64  `json:"traceSnapshotCount"`
 	HostMetricCount    int64  `json:"hostMetricCount"`
 	AlertEventCount    int64  `json:"alertEventCount"`
+	WindowReportCount  int64  `json:"windowReportCount"`
 }
 
 // GradeForScore maps a 0..100 stability score to its grade label.

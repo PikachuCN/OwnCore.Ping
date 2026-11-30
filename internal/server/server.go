@@ -90,6 +90,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/dashboard/agents/{id}/history", s.requireDashboardAccess(s.handleDashboardAgentHistory))
 	s.mux.HandleFunc("GET /api/dashboard/report", s.requireDashboardAccess(s.handleDashboardReport))
 	s.mux.HandleFunc("GET /api/dashboard/report/export", s.requireDashboardAccess(s.handleDashboardReportExport))
+	s.mux.HandleFunc("GET /api/dashboard/reports/windows", s.requireDashboardAccess(s.handleDashboardListReportWindows))
+	s.mux.HandleFunc("GET /api/dashboard/reports/windows/analysis", s.requireDashboardAccess(s.handleDashboardWindowAnalysis))
+	s.mux.HandleFunc("GET /api/dashboard/reports/windows/analysis/export", s.requireDashboardAccess(s.handleDashboardWindowAnalysisExport))
+	s.mux.HandleFunc("GET /api/dashboard/reports/windows/archives", s.requireDashboardAccess(s.handleDashboardListWindowArchives))
+	s.mux.HandleFunc("GET /api/dashboard/reports/windows/archives/{id}", s.requireDashboardAccess(s.handleDashboardGetWindowArchive))
+	s.mux.HandleFunc("GET /api/dashboard/reports/windows/archives/{id}/export", s.requireDashboardAccess(s.handleDashboardExportWindowArchive))
 	s.mux.HandleFunc("GET /api/stream", s.requireDashboardAccess(s.handleStream))
 
 	// Install scripts
@@ -136,6 +142,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/admin/alerts/channels/{id}", s.requireAdmin(s.handleAdminDeleteAlertChannel))
 	s.mux.HandleFunc("POST /api/admin/alerts/channels/{id}/test", s.requireAdmin(s.handleAdminTestAlertChannel))
 	s.mux.HandleFunc("GET /api/admin/alerts/events", s.requireAdmin(s.handleAdminListAlertEvents))
+
+	// Admin Window Reports & Time-Window Rules
+	s.mux.HandleFunc("GET /api/admin/reports/windows", s.requireAdmin(s.handleAdminListReportWindows))
+	s.mux.HandleFunc("POST /api/admin/reports/windows", s.requireAdmin(s.handleAdminCreateReportWindow))
+	s.mux.HandleFunc("PUT /api/admin/reports/windows/config", s.requireAdmin(s.handleAdminUpdateWindowReportConfig))
+	s.mux.HandleFunc("PUT /api/admin/reports/windows/{id}", s.requireAdmin(s.handleAdminUpdateReportWindow))
+	s.mux.HandleFunc("DELETE /api/admin/reports/windows/{id}", s.requireAdmin(s.handleAdminDeleteReportWindow))
+	s.mux.HandleFunc("GET /api/admin/reports/windows/archives", s.requireAdmin(s.handleAdminListWindowArchives))
+	s.mux.HandleFunc("POST /api/admin/reports/windows/generate", s.requireAdmin(s.handleAdminGenerateWindowReports))
+	s.mux.HandleFunc("POST /api/admin/reports/windows/archives/{id}/notify", s.requireAdmin(s.handleAdminNotifyWindowArchive))
+	s.mux.HandleFunc("DELETE /api/admin/reports/windows/archives/{id}", s.requireAdmin(s.handleAdminDeleteWindowArchive))
 
 	// Admin GeoIP
 	s.mux.HandleFunc("GET /api/admin/geo/status", s.requireAdmin(s.handleAdminGeoStatus))

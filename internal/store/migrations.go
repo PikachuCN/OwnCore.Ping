@@ -239,6 +239,78 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(ts_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_alert_events_target_ts ON alert_events(target_id, ts_unix DESC);
 `,
 	},
+	{
+		version: 2,
+		sql: `
+CREATE TABLE IF NOT EXISTS report_time_windows (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	slug TEXT NOT NULL DEFAULT '',
+	start_minute INTEGER NOT NULL,
+	end_minute INTEGER NOT NULL,
+	is_baseline INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	auto_archive INTEGER NOT NULL DEFAULT 1,
+	auto_notify INTEGER NOT NULL DEFAULT 0,
+	channel_ids_json TEXT NOT NULL DEFAULT '[]',
+	probe_scope TEXT NOT NULL DEFAULT 'all_aggregate',
+	probe_node_ids_json TEXT NOT NULL DEFAULT '[]',
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_report_time_windows_sort ON report_time_windows(sort_order, created_at);
+
+CREATE TABLE IF NOT EXISTS window_reports (
+	id TEXT PRIMARY KEY,
+	window_id TEXT NOT NULL,
+	window_name TEXT NOT NULL,
+	window_slug TEXT NOT NULL DEFAULT '',
+	start_time TEXT NOT NULL,
+	end_time TEXT NOT NULL,
+	timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+	report_date TEXT NOT NULL,
+	is_weekend INTEGER NOT NULL DEFAULT 0,
+	probe_node_id TEXT NOT NULL,
+	probe_node_name TEXT NOT NULL DEFAULT '',
+	from_unix INTEGER NOT NULL,
+	to_unix INTEGER NOT NULL,
+	trigger_source TEXT NOT NULL DEFAULT 'auto',
+	notify_status TEXT NOT NULL DEFAULT 'skipped',
+	notify_error TEXT NOT NULL DEFAULT '',
+	server_count INTEGER NOT NULL DEFAULT 0,
+	total_samples INTEGER NOT NULL DEFAULT 0,
+	overall_uptime_pct REAL NOT NULL DEFAULT 0,
+	overall_avg_ms REAL NOT NULL DEFAULT 0,
+	overall_p95_ms REAL NOT NULL DEFAULT 0,
+	overall_max_ms REAL NOT NULL DEFAULT 0,
+	overall_jitter_ms REAL NOT NULL DEFAULT 0,
+	overall_loss_pct REAL NOT NULL DEFAULT 0,
+	total_outages INTEGER NOT NULL DEFAULT 0,
+	total_route_changes INTEGER NOT NULL DEFAULT 0,
+	stability_score REAL NOT NULL DEFAULT 0,
+	stability_grade TEXT NOT NULL DEFAULT 'poor',
+	vs_baseline_json TEXT NOT NULL DEFAULT '{}',
+	vs_yesterday_json TEXT NOT NULL DEFAULT '{}',
+	vs_7d_avg_json TEXT NOT NULL DEFAULT '{}',
+	worst_server_id TEXT NOT NULL DEFAULT '',
+	worst_server_name TEXT NOT NULL DEFAULT '',
+	worst_delta_ms REAL NOT NULL DEFAULT 0,
+	worst_delta_pct REAL NOT NULL DEFAULT 0,
+	summary TEXT NOT NULL DEFAULT '',
+	recommendations_json TEXT NOT NULL DEFAULT '[]',
+	timeline_json TEXT NOT NULL DEFAULT '[]',
+	servers_json TEXT NOT NULL DEFAULT '[]',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	UNIQUE(window_id, report_date, probe_node_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_window_reports_date ON window_reports(report_date DESC, to_unix DESC);
+CREATE INDEX IF NOT EXISTS idx_window_reports_probe_date ON window_reports(probe_node_id, report_date DESC);
+`,
+	},
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  Archive,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -65,6 +66,8 @@ import {
 } from '../../utils/format'
 import { formatCountryPathZh, getCountryNameZh } from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
+import { WindowAnalysisPanel } from './WindowAnalysisPanel'
+import { WindowArchivesPanel } from './WindowArchivesPanel'
 
 interface StabilityReportViewProps {
   probeId: string
@@ -76,6 +79,7 @@ interface StabilityReportViewProps {
   ) => void
 }
 
+type ReportSubMode = 'overview' | 'windows' | 'archives'
 type ChartMode = 'global' | 'server' | 'compare'
 type TableFilter = 'all' | 'healthy' | 'issues' | 'route'
 type EventFilter = 'all' | 'outage' | 'loss' | 'latency' | 'route'
@@ -182,6 +186,7 @@ export function StabilityReportView({
   onNotify,
 }: StabilityReportViewProps) {
   const { maskHost, maskIpPort, maskText } = usePrivacy()
+  const [subMode, setSubMode] = useState<ReportSubMode>('overview')
   const [range, setRange] = useState<ReportRange>('24h')
   const [report, setReport] = useState<StabilitySummary | null>(null)
   const [loading, setLoading] = useState(true)
@@ -416,23 +421,81 @@ export function StabilityReportView({
   const gridStroke = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(24,24,27,0.07)'
   const axisTickColor = '#71717a'
 
+  const modeHeader = (
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-zinc-200/90 bg-white px-3.5 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-white/[0.08] dark:bg-[#111114]">
+      <SegmentedControl<ReportSubMode>
+        size="sm"
+        value={subMode}
+        onChange={setSubMode}
+        options={[
+          {
+            value: 'overview',
+            label: '周期总览',
+            icon: <FileBarChart2 className="h-3.5 w-3.5" />,
+          },
+          {
+            value: 'windows',
+            label: '时段对比分析',
+            icon: <Clock className="h-3.5 w-3.5" />,
+          },
+          {
+            value: 'archives',
+            label: '归档报告',
+            icon: <Archive className="h-3.5 w-3.5" />,
+          },
+        ]}
+      />
+      <span className="hidden text-[11.5px] text-zinc-500 sm:inline dark:text-zinc-400">
+        {subMode === 'overview'
+          ? '多周期综合稳定性评分、趋势曲线与异常事件审计'
+          : subMode === 'windows'
+            ? '对比凌晨低峰、早高峰、日间与晚高峰 Ping 变化与基线膨胀'
+            : '浏览每日自动生成或手动归档的时段报告与多维对比明细'}
+      </span>
+    </div>
+  )
+
+  if (subMode === 'windows') {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+        {modeHeader}
+        <WindowAnalysisPanel probeId={probeId} theme={theme} onNotify={onNotify} />
+      </div>
+    )
+  }
+
+  if (subMode === 'archives') {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+        {modeHeader}
+        <WindowArchivesPanel probeId={probeId} theme={theme} onNotify={onNotify} />
+      </div>
+    )
+  }
+
   if (loading && !report) {
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center text-xs text-zinc-400">
-        正在汇总历史稳定性汇报...
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+        {modeHeader}
+        <div className="flex min-h-0 flex-1 items-center justify-center text-xs text-zinc-400">
+          正在汇总历史稳定性汇报...
+        </div>
       </div>
     )
   }
 
   if (!report || report.servers.length === 0) {
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center p-4">
-        <EmptyState
-          icon={<FileBarChart2 className="h-5 w-5" strokeWidth={1.65} />}
-          title="暂无周期稳定性汇报数据"
-          description="系统会在后台持续累计采样与降采样指标，完成数轮探测后即可在此生成 24h / 7d / 30d 综合稳定性评分与审计汇报。"
-          className="w-full max-w-xl"
-        />
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+        {modeHeader}
+        <div className="flex min-h-0 flex-1 items-center justify-center p-4">
+          <EmptyState
+            icon={<FileBarChart2 className="h-5 w-5" strokeWidth={1.65} />}
+            title="暂无周期稳定性汇报数据"
+            description="系统会在后台持续累计采样与降采样指标，完成数轮探测后即可在此生成 24h / 7d / 30d 综合稳定性评分与审计汇报。"
+            className="w-full max-w-xl"
+          />
+        </div>
       </div>
     )
   }
@@ -447,7 +510,9 @@ export function StabilityReportView({
       : null
 
   return (
-    <div className="page-enter min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 pb-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+      {modeHeader}
+      <div className="page-enter min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 pb-3">
       {/* 1. Executive Verdict Hero Card */}
       <SurfaceCard padding="md" tone={gradeMeta.surfaceTone}>
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -1260,6 +1325,7 @@ export function StabilityReportView({
           </div>
         )}
       </SurfaceCard>
+      </div>
     </div>
   )
 }

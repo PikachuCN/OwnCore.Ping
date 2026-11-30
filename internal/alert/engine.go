@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -120,6 +121,66 @@ func (e *Engine) TestChannel(ctx context.Context, ch model.AlertChannel) error {
 		Timestamp:     now.Format(time.RFC3339),
 	}
 	return e.notifier.Send(ctx, ch, ev)
+}
+
+// SendCustomNotification sends a custom event (such as a scheduled window report) synchronously
+// to every enabled alert channel matching channelIDs. It attempts all matched channels and
+// returns the number of successful deliveries together with any joined errors.
+func (e *Engine) SendCustomNotification(ctx context.Context, channelIDs []string, ev model.AlertEvent) (sentCount int, err error) {
+	if e == nil || e.store == nil || e.notifier == nil {
+		return 0, errors.New("alert engine is not initialized")
+	}
+	if len(channelIDs) == 0 {
+		return 0, nil
+	}
+
+	e.mu.Lock()
+	nowFn := e.nowFunc
+	e.mu.Unlock()
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	if ev.TsUnix == 0 {
+		ev.TsUnix = nowFn().UTC().Unix()
+	}
+	if ev.Timestamp == "" {
+		ev.Timestamp = time.Unix(ev.TsUnix, 0).UTC().Format(time.RFC3339)
+	}
+
+	enabledChannels, err := e.store.ListAlertChannels(ctx, true)
+	if err != nil {
+		return 0, err
+	}
+	chMap := make(map[string]model.AlertChannel, len(enabledChannels))
+	for _, ch := range enabledChannels {
+		if ch.Enabled {
+			chMap[ch.ID] = ch
+		}
+	}
+
+	seen := make(map[string]struct{}, len(channelIDs))
+	var errs []error
+	for _, rawID := range channelIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		ch, ok := chMap[id]
+		if !ok || !ch.Enabled {
+			continue
+		}
+		if sendErr := e.notifier.Send(ctx, ch, ev); sendErr != nil {
+			errs = append(errs, fmt.Errorf("%s (%s): %w", ch.Name, ch.ChannelType, sendErr))
+			continue
+		}
+		sentCount++
+	}
+	return sentCount, errors.Join(errs...)
 }
 
 // EvaluateProbeBatch evaluates all realtime samples and traces in a ProbeBatch.

@@ -25,12 +25,21 @@ type LocalProber interface {
 	RunTrace(ctx context.Context, target model.ServerTarget, probeNodeID, originCountry string, maxHops int, timeout time.Duration) *model.TracerouteSnapshot
 }
 
+// WindowReportNotifier abstracts outbound notification delivery for archived window reports.
+type WindowReportNotifier interface {
+	SendCustomNotification(ctx context.Context, channelIDs []string, ev model.AlertEvent) (int, error)
+}
+
 // Options allows tuning periodic intervals (useful for tests).
 type Options struct {
-	DownsampleInterval time.Duration
-	StaleCheckInterval time.Duration
-	StaleNodeTimeout   time.Duration
-	LocalCapabilities  *model.NodeCapabilities
+	DownsampleInterval        time.Duration
+	StaleCheckInterval        time.Duration
+	StaleNodeTimeout          time.Duration
+	WindowReportCheckInterval time.Duration
+	WindowReportGracePeriod   time.Duration
+	ReportNotifier            WindowReportNotifier
+	NowFunc                   func() time.Time
+	LocalCapabilities         *model.NodeCapabilities
 }
 
 // Scheduler runs Center's local probing loop, 3-tier downsampling & pruning job,
@@ -61,6 +70,15 @@ func New(st *store.Store, h *hub.Hub, prober LocalProber, opts Options) *Schedul
 	if opts.StaleNodeTimeout <= 0 {
 		opts.StaleNodeTimeout = 35 * time.Second
 	}
+	if opts.WindowReportCheckInterval <= 0 {
+		opts.WindowReportCheckInterval = 1 * time.Minute
+	}
+	if opts.WindowReportGracePeriod <= 0 {
+		opts.WindowReportGracePeriod = 2 * time.Minute
+	}
+	if opts.NowFunc == nil {
+		opts.NowFunc = time.Now
+	}
 	return &Scheduler{
 		store:       st,
 		hub:         h,
@@ -83,7 +101,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.started = true
 	s.mu.Unlock()
 
-	s.wg.Add(3)
+	s.wg.Add(4)
 	go func() {
 		defer s.wg.Done()
 		s.probeLoop(runCtx)
@@ -95,6 +113,10 @@ func (s *Scheduler) Start(ctx context.Context) {
 	go func() {
 		defer s.wg.Done()
 		s.staleNodeLoop(runCtx)
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.windowReportLoop(runCtx)
 	}()
 }
 

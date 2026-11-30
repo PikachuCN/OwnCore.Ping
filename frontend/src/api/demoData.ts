@@ -6,22 +6,33 @@ import type {
   AlertEvent,
   AlertRule,
   BootstrapResponse,
+  DailyWindowTrendPoint,
   DashboardMonitorResponse,
   DashboardOverviewResponse,
+  DayTypeFilter,
   DBStats,
+  DeltaSeverity,
   GeoDBStatus,
   HostMetric,
+  HourlyProfilePoint,
+  MetricDelta,
   MonitorNode,
   ProbeMetricSummary,
   ReportRange,
+  ReportTimeWindow,
   RouteHop,
   ServerDetailView,
   ServerStabilityStat,
   ServerTarget,
+  ServerWindowBreakdown,
   StabilitySummary,
   SystemSettings,
   TimeRange,
+  TimeWindowAnalysis,
   TimelinePoint,
+  WindowMetricBucket,
+  WindowReport,
+  WindowReportServerStat,
 } from '../types/api'
 
 const NOW_SEC = Math.floor(Date.now() / 1000)
@@ -143,6 +154,8 @@ export const DEMO_SETTINGS: SystemSettings = {
   requireLogin: false,
   guestPrivacyMode: true,
   geoDir: './data/geo',
+  windowReportEnabled: true,
+  reportTimezone: 'Asia/Shanghai',
 }
 
 export const DEMO_DB_STATS: DBStats = {
@@ -154,6 +167,7 @@ export const DEMO_DB_STATS: DBStats = {
   traceSnapshotCount: 4_812,
   hostMetricCount: 64_120,
   alertEventCount: 128,
+  windowReportCount: 16,
 }
 
 const agentHistHK = makeHostHistory('node-hk-edge', 24.6, 8, 0.48, 120, 0.36, 18.4, 26.2)
@@ -1300,4 +1314,1039 @@ export function getDemoReport(probeId: string, range: ReportRange): StabilitySum
     servers,
     recentEvents: DEMO_ALERT_EVENTS,
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Demo Data: Time-Window Ping Change Analysis & Archived Reports             */
+/* -------------------------------------------------------------------------- */
+
+export const DEMO_REPORT_WINDOWS: ReportTimeWindow[] = [
+  {
+    id: 'win-off-peak',
+    name: '凌晨低峰',
+    slug: 'off_peak',
+    startMinute: 0,
+    endMinute: 420,
+    startTime: '00:00',
+    endTime: '07:00',
+    isBaseline: true,
+    enabled: true,
+    autoArchive: true,
+    autoNotify: false,
+    channelIds: [],
+    probeScope: 'all_aggregate',
+    probeNodeIds: [],
+    sortOrder: 1,
+    createdAt: ISO_NOW,
+    updatedAt: ISO_NOW,
+  },
+  {
+    id: 'win-morning-peak',
+    name: '早高峰',
+    slug: 'morning_peak',
+    startMinute: 420,
+    endMinute: 660,
+    startTime: '07:00',
+    endTime: '11:00',
+    isBaseline: false,
+    enabled: true,
+    autoArchive: true,
+    autoNotify: false,
+    channelIds: [],
+    probeScope: 'all_aggregate',
+    probeNodeIds: [],
+    sortOrder: 2,
+    createdAt: ISO_NOW,
+    updatedAt: ISO_NOW,
+  },
+  {
+    id: 'win-daytime',
+    name: '日间平峰',
+    slug: 'daytime',
+    startMinute: 660,
+    endMinute: 1140,
+    startTime: '11:00',
+    endTime: '19:00',
+    isBaseline: false,
+    enabled: true,
+    autoArchive: true,
+    autoNotify: false,
+    channelIds: [],
+    probeScope: 'all_aggregate',
+    probeNodeIds: [],
+    sortOrder: 3,
+    createdAt: ISO_NOW,
+    updatedAt: ISO_NOW,
+  },
+  {
+    id: 'win-evening-peak',
+    name: '晚高峰',
+    slug: 'evening_peak',
+    startMinute: 1140,
+    endMinute: 1440,
+    startTime: '19:00',
+    endTime: '24:00',
+    isBaseline: false,
+    enabled: true,
+    autoArchive: true,
+    autoNotify: true,
+    channelIds: ['ch-feishu', 'ch-tg'],
+    probeScope: 'all_and_each',
+    probeNodeIds: [],
+    sortOrder: 4,
+    createdAt: ISO_NOW,
+    updatedAt: ISO_NOW,
+  },
+]
+
+interface DemoServerWindowProfile {
+  offPeakMs: number
+  morningFactor: number
+  daytimeFactor: number
+  eveningFactor: number
+  offPeakLoss: number
+  eveningLoss: number
+  offPeakJitter: number
+  eveningJitter: number
+}
+
+const DEMO_SERVER_PROFILES: Record<string, DemoServerWindowProfile> = {
+  'srv-hk-gia': {
+    offPeakMs: 31.8,
+    morningFactor: 1.04,
+    daytimeFactor: 1.03,
+    eveningFactor: 1.13,
+    offPeakLoss: 0.0,
+    eveningLoss: 0.05,
+    offPeakJitter: 0.9,
+    eveningJitter: 1.6,
+  },
+  'srv-jp-tyo': {
+    offPeakMs: 46.2,
+    morningFactor: 1.08,
+    daytimeFactor: 1.05,
+    eveningFactor: 1.27,
+    offPeakLoss: 0.0,
+    eveningLoss: 0.35,
+    offPeakJitter: 1.3,
+    eveningJitter: 3.1,
+  },
+  'srv-us-lax': {
+    offPeakMs: 132.4,
+    morningFactor: 1.04,
+    daytimeFactor: 1.02,
+    eveningFactor: 1.14,
+    offPeakLoss: 0.0,
+    eveningLoss: 0.15,
+    offPeakJitter: 2.0,
+    eveningJitter: 3.4,
+  },
+  'srv-de-fra': {
+    offPeakMs: 146.0,
+    morningFactor: 1.06,
+    daytimeFactor: 1.04,
+    eveningFactor: 1.24,
+    offPeakLoss: 0.05,
+    eveningLoss: 0.65,
+    offPeakJitter: 2.4,
+    eveningJitter: 5.2,
+  },
+  'srv-gb-lon': {
+    offPeakMs: 162.4,
+    morningFactor: 1.1,
+    daytimeFactor: 1.06,
+    eveningFactor: 1.38,
+    offPeakLoss: 0.2,
+    eveningLoss: 2.8,
+    offPeakJitter: 3.6,
+    eveningJitter: 9.8,
+  },
+  'srv-sg-ntt': {
+    offPeakMs: 184.0,
+    morningFactor: 1.25,
+    daytimeFactor: 1.18,
+    eveningFactor: 1.74,
+    offPeakLoss: 1.1,
+    eveningLoss: 8.6,
+    offPeakJitter: 7.4,
+    eveningJitter: 24.5,
+  },
+}
+
+function round1(n: number): number {
+  return Number(n.toFixed(1))
+}
+
+function round2(n: number): number {
+  return Number(n.toFixed(2))
+}
+
+function scoreToGrade(score: number): string {
+  if (score >= 90) return 'excellent'
+  if (score >= 75) return 'good'
+  if (score >= 55) return 'fair'
+  return 'poor'
+}
+
+function computeDemoScore(avgMs: number, jitterMs: number, lossPct: number, uptimePct: number): number {
+  const latPenalty = Math.max(0, (avgMs - 30) * 0.085)
+  const jitPenalty = jitterMs * 0.55
+  const lossPenalty = lossPct * 3.1
+  const upPenalty = Math.max(0, (100 - uptimePct) * 2.2)
+  return round1(Math.max(18, Math.min(99.6, 100 - latPenalty - jitPenalty - lossPenalty - upPenalty)))
+}
+
+function makeEmptyDelta(referenceLabel?: string): MetricDelta {
+  return {
+    available: false,
+    referenceLabel,
+    refAvgMs: 0,
+    refP95Ms: 0,
+    refJitterMs: 0,
+    refLossPct: 0,
+    refUptimePct: 0,
+    refScore: 0,
+    avgMsDelta: 0,
+    avgMsPct: 0,
+    p95MsDelta: 0,
+    p95MsPct: 0,
+    jitterMsDelta: 0,
+    lossPctDelta: 0,
+    uptimePctDelta: 0,
+    scoreDelta: 0,
+    severity: 'stable',
+  }
+}
+
+function computeDemoDelta(
+  cur: {
+    avgMs: number
+    p95Ms: number
+    jitterMs: number
+    lossPct: number
+    uptimePct: number
+    score: number
+  },
+  ref: {
+    avgMs: number
+    p95Ms: number
+    jitterMs: number
+    lossPct: number
+    uptimePct: number
+    score: number
+  },
+  referenceLabel: string,
+): MetricDelta {
+  const avgMsDelta = round1(cur.avgMs - ref.avgMs)
+  const avgMsPct = ref.avgMs > 0 ? round1((avgMsDelta / ref.avgMs) * 100) : 0
+  const p95MsDelta = round1(cur.p95Ms - ref.p95Ms)
+  const p95MsPct = ref.p95Ms > 0 ? round1((p95MsDelta / ref.p95Ms) * 100) : 0
+  const jitterMsDelta = round1(cur.jitterMs - ref.jitterMs)
+  const lossPctDelta = round2(cur.lossPct - ref.lossPct)
+  const uptimePctDelta = round2(cur.uptimePct - ref.uptimePct)
+  const scoreDelta = round1(cur.score - ref.score)
+
+  let severity: DeltaSeverity = 'stable'
+  if (avgMsPct >= 30 || avgMsDelta >= 40 || lossPctDelta >= 3 || scoreDelta <= -12) {
+    severity = 'degraded'
+  } else if (avgMsPct >= 15 || avgMsDelta >= 15 || lossPctDelta >= 1 || scoreDelta <= -5) {
+    severity = 'elevated'
+  } else if (avgMsPct <= -10 || avgMsDelta <= -8 || scoreDelta >= 5) {
+    severity = 'improved'
+  }
+
+  return {
+    available: true,
+    referenceLabel,
+    refAvgMs: round1(ref.avgMs),
+    refP95Ms: round1(ref.p95Ms),
+    refJitterMs: round1(ref.jitterMs),
+    refLossPct: round2(ref.lossPct),
+    refUptimePct: round2(ref.uptimePct),
+    refScore: round1(ref.score),
+    avgMsDelta,
+    avgMsPct,
+    p95MsDelta,
+    p95MsPct,
+    jitterMsDelta,
+    lossPctDelta,
+    uptimePctDelta,
+    scoreDelta,
+    severity,
+  }
+}
+
+function windowFactorFor(
+  win: ReportTimeWindow,
+  prof: DemoServerWindowProfile,
+  dayType: DayTypeFilter,
+): { factor: number; loss: number; jitter: number } {
+  const slug = (win.slug || win.name).toLowerCase()
+  const weekendBoost = dayType === 'weekend' ? 1.04 : dayType === 'weekday' ? 0.98 : 1
+  if (win.isBaseline || slug.includes('off') || win.startMinute < 360) {
+    return {
+      factor: 1,
+      loss: prof.offPeakLoss,
+      jitter: prof.offPeakJitter,
+    }
+  }
+  if (slug.includes('morning') || (win.startMinute >= 360 && win.startMinute < 660)) {
+    const f =
+      dayType === 'weekend'
+        ? 1 + (prof.morningFactor - 1) * 0.65
+        : prof.morningFactor
+    return {
+      factor: f,
+      loss: round2(prof.offPeakLoss + (prof.eveningLoss - prof.offPeakLoss) * 0.25),
+      jitter: round1(prof.offPeakJitter + (prof.eveningJitter - prof.offPeakJitter) * 0.28),
+    }
+  }
+  if (slug.includes('evening') || win.startMinute >= 1080) {
+    return {
+      factor: 1 + (prof.eveningFactor - 1) * weekendBoost,
+      loss: round2(prof.eveningLoss * weekendBoost),
+      jitter: round1(prof.eveningJitter * weekendBoost),
+    }
+  }
+  return {
+    factor: prof.daytimeFactor,
+    loss: round2(prof.offPeakLoss + (prof.eveningLoss - prof.offPeakLoss) * 0.18),
+    jitter: round1(prof.offPeakJitter + (prof.eveningJitter - prof.offPeakJitter) * 0.2),
+  }
+}
+
+function formatDateOffset(daysAgo: number): { dateStr: string; isWeekend: boolean; dayStartUnix: number } {
+  const d = new Date((NOW_SEC - daysAgo * 86400) * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const dow = d.getDay()
+  const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0)
+  return {
+    dateStr,
+    isWeekend: dow === 0 || dow === 6,
+    dayStartUnix: Math.floor(dayStart.getTime() / 1000),
+  }
+}
+
+function probeScaleFactor(probeId: string): number {
+  if (probeId === 'node-hk-edge') return 0.78
+  if (probeId === 'node-jp-tyo') return 0.92
+  if (probeId === 'node-de-fra') return 1.12
+  return 1
+}
+
+export function getDemoWindowAnalysis(
+  params: {
+    probeId?: string
+    range?: ReportRange
+    dayType?: DayTypeFilter
+    group?: string
+    serverId?: string
+  },
+  customWindows?: ReportTimeWindow[],
+): TimeWindowAnalysis {
+  const probeId = params.probeId || 'all'
+  const range: ReportRange = params.range || '7d'
+  const dayType: DayTypeFilter = params.dayType || 'all'
+  const groupFilter = (params.group || '').trim()
+  const serverFilter = (params.serverId || '').trim()
+
+  const activeWindows = (customWindows ?? DEMO_REPORT_WINDOWS)
+    .filter((w) => w.enabled)
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+  const windowsList = activeWindows.length > 0 ? activeWindows : DEMO_REPORT_WINDOWS
+  const baselineWin = windowsList.find((w) => w.isBaseline) ?? windowsList[0]
+  const probe = DEMO_NODES.find((n) => n.id === probeId)
+  const probeName = probeId === 'all' ? '全部汇聚视图' : probe?.name ?? probeId
+  const pScale = probeScaleFactor(probeId)
+
+  const allGroups = Array.from(
+    new Set(
+      DEMO_AGG_SERVERS.map((s) => s.server.groupName).filter((g): g is string => Boolean(g)),
+    ),
+  )
+
+  const matchedAgg = DEMO_AGG_SERVERS.filter((s) => {
+    if (groupFilter && s.server.groupName !== groupFilter) return false
+    if (serverFilter && s.server.id !== serverFilter) return false
+    return true
+  })
+
+  const rangeDays = range === '24h' ? 2 : range === '7d' ? 7 : 14
+  const rangeSec = range === '24h' ? 86400 : range === '7d' ? 7 * 86400 : 30 * 86400
+  const samplesPerDayPerWindow = 180
+
+  const serverBreakdowns: ServerWindowBreakdown[] = matchedAgg.map((agg, sIdx) => {
+    const prof = DEMO_SERVER_PROFILES[agg.server.id] ?? {
+      offPeakMs: agg.effectiveMs * 0.9,
+      morningFactor: 1.08,
+      daytimeFactor: 1.04,
+      eveningFactor: 1.28,
+      offPeakLoss: 0,
+      eveningLoss: 1.2,
+      offPeakJitter: 1.8,
+      eveningJitter: 4.8,
+    }
+
+    const rawBuckets = windowsList.map((w) => {
+      const wf = windowFactorFor(w, prof, dayType)
+      const avgMs = round1(prof.offPeakMs * wf.factor * pScale)
+      const jitter = round1(wf.jitter * pScale)
+      const p95Ms = round1(avgMs + jitter * 2.2)
+      const maxMs = round1(p95Ms + jitter * 1.9)
+      const minMs = round1(Math.max(1.8, avgMs - jitter * 1.25))
+      const loss = round2(wf.loss)
+      const uptime = round2(Math.max(82, Math.min(100, 100 - loss * 0.72)))
+      const score = computeDemoScore(avgMs, jitter, loss, uptime)
+      const sampleCount = samplesPerDayPerWindow * rangeDays
+      const okCount = Math.round(sampleCount * (uptime / 100))
+      return {
+        window: w,
+        avgMs,
+        p95Ms,
+        maxMs,
+        minMs,
+        jitter,
+        loss,
+        uptime,
+        score,
+        sampleCount,
+        okCount,
+      }
+    })
+
+    const baseRaw = rawBuckets.find((b) => b.window.id === baselineWin.id) ?? rawBuckets[0]
+
+    const buckets: WindowMetricBucket[] = rawBuckets.map((b) => {
+      const isBase = b.window.id === baseRaw.window.id
+      const delta = isBase
+        ? makeEmptyDelta(baseRaw.window.name)
+        : computeDemoDelta(
+            {
+              avgMs: b.avgMs,
+              p95Ms: b.p95Ms,
+              jitterMs: b.jitter,
+              lossPct: b.loss,
+              uptimePct: b.uptime,
+              score: b.score,
+            },
+            {
+              avgMs: baseRaw.avgMs,
+              p95Ms: baseRaw.p95Ms,
+              jitterMs: baseRaw.jitter,
+              lossPct: baseRaw.loss,
+              uptimePct: baseRaw.uptime,
+              score: baseRaw.score,
+            },
+            baseRaw.window.name,
+          )
+      return {
+        windowId: b.window.id,
+        windowName: b.window.name,
+        startTime: b.window.startTime,
+        endTime: b.window.endTime,
+        isBaseline: isBase,
+        sampleCount: b.sampleCount,
+        okCount: b.okCount,
+        uptimePct: b.uptime,
+        latencyMinMs: b.minMs,
+        latencyAvgMs: b.avgMs,
+        latencyP50Ms: round1(b.avgMs * 0.98),
+        latencyP95Ms: b.p95Ms,
+        latencyMaxMs: b.maxMs,
+        jitterAvgMs: b.jitter,
+        lossAvgPct: b.loss,
+        outageCount: b.loss >= 5 ? 2 : b.loss >= 2 ? 1 : 0,
+        routeChangeCount: agg.server.id === 'srv-sg-ntt' && !isBase ? 1 : 0,
+        detourCount: agg.isDetour ? 6 : 0,
+        stabilityScore: b.score,
+        stabilityGrade: scoreToGrade(b.score),
+        vsBaseline: delta,
+      }
+    })
+
+    let worstBucket = buckets.find((b) => !b.isBaseline) ?? buckets[0]
+    for (const b of buckets) {
+      if (b.isBaseline) continue
+      if (b.vsBaseline.avgMsPct > worstBucket.vsBaseline.avgMsPct) {
+        worstBucket = b
+      }
+    }
+
+    const dailyTrends: DailyWindowTrendPoint[] = []
+    for (let d = rangeDays - 1; d >= 0; d--) {
+      const { dateStr, isWeekend } = formatDateOffset(d)
+      if (dayType === 'weekday' && isWeekend) continue
+      if (dayType === 'weekend' && !isWeekend) continue
+      buckets.forEach((b, wIdx) => {
+        const wave = Math.sin((d + sIdx * 1.3) * 0.9 + wIdx * 0.7) * 0.06
+        const dAvg = round1(Math.max(2, b.latencyAvgMs * (1 + wave)))
+        const dP95 = round1(Math.max(dAvg + 1, b.latencyP95Ms * (1 + wave * 1.15)))
+        const dLoss = round2(Math.max(0, b.lossAvgPct * (1 + wave * 1.5)))
+        dailyTrends.push({
+          date: dateStr,
+          windowId: b.windowId,
+          windowName: b.windowName,
+          avgMs: dAvg,
+          p95Ms: dP95,
+          jitterMs: b.jitterAvgMs,
+          lossPct: dLoss,
+          uptimePct: b.uptimePct,
+          stabilityScore: b.stabilityScore,
+          sampleCount: samplesPerDayPerWindow,
+        })
+      })
+    }
+
+    return {
+      serverId: agg.server.id,
+      serverName: agg.server.name,
+      groupName: agg.server.groupName,
+      host: agg.server.host,
+      resolvedIp: agg.resolvedIp,
+      tcpPort: agg.server.tcpPort,
+      entryCountry: agg.entryCountry,
+      entryCountryName: agg.entryCountryName,
+      primaryCarrier: agg.primaryCarrier,
+      baselineWindowId: baseRaw.window.id,
+      baselineAvgMs: baseRaw.avgMs,
+      worstWindowId: worstBucket?.windowId,
+      worstWindowName: worstBucket?.windowName,
+      worstDeltaAvgMs: worstBucket?.vsBaseline.avgMsDelta ?? 0,
+      worstDeltaPct: worstBucket?.vsBaseline.avgMsPct ?? 0,
+      worstSeverity: worstBucket?.vsBaseline.severity ?? 'stable',
+      windows: buckets,
+      dailyTrends,
+    }
+  })
+
+  serverBreakdowns.sort((a, b) => b.worstDeltaPct - a.worstDeltaPct)
+
+  const aggRawBuckets = windowsList.map((w) => {
+    const matched = serverBreakdowns
+      .map((sb) => sb.windows.find((b) => b.windowId === w.id))
+      .filter((b): b is WindowMetricBucket => Boolean(b))
+    const n = Math.max(1, matched.length)
+    const avgMs = round1(matched.reduce((acc, b) => acc + b.latencyAvgMs, 0) / n)
+    const p95Ms = round1(matched.reduce((acc, b) => acc + b.latencyP95Ms, 0) / n)
+    const maxMs = round1(Math.max(...matched.map((b) => b.latencyMaxMs), 0))
+    const minMs = round1(Math.min(...matched.map((b) => b.latencyMinMs), avgMs))
+    const jitter = round1(matched.reduce((acc, b) => acc + b.jitterAvgMs, 0) / n)
+    const loss = round2(matched.reduce((acc, b) => acc + b.lossAvgPct, 0) / n)
+    const uptime = round2(matched.reduce((acc, b) => acc + b.uptimePct, 0) / n)
+    const score = round1(matched.reduce((acc, b) => acc + b.stabilityScore, 0) / n)
+    const sampleCount = matched.reduce((acc, b) => acc + b.sampleCount, 0)
+    const okCount = matched.reduce((acc, b) => acc + b.okCount, 0)
+    const outageCount = matched.reduce((acc, b) => acc + b.outageCount, 0)
+    const routeChangeCount = matched.reduce((acc, b) => acc + b.routeChangeCount, 0)
+    const detourCount = matched.reduce((acc, b) => acc + b.detourCount, 0)
+    return {
+      window: w,
+      avgMs,
+      p95Ms,
+      maxMs,
+      minMs,
+      jitter,
+      loss,
+      uptime,
+      score,
+      sampleCount,
+      okCount,
+      outageCount,
+      routeChangeCount,
+      detourCount,
+    }
+  })
+
+  const aggBase = aggRawBuckets.find((b) => b.window.id === baselineWin.id) ?? aggRawBuckets[0]
+  const globalWindows: WindowMetricBucket[] = aggRawBuckets.map((b) => {
+    const isBase = b.window.id === aggBase.window.id
+    return {
+      windowId: b.window.id,
+      windowName: b.window.name,
+      startTime: b.window.startTime,
+      endTime: b.window.endTime,
+      isBaseline: isBase,
+      sampleCount: b.sampleCount,
+      okCount: b.okCount,
+      uptimePct: b.uptime,
+      latencyMinMs: b.minMs,
+      latencyAvgMs: b.avgMs,
+      latencyP50Ms: round1(b.avgMs * 0.98),
+      latencyP95Ms: b.p95Ms,
+      latencyMaxMs: b.maxMs,
+      jitterAvgMs: b.jitter,
+      lossAvgPct: b.loss,
+      outageCount: b.outageCount,
+      routeChangeCount: b.routeChangeCount,
+      detourCount: b.detourCount,
+      stabilityScore: b.score,
+      stabilityGrade: scoreToGrade(b.score),
+      vsBaseline: isBase
+        ? makeEmptyDelta(aggBase.window.name)
+        : computeDemoDelta(
+            {
+              avgMs: b.avgMs,
+              p95Ms: b.p95Ms,
+              jitterMs: b.jitter,
+              lossPct: b.loss,
+              uptimePct: b.uptime,
+              score: b.score,
+            },
+            {
+              avgMs: aggBase.avgMs,
+              p95Ms: aggBase.p95Ms,
+              jitterMs: aggBase.jitter,
+              lossPct: aggBase.loss,
+              uptimePct: aggBase.uptime,
+              score: aggBase.score,
+            },
+            aggBase.window.name,
+          ),
+    }
+  })
+
+  // 24-hour realistic latency & loss profile
+  const hourCurveFactor = [
+    1.03, 1.01, 0.98, 0.97, 0.97, 0.99, 1.02, // 00-06 off-peak
+    1.07, 1.12, 1.15, 1.11, // 07-10 morning peak
+    1.07, 1.06, 1.05, 1.06, 1.08, 1.1, 1.14, 1.19, // 11-18 daytime
+    1.28, 1.41, 1.49, 1.44, 1.32, // 19-23 evening peak
+  ]
+  const baseGlobalAvg = aggBase?.avgMs || 110
+  const baseGlobalJitter = aggBase?.jitter || 3.2
+  const hourlyProfile: HourlyProfilePoint[] = hourCurveFactor.map((cf, hour) => {
+    const minute = hour * 60 + 30
+    const matchedWin = windowsList.find((w) =>
+      w.endMinute < w.startMinute
+        ? minute >= w.startMinute || minute < w.endMinute
+        : minute >= w.startMinute && minute < w.endMinute,
+    )
+    const dayMod = dayType === 'weekend' && hour >= 7 && hour <= 10 ? 0.95 : dayType === 'weekend' && hour >= 20 ? 1.04 : 1
+    const avgMs = round1(baseGlobalAvg * cf * dayMod)
+    const jitterMs = round1(baseGlobalJitter * (cf > 1.2 ? cf * 1.45 : cf))
+    const p95Ms = round1(avgMs + jitterMs * 2.3)
+    const maxMs = round1(p95Ms + jitterMs * 1.6)
+    const lossPct = round2(
+      cf >= 1.35 ? 2.4 + (cf - 1.35) * 14 : cf >= 1.14 ? 0.45 + (cf - 1.14) * 3 : 0.15,
+    )
+    const uptimePct = round2(Math.max(92, 100 - lossPct * 0.65))
+    return {
+      hour,
+      label: `${String(hour).padStart(2, '0')}:00`,
+      windowId: matchedWin?.id,
+      windowName: matchedWin?.name,
+      sampleCount: Math.max(120, matchedAgg.length * 60 * rangeDays),
+      avgMs,
+      p95Ms,
+      maxMs,
+      jitterMs,
+      lossPct,
+      uptimePct,
+    }
+  })
+
+  // Aggregated daily trends across windows
+  const dailyMap = new Map<string, DailyWindowTrendPoint[]>()
+  for (const sb of serverBreakdowns) {
+    for (const pt of sb.dailyTrends ?? []) {
+      const k = `${pt.date}|${pt.windowId}`
+      const arr = dailyMap.get(k) ?? []
+      arr.push(pt)
+      dailyMap.set(k, arr)
+    }
+  }
+  const dailyTrends: DailyWindowTrendPoint[] = []
+  for (const pts of dailyMap.values()) {
+    const n = pts.length
+    const first = pts[0]
+    dailyTrends.push({
+      date: first.date,
+      windowId: first.windowId,
+      windowName: first.windowName,
+      avgMs: round1(pts.reduce((a, x) => a + x.avgMs, 0) / n),
+      p95Ms: round1(pts.reduce((a, x) => a + x.p95Ms, 0) / n),
+      jitterMs: round1(pts.reduce((a, x) => a + x.jitterMs, 0) / n),
+      lossPct: round2(pts.reduce((a, x) => a + x.lossPct, 0) / n),
+      uptimePct: round2(pts.reduce((a, x) => a + x.uptimePct, 0) / n),
+      stabilityScore: round1(pts.reduce((a, x) => a + x.stabilityScore, 0) / n),
+      sampleCount: pts.reduce((a, x) => a + x.sampleCount, 0),
+    })
+  }
+  dailyTrends.sort((a, b) => (a.date === b.date ? a.windowId.localeCompare(b.windowId) : a.date.localeCompare(b.date)))
+
+  const worstGlobal = [...globalWindows]
+    .filter((w) => !w.isBaseline)
+    .sort((a, b) => b.vsBaseline.avgMsPct - a.vsBaseline.avgMsPct)[0]
+  const worstServer = serverBreakdowns[0]
+
+  const summary =
+    worstGlobal && worstServer
+      ? `以${baselineWin.name}（${baselineWin.startTime}-${baselineWin.endTime}）为基线，全网在${worstGlobal.windowName}（${worstGlobal.startTime}-${worstGlobal.endTime}）延迟抬升最明显，均值上涨 +${worstGlobal.vsBaseline.avgMsDelta.toFixed(1)} ms（+${worstGlobal.vsBaseline.avgMsPct.toFixed(1)}%），平均丢包 ${worstGlobal.lossAvgPct.toFixed(2)}%。其中 ${worstServer.serverName} 高峰膨胀最为突出（+${worstServer.worstDeltaAvgMs.toFixed(1)} ms / +${worstServer.worstDeltaPct.toFixed(1)}%）。`
+      : '各时段网络延迟整体保持平稳，未观察到显著的高峰拥塞特征。'
+
+  const recommendations = [
+    worstServer && worstServer.worstDeltaPct >= 25
+      ? `${worstServer.serverName} 在${worstServer.worstWindowName || '晚高峰'}相对基线抬升 +${worstServer.worstDeltaPct.toFixed(1)}%，建议在高峰时段切换至香港 CN2 GIA 或东京 9929 等低膨胀节点承载交互业务。`
+      : '当前全网高峰膨胀幅度可控，主力链路可继续保持现有分流策略。',
+    '香港核心网关 GIA 与洛杉矶 CN2 生产机在晚高峰（19:00-24:00）相对凌晨低峰延迟涨幅均低于 15%，跨时段稳定性表现最优。',
+  ]
+
+  return {
+    range,
+    dayType,
+    groupName: groupFilter || undefined,
+    serverId: serverFilter || undefined,
+    probeNodeId: probeId,
+    probeNodeName: probeName,
+    timezone: DEMO_SETTINGS.reportTimezone || 'Asia/Shanghai',
+    baselineWindowId: baselineWin.id,
+    baselineLabel: `${baselineWin.name} (${baselineWin.startTime}-${baselineWin.endTime})`,
+    privacyEnforced: false,
+    generatedAt: ISO_NOW,
+    fromUnix: NOW_SEC - rangeSec,
+    toUnix: NOW_SEC,
+    availableGroups: allGroups,
+    totalSamples: globalWindows.reduce((acc, w) => acc + w.sampleCount, 0),
+    serverCount: serverBreakdowns.length,
+    windows: globalWindows,
+    hourlyProfile,
+    dailyTrends,
+    servers: serverBreakdowns,
+    summary,
+    recommendations,
+  }
+}
+
+export function generateDemoWindowReport(
+  win: ReportTimeWindow,
+  reportDate: string,
+  probeId: string,
+  triggerSource: 'auto' | 'backfill' | 'manual',
+  notify: boolean,
+  dayIdx = 0,
+): WindowReport {
+  const probe = DEMO_NODES.find((n) => n.id === probeId)
+  const probeName = probeId === 'all' ? '全部汇聚视图' : probe?.name ?? probeId
+  const pScale = probeScaleFactor(probeId)
+  const dateObj = new Date(`${reportDate}T00:00:00`)
+  const dow = Number.isNaN(dateObj.getTime()) ? 1 : dateObj.getDay()
+  const isWeekend = dow === 0 || dow === 6
+  const dayStartUnix = Number.isNaN(dateObj.getTime())
+    ? NOW_SEC - dayIdx * 86400
+    : Math.floor(dateObj.getTime() / 1000)
+
+  const durationMin =
+    win.endMinute > win.startMinute
+      ? win.endMinute - win.startMinute
+      : 1440 - win.startMinute + win.endMinute
+  const fromUnix = dayStartUnix + win.startMinute * 60
+  const toUnix = fromUnix + durationMin * 60
+
+  const baselineWin = DEMO_REPORT_WINDOWS[0]
+  const dayWave = Math.sin((dayIdx + 1) * 1.1) * 0.05
+
+  const serverStats: WindowReportServerStat[] = DEMO_AGG_SERVERS.map((agg, idx) => {
+    const prof = DEMO_SERVER_PROFILES[agg.server.id] ?? {
+      offPeakMs: agg.effectiveMs * 0.9,
+      morningFactor: 1.08,
+      daytimeFactor: 1.04,
+      eveningFactor: 1.28,
+      offPeakLoss: 0,
+      eveningLoss: 1.2,
+      offPeakJitter: 1.8,
+      eveningJitter: 4.8,
+    }
+    const wf = windowFactorFor(win, prof, isWeekend ? 'weekend' : 'weekday')
+    const baseWf = windowFactorFor(baselineWin, prof, isWeekend ? 'weekend' : 'weekday')
+    const drift = 1 + dayWave + Math.cos(idx * 0.8 + dayIdx) * 0.03
+
+    const avgMs = round1(prof.offPeakMs * wf.factor * pScale * drift)
+    const jitter = round1(wf.jitter * pScale)
+    const p95Ms = round1(avgMs + jitter * 2.2)
+    const maxMs = round1(p95Ms + jitter * 1.7)
+    const minMs = round1(Math.max(1.8, avgMs - jitter * 1.2))
+    const loss = round2(Math.max(0, wf.loss * drift))
+    const uptime = round2(Math.max(82, Math.min(100, 100 - loss * 0.72)))
+    const score = computeDemoScore(avgMs, jitter, loss, uptime)
+
+    const baseAvg = round1(prof.offPeakMs * baseWf.factor * pScale)
+    const baseJit = round1(baseWf.jitter * pScale)
+    const baseP95 = round1(baseAvg + baseJit * 2.2)
+    const baseLoss = round2(baseWf.loss)
+    const baseUp = round2(Math.max(85, Math.min(100, 100 - baseLoss * 0.72)))
+    const baseScore = computeDemoScore(baseAvg, baseJit, baseLoss, baseUp)
+
+    const yestAvg = round1(avgMs * (1 - 0.04 + (idx % 3) * 0.02))
+    const yestP95 = round1(p95Ms * (1 - 0.04 + (idx % 3) * 0.02))
+    const yestLoss = round2(Math.max(0, loss * 0.9))
+    const yestUp = round2(Math.max(85, Math.min(100, 100 - yestLoss * 0.72)))
+    const yestScore = computeDemoScore(yestAvg, jitter * 0.95, yestLoss, yestUp)
+
+    const avg7dMs = round1(avgMs * 0.96)
+    const avg7dP95 = round1(p95Ms * 0.95)
+    const avg7dLoss = round2(Math.max(0, loss * 0.88))
+    const avg7dUp = round2(Math.max(85, Math.min(100, 100 - avg7dLoss * 0.72)))
+    const avg7dScore = computeDemoScore(avg7dMs, jitter * 0.92, avg7dLoss, avg7dUp)
+
+    const curObj = { avgMs, p95Ms, jitterMs: jitter, lossPct: loss, uptimePct: uptime, score }
+    const sampleCount = Math.max(60, Math.round(durationMin * 3))
+    const okCount = Math.round(sampleCount * (uptime / 100))
+
+    return {
+      serverId: agg.server.id,
+      serverName: agg.server.name,
+      groupName: agg.server.groupName,
+      host: agg.server.host,
+      resolvedIp: agg.resolvedIp,
+      tcpPort: agg.server.tcpPort,
+      entryCountry: agg.entryCountry,
+      entryCountryName: agg.entryCountryName,
+      primaryCarrier: agg.primaryCarrier,
+      sampleCount,
+      okCount,
+      uptimePct: uptime,
+      latencyMinMs: minMs,
+      latencyAvgMs: avgMs,
+      latencyP50Ms: round1(avgMs * 0.98),
+      latencyP95Ms: p95Ms,
+      latencyMaxMs: maxMs,
+      jitterAvgMs: jitter,
+      lossAvgPct: loss,
+      outageCount: loss >= 5 ? 2 : loss >= 2 ? 1 : 0,
+      routeChangeCount: agg.server.id === 'srv-sg-ntt' && !win.isBaseline ? 1 : 0,
+      detourCount: agg.isDetour ? 4 : 0,
+      stabilityScore: score,
+      stabilityGrade: scoreToGrade(score),
+      vsBaseline: win.isBaseline
+        ? makeEmptyDelta(baselineWin.name)
+        : computeDemoDelta(
+            curObj,
+            {
+              avgMs: baseAvg,
+              p95Ms: baseP95,
+              jitterMs: baseJit,
+              lossPct: baseLoss,
+              uptimePct: baseUp,
+              score: baseScore,
+            },
+            baselineWin.name,
+          ),
+      vsYesterday: computeDemoDelta(
+        curObj,
+        {
+          avgMs: yestAvg,
+          p95Ms: yestP95,
+          jitterMs: round1(jitter * 0.95),
+          lossPct: yestLoss,
+          uptimePct: yestUp,
+          score: yestScore,
+        },
+        '昨日同时段',
+      ),
+      vs7dAvg: computeDemoDelta(
+        curObj,
+        {
+          avgMs: avg7dMs,
+          p95Ms: avg7dP95,
+          jitterMs: round1(jitter * 0.92),
+          lossPct: avg7dLoss,
+          uptimePct: avg7dUp,
+          score: avg7dScore,
+        },
+        '近 7 日同时段均值',
+      ),
+    }
+  })
+
+  const n = Math.max(1, serverStats.length)
+  const overallAvgLatencyMs = round1(serverStats.reduce((a, s) => a + s.latencyAvgMs, 0) / n)
+  const overallP95LatencyMs = round1(serverStats.reduce((a, s) => a + s.latencyP95Ms, 0) / n)
+  const overallMaxLatencyMs = round1(Math.max(...serverStats.map((s) => s.latencyMaxMs), 0))
+  const overallJitterMs = round1(serverStats.reduce((a, s) => a + s.jitterAvgMs, 0) / n)
+  const overallAvgLossPct = round2(serverStats.reduce((a, s) => a + s.lossAvgPct, 0) / n)
+  const overallUptimePct = round2(serverStats.reduce((a, s) => a + s.uptimePct, 0) / n)
+  const stabilityScore = round1(serverStats.reduce((a, s) => a + s.stabilityScore, 0) / n)
+  const totalSamples = serverStats.reduce((a, s) => a + s.sampleCount, 0)
+  const totalOutages = serverStats.reduce((a, s) => a + s.outageCount, 0)
+  const totalRouteChanges = serverStats.reduce((a, s) => a + s.routeChangeCount, 0)
+
+  const curGlobal = {
+    avgMs: overallAvgLatencyMs,
+    p95Ms: overallP95LatencyMs,
+    jitterMs: overallJitterMs,
+    lossPct: overallAvgLossPct,
+    uptimePct: overallUptimePct,
+    score: stabilityScore,
+  }
+
+  const baseGlobalAvg = round1(
+    serverStats.reduce((a, s) => a + (s.vsBaseline.available ? s.vsBaseline.refAvgMs : s.latencyAvgMs), 0) / n,
+  )
+  const baseGlobalP95 = round1(
+    serverStats.reduce((a, s) => a + (s.vsBaseline.available ? s.vsBaseline.refP95Ms : s.latencyP95Ms), 0) / n,
+  )
+  const baseGlobalJit = round1(
+    serverStats.reduce((a, s) => a + (s.vsBaseline.available ? s.vsBaseline.refJitterMs : s.jitterAvgMs), 0) / n,
+  )
+  const baseGlobalLoss = round2(
+    serverStats.reduce((a, s) => a + (s.vsBaseline.available ? s.vsBaseline.refLossPct : s.lossAvgPct), 0) / n,
+  )
+  const baseGlobalUp = round2(
+    serverStats.reduce((a, s) => a + (s.vsBaseline.available ? s.vsBaseline.refUptimePct : s.uptimePct), 0) / n,
+  )
+  const baseGlobalScore = round1(
+    serverStats.reduce((a, s) => a + (s.vsBaseline.available ? s.vsBaseline.refScore : s.stabilityScore), 0) / n,
+  )
+
+  const vsBaseline = win.isBaseline
+    ? makeEmptyDelta(baselineWin.name)
+    : computeDemoDelta(
+        curGlobal,
+        {
+          avgMs: baseGlobalAvg,
+          p95Ms: baseGlobalP95,
+          jitterMs: baseGlobalJit,
+          lossPct: baseGlobalLoss,
+          uptimePct: baseGlobalUp,
+          score: baseGlobalScore,
+        },
+        baselineWin.name,
+      )
+
+  const vsYesterday = computeDemoDelta(
+    curGlobal,
+    {
+      avgMs: round1(overallAvgLatencyMs * (1 - 0.035 + (dayIdx % 2) * 0.05)),
+      p95Ms: round1(overallP95LatencyMs * (1 - 0.03 + (dayIdx % 2) * 0.045)),
+      jitterMs: round1(overallJitterMs * 0.94),
+      lossPct: round2(Math.max(0, overallAvgLossPct - 0.2)),
+      uptimePct: round2(Math.min(100, overallUptimePct + 0.15)),
+      score: round1(Math.min(100, stabilityScore + 1.1)),
+    },
+    '昨日同时段',
+  )
+
+  const vs7dAvg = computeDemoDelta(
+    curGlobal,
+    {
+      avgMs: round1(overallAvgLatencyMs * 0.95),
+      p95Ms: round1(overallP95LatencyMs * 0.94),
+      jitterMs: round1(overallJitterMs * 0.9),
+      lossPct: round2(Math.max(0, overallAvgLossPct * 0.85)),
+      uptimePct: round2(Math.min(100, overallUptimePct + 0.2)),
+      score: round1(Math.min(100, stabilityScore + 1.6)),
+    },
+    '近 7 日同时段均值',
+  )
+
+  const worstSrv = [...serverStats].sort(
+    (a, b) => (b.vsBaseline.available ? b.vsBaseline.avgMsPct : b.latencyAvgMs) - (a.vsBaseline.available ? a.vsBaseline.avgMsPct : a.latencyAvgMs),
+  )[0]
+
+  const tlPoints = 24
+  const stepSec = Math.max(300, Math.floor((toUnix - fromUnix) / tlPoints))
+  const timeline: TimelinePoint[] = Array.from({ length: tlPoints }, (_, idx) => {
+    const ts = fromUnix + idx * stepSec
+    const bump = Math.sin((idx / tlPoints) * Math.PI) * overallJitterMs * 1.1
+    const avgMs = round1(Math.max(4, overallAvgLatencyMs + bump - overallJitterMs * 0.4))
+    const p95Ms = round1(avgMs + overallJitterMs * 2.1)
+    const maxMs = round1(p95Ms + overallJitterMs * 1.4)
+    const loss = round2(Math.max(0, overallAvgLossPct * (0.7 + Math.sin((idx / tlPoints) * Math.PI) * 0.6)))
+    return {
+      tsUnix: ts,
+      timestamp: new Date(ts * 1000).toISOString(),
+      avgMs,
+      p95Ms,
+      maxMs,
+      jitterMs: round1(Math.max(0.5, overallJitterMs * (0.85 + (idx % 4) * 0.08))),
+      lossPct: loss,
+      uptimePct: round2(Math.max(90, 100 - loss * 0.7)),
+      onlineCount: loss >= 10 ? n - 1 : n,
+      totalCount: n,
+      reachable: true,
+      sampleCount: Math.max(12, Math.round(totalSamples / tlPoints)),
+    }
+  })
+
+  const summary = vsBaseline.available
+    ? `${reportDate} ${win.name}（${win.startTime}-${win.endTime}）在 ${probeName} 视角下平均延迟 ${overallAvgLatencyMs.toFixed(1)} ms（P95 ${overallP95LatencyMs.toFixed(1)} ms），较基线${baselineWin.name}${vsBaseline.avgMsDelta >= 0 ? '上升' : '下降'} ${Math.abs(vsBaseline.avgMsDelta).toFixed(1)} ms（${vsBaseline.avgMsPct >= 0 ? '+' : ''}${vsBaseline.avgMsPct.toFixed(1)}%），综合丢包 ${overallAvgLossPct.toFixed(2)}%。`
+    : `${reportDate} ${win.name}（${win.startTime}-${win.endTime}）作为低峰基线参考时段，全网平均延迟 ${overallAvgLatencyMs.toFixed(1)} ms，P95 ${overallP95LatencyMs.toFixed(1)} ms，可用率 ${overallUptimePct.toFixed(2)}%，链路整体平稳。`
+
+  const recommendations = [
+    worstSrv && worstSrv.vsBaseline.available && worstSrv.vsBaseline.avgMsPct >= 25
+      ? `${worstSrv.serverName} 本时段相对基线延迟上涨 +${worstSrv.vsBaseline.avgMsDelta.toFixed(1)} ms（+${worstSrv.vsBaseline.avgMsPct.toFixed(1)}%），建议高峰时段避开该链路。`
+      : '本时段内各核心服务器整体波动处于合理区间，无需额外切流。',
+    '香港核心网关 GIA 与东京 IIJ 节点在本时段保持低抖动与高可用率，适合作为核心回源通道。',
+  ]
+
+  return {
+    id: `wr-${reportDate}-${win.slug}-${probeId}`,
+    windowId: win.id,
+    windowName: win.name,
+    windowSlug: win.slug,
+    startTime: win.startTime,
+    endTime: win.endTime,
+    timezone: DEMO_SETTINGS.reportTimezone || 'Asia/Shanghai',
+    reportDate,
+    isWeekend,
+    probeNodeId: probeId,
+    probeNodeName: probeName,
+    fromUnix,
+    toUnix,
+    triggerSource,
+    notifyStatus: notify ? 'sent' : 'skipped',
+    privacyEnforced: false,
+    serverCount: serverStats.length,
+    totalSamples,
+    overallUptimePct,
+    overallAvgLatencyMs,
+    overallP95LatencyMs,
+    overallMaxLatencyMs,
+    overallJitterMs,
+    overallAvgLossPct,
+    totalOutages,
+    totalRouteChanges,
+    stabilityScore,
+    stabilityGrade: scoreToGrade(stabilityScore),
+    vsBaseline,
+    vsYesterday,
+    vs7dAvg,
+    worstDegradedServerId: worstSrv?.serverId,
+    worstDegradedServerName: worstSrv?.serverName,
+    worstDegradedDeltaMs: worstSrv?.vsBaseline.avgMsDelta ?? 0,
+    worstDegradedDeltaPct: worstSrv?.vsBaseline.avgMsPct ?? 0,
+    summary,
+    recommendations,
+    timeline,
+    servers: serverStats,
+    createdAt: new Date(toUnix * 1000).toISOString(),
+    updatedAt: new Date(toUnix * 1000).toISOString(),
+  }
+}
+
+export function buildDemoWindowArchives(customWindows?: ReportTimeWindow[]): WindowReport[] {
+  const wins = customWindows ?? DEMO_REPORT_WINDOWS
+  const out: WindowReport[] = []
+  const ordered = [...wins].sort((a, b) => b.sortOrder - a.sortOrder)
+  for (let d = 1; d <= 3; d++) {
+    const { dateStr } = formatDateOffset(d)
+    for (const w of ordered) {
+      const isEvening = w.slug === 'evening_peak'
+      out.push(
+        generateDemoWindowReport(
+          w,
+          dateStr,
+          'all',
+          d === 3 && w.slug === 'off_peak' ? 'backfill' : 'auto',
+          isEvening && w.autoNotify,
+          d,
+        ),
+      )
+      if (isEvening && d <= 2) {
+        out.push(generateDemoWindowReport(w, dateStr, 'center', 'auto', false, d))
+      }
+    }
+  }
+  return out
 }

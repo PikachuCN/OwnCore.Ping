@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	owncoreping "owncore.ping"
 	"owncore.ping/internal/alert"
@@ -158,6 +159,7 @@ func main() {
 
 	prober := network.NewProber(geoResolver)
 	sched := scheduler.New(st, nodeHub, &networkProberAdapter{prober: prober}, scheduler.Options{
+		ReportNotifier:    alertEngine,
 		LocalCapabilities: &localCaps,
 	})
 

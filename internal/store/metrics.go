@@ -569,6 +569,7 @@ ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
 		{`DELETE FROM traceroute_snapshots WHERE ts_unix < ?`, rollup5mCutoff},
 		{`DELETE FROM probe_rollup_1h WHERE bucket_unix < ?`, rollup1hCutoff},
 		{`DELETE FROM alert_events WHERE ts_unix < ?`, rollup1hCutoff},
+		{`DELETE FROM window_reports WHERE to_unix < ?`, rollup1hCutoff},
 		{`DELETE FROM ingested_batches WHERE ingested_unix < ?`, batchCutoff},
 	}
 	for _, p := range prunes {

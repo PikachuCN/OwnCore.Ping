@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	settingsKeySystem        = "system_settings"
-	settingsKeySessionSecret = "auth_session_secret"
+	settingsKeySystem              = "system_settings"
+	settingsKeySessionSecret       = "auth_session_secret"
+	settingsKeyReportWindowsSeeded = "report_windows_seeded"
 )
 
 // Common sentinel errors returned by Store methods.
@@ -118,6 +119,11 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 
+	if err := s.ensureDefaultReportTimeWindows(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+
 	return s, nil
 }
 
@@ -179,13 +185,22 @@ func (s *Store) ensureSessionSecret(ctx context.Context) ([]byte, error) {
 	return buf, nil
 }
 
+func unmarshalSystemSettings(raw string) (model.SystemSettings, error) {
+	// Start from defaults so newly added fields (such as windowReportEnabled and reportTimezone)
+	// preserve their default values when reading legacy settings JSON written by older versions.
+	settings := model.DefaultSystemSettings()
+	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+		return model.SystemSettings{}, err
+	}
+	return settings.Normalize(), nil
+}
+
 func (s *Store) ensureDefaultSettings(ctx context.Context) (model.SystemSettings, error) {
 	var raw string
 	err := s.writeDB.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, settingsKeySystem).Scan(&raw)
 	if err == nil {
-		var settings model.SystemSettings
-		if unmarshalErr := json.Unmarshal([]byte(raw), &settings); unmarshalErr == nil {
-			return settings.Normalize(), nil
+		if settings, unmarshalErr := unmarshalSystemSettings(raw); unmarshalErr == nil {
+			return settings, nil
 		}
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -205,6 +220,69 @@ func (s *Store) ensureDefaultSettings(ctx context.Context) (model.SystemSettings
 		return model.SystemSettings{}, fmt.Errorf("seed system settings: %w", err)
 	}
 	return def, nil
+}
+
+func (s *Store) ensureDefaultReportTimeWindows(ctx context.Context) error {
+	var seededVal string
+	err := s.writeDB.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, settingsKeyReportWindowsSeeded).Scan(&seededVal)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check report windows seeded sentinel: %w", err)
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin seed report windows tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM report_time_windows`).Scan(&count); err != nil {
+		return fmt.Errorf("count report_time_windows: %w", err)
+	}
+
+	nowStr := nowRFC3339()
+	if count == 0 {
+		for _, w := range model.DefaultReportTimeWindows() {
+			norm, normErr := w.Normalize()
+			if normErr != nil {
+				return fmt.Errorf("normalize default report window %s: %w", w.ID, normErr)
+			}
+			norm.CreatedAt = nowStr
+			norm.UpdatedAt = nowStr
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO report_time_windows (
+	id, name, slug, start_minute, end_minute, is_baseline, enabled,
+	auto_archive, auto_notify, channel_ids_json, probe_scope, probe_node_ids_json,
+	sort_order, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				norm.ID, norm.Name, norm.Slug, norm.StartMinute, norm.EndMinute,
+				boolToInt(norm.IsBaseline), boolToInt(norm.Enabled),
+				boolToInt(norm.AutoArchive), boolToInt(norm.AutoNotify),
+				marshalJSONOrDefault(norm.ChannelIDs, "[]"),
+				norm.ProbeScope,
+				marshalJSONOrDefault(norm.ProbeNodeIDs, "[]"),
+				norm.SortOrder, norm.CreatedAt, norm.UpdatedAt,
+			); err != nil {
+				return fmt.Errorf("seed default report window %s: %w", norm.ID, err)
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		settingsKeyReportWindowsSeeded, "true", nowStr,
+	); err != nil {
+		return fmt.Errorf("persist report windows seeded sentinel: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit default report windows seed: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) ensureCenterNode(ctx context.Context, settings model.SystemSettings) error {
@@ -264,11 +342,11 @@ func (s *Store) GetSettings(ctx context.Context) (model.SystemSettings, error) {
 	if err != nil {
 		return model.SystemSettings{}, fmt.Errorf("get settings: %w", err)
 	}
-	var settings model.SystemSettings
-	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
+	settings, err := unmarshalSystemSettings(raw)
+	if err != nil {
 		return model.DefaultSystemSettings(), nil
 	}
-	return settings.Normalize(), nil
+	return settings, nil
 }
 
 // SaveSettings persists updated global settings and synchronizes the local center node row.
@@ -344,6 +422,7 @@ func (s *Store) GetDBStats(ctx context.Context) (model.DBStats, error) {
 		{`SELECT COUNT(1) FROM traceroute_snapshots`, &stats.TraceSnapshotCount},
 		{`SELECT COUNT(1) FROM host_metrics`, &stats.HostMetricCount},
 		{`SELECT COUNT(1) FROM alert_events`, &stats.AlertEventCount},
+		{`SELECT COUNT(1) FROM window_reports`, &stats.WindowReportCount},
 	}
 	for _, item := range countQueries {
 		if err := s.readDB.QueryRowContext(ctx, item.query).Scan(item.dst); err != nil {
