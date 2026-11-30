@@ -1,0 +1,93 @@
+#!/bin/sh
+set -eu
+
+MSG_FILE="${1:-}"
+GIT_DIR="$(git rev-parse --git-dir 2>/dev/null || printf '.git')"
+MARKER_FILE="${GIT_DIR}/OWNCORE_COMMIT_SOURCE"
+COMMIT_SOURCE=""
+if [ -f "${MARKER_FILE}" ]; then
+  COMMIT_SOURCE="$(tr -d '\r\n' < "${MARKER_FILE}")"
+  rm -f "${MARKER_FILE}"
+fi
+
+# Allow explicit opt-out via environment variable
+if [ "${SKIP_VERSION_BUMP:-0}" = "1" ]; then
+  exit 0
+fi
+
+# Skip amend, merge, squash, rebase, cherry-pick, and revert commits
+case "${COMMIT_SOURCE}" in
+  commit|merge|squash)
+    exit 0
+    ;;
+esac
+if [ -f "${GIT_DIR}/MERGE_HEAD" ] || \
+   [ -f "${GIT_DIR}/CHERRY_PICK_HEAD" ] || \
+   [ -f "${GIT_DIR}/REVERT_HEAD" ] || \
+   [ -d "${GIT_DIR}/rebase-merge" ] || \
+   [ -d "${GIT_DIR}/rebase-apply" ]; then
+  exit 0
+fi
+
+# Skip if commit message is empty after stripping comment lines
+if [ -z "${MSG_FILE}" ] || [ ! -f "${MSG_FILE}" ]; then
+  exit 0
+fi
+CLEAN_MSG="$(grep -v '^[[:space:]]*#' "${MSG_FILE}" | tr -d '\r' || true)"
+if [ -z "$(printf '%s' "${CLEAN_MSG}" | tr -d '[:space:]')" ]; then
+  exit 0
+fi
+
+# Skip if commit message explicitly disables version bumping
+if printf '%s' "${CLEAN_MSG}" | grep -Eqi '\[(skip version|skip bump|skip ci|no bump)\]'; then
+  exit 0
+fi
+
+# Skip if there are no staged changes
+if git diff --cached --quiet --ignore-submodules --; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+BUMP_SCRIPT="${REPO_ROOT}/scripts/bump-version.sh"
+if [ ! -f "${BUMP_SCRIPT}" ]; then
+  exit 0
+fi
+
+# If VERSION was already bumped manually and staged, only sync dependent files
+STAGED_VER_CHANGED=0
+if git diff --cached --name-only -- VERSION | grep -qx 'VERSION'; then
+  STAGED_VER_CHANGED=1
+fi
+
+CURRENT_VER="$(sh "${BUMP_SCRIPT}" current)"
+HEAD_VER=""
+if git cat-file -e HEAD:VERSION 2>/dev/null; then
+  HEAD_VER="$(git show HEAD:VERSION | tr -d ' \t\r\n' | sed 's/^v//')"
+fi
+
+if [ "${STAGED_VER_CHANGED}" -eq 1 ]; then
+  if [ -z "${HEAD_VER}" ] || [ "$(sh "${BUMP_SCRIPT}" compare "${CURRENT_VER}" "${HEAD_VER}")" = "1" ]; then
+    SYNCED_VER="$(sh "${BUMP_SCRIPT}" sync)"
+    git add VERSION internal/version/version.go frontend/package.json
+    if [ -f "${REPO_ROOT}/frontend/package-lock.json" ]; then
+      git add frontend/package-lock.json
+    fi
+    printf '[OwnCore.Ping] 检测到手动更新版本号，已同步版本文件至 v%s\n' "${SYNCED_VER}"
+    exit 0
+  fi
+fi
+
+BUMP_TYPE="patch"
+if printf '%s' "${CLEAN_MSG}" | grep -Fqi '[major]'; then
+  BUMP_TYPE="major"
+elif printf '%s' "${CLEAN_MSG}" | grep -Fqi '[minor]'; then
+  BUMP_TYPE="minor"
+fi
+
+NEW_VER="$(sh "${BUMP_SCRIPT}" "${BUMP_TYPE}")"
+git add VERSION internal/version/version.go frontend/package.json
+if [ -f "${REPO_ROOT}/frontend/package-lock.json" ]; then
+  git add frontend/package-lock.json
+fi
+printf '[OwnCore.Ping] 版本号已自动递增: v%s -> v%s (%s)\n' "${CURRENT_VER}" "${NEW_VER}" "${BUMP_TYPE}"

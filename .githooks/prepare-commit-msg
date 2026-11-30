@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+COMMIT_SOURCE="${2:-}"
+GIT_DIR="$(git rev-parse --git-dir 2>/dev/null || printf '.git')"
+MARKER_FILE="${GIT_DIR}/OWNCORE_COMMIT_SOURCE"
+
+case "${COMMIT_SOURCE}" in
+  commit|merge|squash)
+    printf '%s\n' "${COMMIT_SOURCE}" > "${MARKER_FILE}"
+    ;;
+  *)
+    rm -f "${MARKER_FILE}"
+    ;;
+esac

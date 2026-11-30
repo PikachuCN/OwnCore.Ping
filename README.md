@@ -59,14 +59,63 @@
 
 首次启动时，若未设置 `OWNCORE_ADMIN_PASS`，系统将自动创建默认管理员 `admin` 并在启动日志中打印一次性随机强密码。访问 `http://localhost:8080` 查看监控大屏，访问 `http://localhost:8080/admin` 登录后台。
 
-### 方式二：Docker Compose 一键部署
+### 方式二：Docker Compose / GHCR 预构建镜像部署
 
 ```bash
-# 建议使用环境变量预设管理员密码
+# 方式 A：直接使用 GitHub Container Registry 预构建镜像（支持 linux/amd64、linux/arm64）
+docker pull ghcr.io/pikachucn/owncore-ping:latest
+docker pull ghcr.io/pikachucn/owncore-agent:latest
+
+# 方式 B：本地构建并启动（建议使用环境变量预设管理员密码）
 OWNCORE_ADMIN_USER=admin OWNCORE_ADMIN_PASS=ChangeMe2026! docker compose up -d --build
 ```
 
 `docker-compose.yml` 已默认挂载 `./data:/app/data` 并配置 `net.ipv4.ping_group_range` 以支持非特权 ICMP 探测。
+
+---
+
+## 自动版本号与 GitHub 自动发布
+
+仓库以根目录 `VERSION` 为版本号单一事实来源，并与 `internal/version/version.go`、`frontend/package.json`、`frontend/package-lock.json` 保持自动同步。
+
+### 每次提交自动递增版本号（本地 Hook + GitHub Actions 双重保障）
+
+1. **启用本地 Git Hooks**（克隆仓库后执行一次即可）：
+
+```powershell
+# Windows (PowerShell)
+.\scripts\install-hooks.ps1
+
+# Linux / macOS
+./scripts/install-hooks.sh
+```
+
+启用后，每次 `git commit` 会自动递增修订号（如 `1.0.0` -> `1.0.1`）并将同步后的版本文件一并纳入当次提交：
+- 提交信息包含 `[minor]` 时递增次版本号（如 `1.0.1` -> `1.1.0`）
+- 提交信息包含 `[major]` 时递增主版本号（如 `1.1.0` -> `2.0.0`）
+- 提交信息包含 `[skip version]` / `[skip bump]` 或设置环境变量 `SKIP_VERSION_BUMP=1` 时跳过递增
+- `git commit --amend`、合并、变基等操作会自动跳过，避免重复递增
+
+2. **GitHub Actions 兜底递增**：若通过 GitHub 网页端提交、合并 PR 或未启用本地 Hook 的环境直接推送到 `main`，`.github/workflows/auto-version.yml` 会自动检测并在版本号未递增时补增后推回 `main`。
+
+### 推送版本自动编译与发布
+
+推送 `v*` 版本标签（或在 GitHub Actions 中手动触发 `Release` 工作流）后，`.github/workflows/release.yml` 会自动执行：
+
+1. **全量校验**：前端构建、`CGO_ENABLED=0 go vet`、`go test` 与 `owncore-agent` 零 SQLite/前端依赖边界核验。
+2. **全平台静态编译**：自动编译并打包 `owncore-ping` 与 `owncore-agent` 的 7 平台产物（Linux `amd64`/`arm64`/`armv7`、Windows `amd64`/`arm64`、macOS `amd64`/`arm64`），附带独立 `owncore-agent` 直链可执行文件及 `SHA256SUMS.txt`。
+3. **多架构 Docker 镜像发布**：自动编译 `Dockerfile` 与 `Dockerfile.agent`，构建 `linux/amd64` + `linux/arm64` 多架构镜像并推送至 GHCR（`ghcr.io/<owner>/owncore-ping` 与 `ghcr.io/<owner>/owncore-agent`）。
+4. **自动发布 GitHub Release**：汇总变更日志、Docker 拉取命令与全平台产物自动发布。
+
+使用一键发布脚本打标并推送：
+
+```powershell
+# Windows: 按当前 VERSION 打 vX.Y.Z 标签并推送触发发布（支持 -Bump minor / -Version 1.2.0 / -DryRun）
+.\scripts\release.ps1
+
+# Linux / macOS
+./scripts/release.sh
+```
 
 ---
 

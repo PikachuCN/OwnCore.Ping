@@ -16,6 +16,7 @@ import (
 	"owncore.ping/internal/hub"
 	"owncore.ping/internal/scheduler"
 	"owncore.ping/internal/store"
+	"owncore.ping/internal/version"
 )
 
 // Options holds dependencies and runtime configuration for the HTTP Server.
@@ -48,7 +49,7 @@ type Server struct {
 func New(opts Options) *Server {
 	ver := strings.TrimSpace(opts.Version)
 	if ver == "" {
-		ver = "1.0.0"
+		ver = version.Default
 	}
 	s := &Server{
 		store:        opts.Store,

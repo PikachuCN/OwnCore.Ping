@@ -1,0 +1,141 @@
+name: Auto Version Bump
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-version-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  auto-bump:
+    name: Verify and Auto-Increment Version
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      !contains(github.event.head_commit.message, '[skip ci]') &&
+      !contains(github.event.head_commit.message, '[skip version]') &&
+      !contains(github.event.head_commit.message, '[skip bump]') &&
+      !contains(github.event.head_commit.message, '[no bump]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Check and bump VERSION if not incremented in push
+        id: version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_VER="$(sh scripts/bump-version.sh current)"
+          echo "Current VERSION at HEAD: ${CURRENT_VER}"
+
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          BEFORE_VER=""
+          if [ -n "${BEFORE_SHA}" ] && [ "${BEFORE_SHA}" != "${ZERO_SHA}" ]; then
+            if git cat-file -e "${BEFORE_SHA}:VERSION" 2>/dev/null; then
+              BEFORE_VER="$(git show "${BEFORE_SHA}:VERSION" | tr -d ' \t\r\n' | sed 's/^v//')"
+            fi
+          fi
+          echo "Previous VERSION at before (${BEFORE_SHA}): ${BEFORE_VER:-<none>}"
+
+          # Case 1: VERSION file was introduced in this push; only ensure dependent files are synced
+          if [ -z "${BEFORE_VER}" ]; then
+            if ! sh scripts/bump-version.sh verify; then
+              sh scripts/bump-version.sh sync >/dev/null
+              echo "changed=true" >> "${GITHUB_OUTPUT}"
+              echo "new_version=${CURRENT_VER}" >> "${GITHUB_OUTPUT}"
+              echo "reason=sync" >> "${GITHUB_OUTPUT}"
+            else
+              echo "changed=false" >> "${GITHUB_OUTPUT}"
+              echo "new_version=${CURRENT_VER}" >> "${GITHUB_OUTPUT}"
+              echo "reason=unchanged" >> "${GITHUB_OUTPUT}"
+            fi
+            exit 0
+          fi
+
+          # Case 2: Local Git hook or manual edit already incremented VERSION
+          CMP="$(sh scripts/bump-version.sh compare "${CURRENT_VER}" "${BEFORE_VER}")"
+          if [ "${CMP}" = "1" ]; then
+            echo "VERSION was already incremented (${BEFORE_VER} -> ${CURRENT_VER})."
+            if ! sh scripts/bump-version.sh verify; then
+              sh scripts/bump-version.sh sync >/dev/null
+              echo "changed=true" >> "${GITHUB_OUTPUT}"
+              echo "new_version=${CURRENT_VER}" >> "${GITHUB_OUTPUT}"
+              echo "reason=sync" >> "${GITHUB_OUTPUT}"
+            else
+              echo "changed=false" >> "${GITHUB_OUTPUT}"
+              echo "new_version=${CURRENT_VER}" >> "${GITHUB_OUTPUT}"
+              echo "reason=already-bumped" >> "${GITHUB_OUTPUT}"
+            fi
+            exit 0
+          fi
+
+          # Case 3: Push did not increment VERSION -> auto-increment fallback
+          COMMIT_MSGS="$(git log --format=%B "${BEFORE_SHA}..${HEAD_SHA}" 2>/dev/null || git log -1 --format=%B HEAD)"
+          BUMP_TYPE="patch"
+          if printf '%s' "${COMMIT_MSGS}" | grep -Fqi '[major]'; then
+            BUMP_TYPE="major"
+          elif printf '%s' "${COMMIT_MSGS}" | grep -Fqi '[minor]'; then
+            BUMP_TYPE="minor"
+          fi
+
+          BASE_VER="${CURRENT_VER}"
+          LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+          if [ -n "${LATEST_TAG}" ]; then
+            TAG_VER="${LATEST_TAG#v}"
+            if [ "$(sh scripts/bump-version.sh compare "${TAG_VER}" "${BASE_VER}")" = "1" ]; then
+              BASE_VER="${TAG_VER}"
+            fi
+          fi
+
+          NEW_VER="$(sh scripts/bump-version.sh "${BUMP_TYPE}" --base "${BASE_VER}")"
+          echo "Auto-incremented VERSION: ${BASE_VER} -> ${NEW_VER} (${BUMP_TYPE})"
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+          echo "new_version=${NEW_VER}" >> "${GITHUB_OUTPUT}"
+          echo "reason=bump" >> "${GITHUB_OUTPUT}"
+
+      - name: Commit and push updated version files
+        if: steps.version.outputs.changed == 'true'
+        env:
+          NEW_VER: ${{ steps.version.outputs.new_version }}
+          REASON: ${{ steps.version.outputs.reason }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "origin/main has advanced since checkout; skipping stale version bump."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add VERSION internal/version/version.go frontend/package.json
+          if [ -f frontend/package-lock.json ]; then
+            git add frontend/package-lock.json
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No version file changes to commit."
+            exit 0
+          fi
+
+          if [ "${REASON}" = "sync" ]; then
+            MSG="chore(version): 同步版本文件至 v${NEW_VER} [skip ci]"
+          else
+            MSG="chore(version): 自动递增版本号至 v${NEW_VER} [skip ci]"
+          fi
+
+          git commit -m "${MSG}"
+          git push origin HEAD:main

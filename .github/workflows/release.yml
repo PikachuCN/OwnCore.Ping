@@ -1,0 +1,425 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（留空则读取 VERSION 文件，示例：1.0.1 或 v1.0.1）'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布版本（Pre-release）'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Metadata and Run Verification
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      owner_lower: ${{ steps.meta.outputs.owner_lower }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+
+          RAW_VER=""
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ -n "${INPUT_VERSION}" ]; then
+              RAW_VER="${INPUT_VERSION}"
+            else
+              RAW_VER="$(sh scripts/bump-version.sh current)"
+            fi
+          else
+            RAW_VER="${REF_NAME}"
+          fi
+
+          VERSION="$(printf '%s' "${RAW_VER}" | tr -d ' \t\r\n' | sed 's/^v//')"
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid release version '${RAW_VER}'. Expected format: vMAJOR.MINOR.PATCH[-prerelease]." >&2
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          IS_PRERELEASE="false"
+          if [ "${INPUT_PRERELEASE}" = "true" ] || printf '%s' "${VERSION}" | grep -q '-'; then
+            IS_PRERELEASE="true"
+          fi
+
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          echo "Resolved release version=${VERSION}, tag=${TAG}, prerelease=${IS_PRERELEASE}, owner=${OWNER_LOWER}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "owner_lower=${OWNER_LOWER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend SPA
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Enforce owncore-agent dependency boundary
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          DEPS="$(go list -deps ./cmd/owncore-agent)"
+          if printf '%s\n' "${DEPS}" | grep -Eq '(modernc\.org/sqlite|^owncore\.ping$)'; then
+            echo "Invariant violation: cmd/owncore-agent imports modernc.org/sqlite or embedded webui" >&2
+            exit 1
+          fi
+
+      - name: Run go vet and full Go test suite
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Upload built frontend dist for binary packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
+  build-binaries:
+    name: Build Multi-Platform Binaries
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Compile and package binaries for all platforms
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          LDFLAGS="-s -w -X main.Version=${VERSION}"
+
+          OUT_DIR="dist/release"
+          STAGE_DIR="dist/stage"
+          rm -rf "${OUT_DIR}" "${STAGE_DIR}"
+          mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
+
+          build_and_pack() {
+            local app="$1"
+            local pkg="$2"
+            local goos="$3"
+            local goarch="$4"
+            local label="$5"
+            local goarm="$6"
+            local fmt="$7"
+
+            local ext=""
+            if [ "${goos}" = "windows" ]; then
+              ext=".exe"
+            fi
+
+            local bundle_name="${app}-${TAG}-${label}"
+            local bundle_dir="${STAGE_DIR}/${bundle_name}"
+            local bin_name="${app}${ext}"
+            mkdir -p "${bundle_dir}"
+
+            echo "Building ${app} for ${goos}/${goarch}${goarm:+ (GOARM=${goarm})}..."
+            if [ -n "${goarm}" ]; then
+              GOOS="${goos}" GOARCH="${goarch}" GOARM="${goarm}" CGO_ENABLED=0 \
+                go build -trimpath -ldflags "${LDFLAGS}" -o "${bundle_dir}/${bin_name}" "${pkg}"
+            else
+              GOOS="${goos}" GOARCH="${goarch}" CGO_ENABLED=0 \
+                go build -trimpath -ldflags "${LDFLAGS}" -o "${bundle_dir}/${bin_name}" "${pkg}"
+            fi
+
+            # Smoke-check native linux/amd64 binaries for injected version
+            if [ "${goos}" = "linux" ] && [ "${goarch}" = "amd64" ]; then
+              GOT_VER="$("${bundle_dir}/${bin_name}" --version)"
+              echo "  Verified version output: ${GOT_VER}"
+              if [ "${GOT_VER}" != "${app} ${VERSION}" ]; then
+                echo "Expected '${app} ${VERSION}', got '${GOT_VER}'" >&2
+                exit 1
+              fi
+            fi
+
+            cp README.md "${bundle_dir}/README.md"
+            if [ "${app}" = "owncore-ping" ]; then
+              cp docker-compose.yml "${bundle_dir}/docker-compose.yml"
+            fi
+
+            if [ "${fmt}" = "zip" ]; then
+              (cd "${STAGE_DIR}" && zip -q -r "../release/${bundle_name}.zip" "${bundle_name}")
+            else
+              tar -C "${STAGE_DIR}" -czf "${OUT_DIR}/${bundle_name}.tar.gz" "${bundle_name}"
+            fi
+
+            # Also expose raw owncore-agent binaries for direct curl/PowerShell one-line installers
+            if [ "${app}" = "owncore-agent" ]; then
+              case "${label}" in
+                linux-amd64|linux-arm64|linux-armv7)
+                  cp "${bundle_dir}/${bin_name}" "${OUT_DIR}/owncore-agent-${label}"
+                  ;;
+                windows-amd64)
+                  cp "${bundle_dir}/${bin_name}" "${OUT_DIR}/owncore-agent-windows-amd64.exe"
+                  ;;
+              esac
+            fi
+          }
+
+          while read -r goos goarch label goarm_raw fmt; do
+            [ -n "${goos}" ] || continue
+            goarm="$(printf '%s' "${goarm_raw}" | tr -d "'")"
+            build_and_pack "owncore-ping" "./cmd/owncore-ping" "${goos}" "${goarch}" "${label}" "${goarm}" "${fmt}"
+            build_and_pack "owncore-agent" "./cmd/owncore-agent" "${goos}" "${goarch}" "${label}" "${goarm}" "${fmt}"
+          done <<'TARGETS_EOF'
+          linux   amd64  linux-amd64   ''  tar.gz
+          linux   arm64  linux-arm64   ''  tar.gz
+          linux   arm    linux-armv7   7   tar.gz
+          windows amd64  windows-amd64 ''  zip
+          windows arm64  windows-arm64 ''  zip
+          darwin  amd64  darwin-amd64  ''  tar.gz
+          darwin  arm64  darwin-arm64  ''  tar.gz
+          TARGETS_EOF
+
+          (
+            cd "${OUT_DIR}"
+            LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
+          )
+
+          echo "Generated release assets:"
+          ls -lh "${OUT_DIR}"
+          echo "--- SHA256SUMS.txt ---"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Upload compiled release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release/*
+          retention-days: 7
+
+  build-docker:
+    name: Build and Push Docker (${{ matrix.name }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: owncore-ping
+            dockerfile: Dockerfile
+            title: OwnCore.Ping Center
+            description: Distributed server status, network quality, and route topology monitoring center
+          - name: owncore-agent
+            dockerfile: Dockerfile.agent
+            title: OwnCore.Ping Agent
+            description: Lightweight distributed probe and host telemetry agent for OwnCore.Ping
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ needs.prepare.outputs.owner_lower }}/${{ matrix.name }}
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.is_prerelease != 'true' }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.is_prerelease != 'true' }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.is_prerelease != 'true' }}
+            type=sha,prefix=sha-
+          labels: |
+            org.opencontainers.image.title=${{ matrix.title }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+          cache-from: type=gha,scope=release-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.name }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build-binaries
+      - build-docker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download compiled release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Ensure Git tag exists for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+
+      - name: Generate Chinese release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          if [ -n "${PREV_TAG}" ]; then
+            COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" | grep -v '\[skip ci\]' || true)"
+            RANGE_DESC="变更记录（自 ${PREV_TAG} 至 ${TAG}）"
+          else
+            COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' -n 30 HEAD | grep -v '\[skip ci\]' || true)"
+            RANGE_DESC="变更记录"
+          fi
+          if [ -z "${COMMITS}" ]; then
+            COMMITS="- 版本例行构建与发布"
+          fi
+
+          cat > RELEASE_NOTES.md <<EOF
+          ## OwnCore.Ping ${TAG}
+
+          ### ${RANGE_DESC}
+
+          ${COMMITS}
+
+          ### Docker 镜像（多架构：linux/amd64、linux/arm64）
+
+          \`\`\`bash
+          # 主控中心（Center）
+          docker pull ghcr.io/${OWNER_LOWER}/owncore-ping:${TAG}
+
+          # 远端探针 / 目标机 Agent
+          docker pull ghcr.io/${OWNER_LOWER}/owncore-agent:${TAG}
+          \`\`\`
+
+          ### 预编译二进制产物
+
+          本版本已提供纯 Go 静态编译（\`CGO_ENABLED=0\`）的全平台发布包：
+
+          - **主控中心（\`owncore-ping\`）**：Linux（amd64 / arm64 / armv7）、Windows（amd64 / arm64）、macOS（amd64 / arm64）
+          - **远端探针与目标机 Agent（\`owncore-agent\`）**：Linux（amd64 / arm64 / armv7）、Windows（amd64 / arm64）、macOS（amd64 / arm64），另附独立可执行文件用于一键安装脚本直链下载
+
+          校验文件完整性：
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=""
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            EXTRA_ARGS="--prerelease"
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating notes and assets..."
+            gh release edit "${TAG}" --title "OwnCore.Ping ${TAG}" --notes-file RELEASE_NOTES.md
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "OwnCore.Ping ${TAG}" \
+              --notes-file RELEASE_NOTES.md \
+              ${EXTRA_ARGS}
+          fi

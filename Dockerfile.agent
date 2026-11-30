@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=""
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -10,10 +13,20 @@ COPY internal/geo ./internal/geo
 COPY internal/network ./internal/network
 COPY internal/telemetry ./internal/telemetry
 COPY internal/spool ./internal/spool
+COPY internal/version ./internal/version
 COPY cmd/owncore-agent ./cmd/owncore-agent
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/owncore-agent ./cmd/owncore-agent
+RUN set -eu; \
+    LDFLAGS="-s -w"; \
+    if [ -n "${VERSION}" ]; then LDFLAGS="${LDFLAGS} -X main.Version=${VERSION}"; fi; \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+    go build -trimpath -ldflags="${LDFLAGS}" -o /out/owncore-agent ./cmd/owncore-agent
 
 FROM alpine:3.21
+ARG VERSION=""
+LABEL org.opencontainers.image.title="OwnCore.Ping Agent" \
+      org.opencontainers.image.description="Lightweight distributed probe and host telemetry agent for OwnCore.Ping" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/PikachuCN/OwnCore.Ping"
 RUN apk add --no-cache ca-certificates tzdata iputils-ping traceroute
 WORKDIR /app
 COPY --from=builder /out/owncore-agent /app/owncore-agent

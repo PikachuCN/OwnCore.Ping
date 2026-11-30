@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Go, Frontend, and Invariant Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify synchronized version metadata
+        run: sh scripts/bump-version.sh verify
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend SPA
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Enforce owncore-agent dependency boundary
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0
+          DEPS="$(go list -deps ./cmd/owncore-agent)"
+          if printf '%s\n' "${DEPS}" | grep -Eq '(modernc\.org/sqlite|^owncore\.ping$)'; then
+            echo "Invariant violation: cmd/owncore-agent imports modernc.org/sqlite or embedded webui" >&2
+            exit 1
+          fi
+
+      - name: Run go vet and unit tests (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+  docker-verify:
+    name: Verify ${{ matrix.name }} Dockerfile
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: owncore-ping
+            dockerfile: Dockerfile
+          - name: owncore-agent
+            dockerfile: Dockerfile.agent
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (dry run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=ci-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=ci-${{ matrix.name }}

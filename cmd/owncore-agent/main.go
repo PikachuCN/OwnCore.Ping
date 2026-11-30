@@ -26,10 +26,11 @@ import (
 	"owncore.ping/internal/protocol"
 	"owncore.ping/internal/spool"
 	"owncore.ping/internal/telemetry"
+	"owncore.ping/internal/version"
 )
 
 // Version is set at build time via -ldflags "-X main.Version=...".
-var Version = "1.0.0"
+var Version = version.Default
 
 const (
 	defaultSpoolDir      = "./spool"

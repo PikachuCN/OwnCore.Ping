@@ -1,0 +1,35 @@
+# VCS and CI metadata
+.git
+.github
+.githooks
+.gitignore
+.gitattributes
+
+# Local runtime data & build outputs
+build/
+dist/
+bin/
+data/
+spool/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.exe
+*.out
+*.test
+coverage.out
+
+# Frontend local caches & artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local secrets & IDE files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
