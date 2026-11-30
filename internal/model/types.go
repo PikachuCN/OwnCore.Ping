@@ -135,7 +135,7 @@ func DefaultSystemSettings() SystemSettings {
 		Rollup5mRetentionDays: 14,
 		Rollup1hRetentionDays: 90,
 		RequireLogin:          false,
-		GuestPrivacyMode:      false,
+		GuestPrivacyMode:      true,
 		GeoDir:                "./data/geo",
 	}
 }
@@ -470,13 +470,14 @@ type AggregatedServerView struct {
 
 // ServerDetailView bundles complete multi-probe detail, traceroutes, history, and bound agent telemetry.
 type ServerDetailView struct {
-	Summary      AggregatedServerView `json:"summary"`
-	Range        string               `json:"range"`
-	PerProbe     []ProbeMetricSummary `json:"perProbe"`
-	Timeline     []TimelinePoint      `json:"timeline"`
-	BoundAgent   *MonitorNode         `json:"boundAgent,omitempty"`
-	AgentHistory []HostMetric         `json:"agentHistory,omitempty"`
-	RecentAlerts []AlertEvent         `json:"recentAlerts,omitempty"`
+	Summary         AggregatedServerView `json:"summary"`
+	Range           string               `json:"range"`
+	PrivacyEnforced bool                 `json:"privacyEnforced"`
+	PerProbe        []ProbeMetricSummary `json:"perProbe"`
+	Timeline        []TimelinePoint      `json:"timeline"`
+	BoundAgent      *MonitorNode         `json:"boundAgent,omitempty"`
+	AgentHistory    []HostMetric         `json:"agentHistory,omitempty"`
+	RecentAlerts    []AlertEvent         `json:"recentAlerts,omitempty"`
 }
 
 // ServerStabilityStat summarizes historical stability metrics for one server over a report window.
@@ -525,6 +526,7 @@ type StabilitySummary struct {
 	Range               string                `json:"range"`
 	ProbeNodeID         string                `json:"probeNodeId"`
 	ProbeNodeName       string                `json:"probeNodeName"`
+	PrivacyEnforced     bool                  `json:"privacyEnforced"`
 	GeneratedAt         string                `json:"generatedAt"`
 	FromUnix            int64                 `json:"fromUnix"`
 	ToUnix              int64                 `json:"toUnix"`

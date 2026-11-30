@@ -220,7 +220,7 @@ export function AdminSystemPage({
 
         <SettingRow
           borderTop
-          label="游客默认强制隐私脱敏"
+          label="游客默认强制隐私脱敏（默认开启）"
           description="开启后，未登录游客看到的域名、解析 IP、路由跳数 IP 与告警详情均由服务端自动打码，且不可关闭"
           control={
             <ToggleSwitch

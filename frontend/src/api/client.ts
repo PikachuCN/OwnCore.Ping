@@ -104,9 +104,10 @@ export const api = {
 
   async getBootstrap(): Promise<BootstrapResponse> {
     if (isDemoMode()) {
+      const base = getDemoBootstrap()
       const agents = demoNodes.filter((n) => n.role === 'agent' || n.role === 'both')
       return {
-        ...getDemoBootstrap(),
+        ...base,
         siteName: demoSettings.siteName,
         monitoringEnabled: demoSettings.monitoringEnabled,
         centerProbeEnabled: demoSettings.centerProbeEnabled,
@@ -116,6 +117,7 @@ export const api = {
         routeCheckEvery: demoSettings.routeCheckEvery,
         requireLogin: demoSettings.requireLogin,
         guestPrivacyMode: demoSettings.guestPrivacyMode,
+        privacyEnforced: !base.authenticated && demoSettings.guestPrivacyMode,
         probes: demoNodes.filter((n) => n.role !== 'agent'),
         agentCount: agents.length,
         onlineAgentCount: agents.filter((a) => a.status === 'online').length,

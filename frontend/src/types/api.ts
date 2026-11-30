@@ -285,6 +285,7 @@ export interface AggregatedServerView {
 export interface ServerDetailView {
   summary: AggregatedServerView
   range: string
+  privacyEnforced?: boolean
   perProbe: ProbeMetricSummary[]
   timeline: TimelinePoint[]
   boundAgent?: MonitorNode
@@ -336,6 +337,7 @@ export interface StabilitySummary {
   range: string
   probeNodeId: string
   probeNodeName: string
+  privacyEnforced?: boolean
   generatedAt: string
   fromUnix: number
   toUnix: number
@@ -488,6 +490,7 @@ export interface DashboardMonitorResponse {
   range: TimeRange
   serverId?: string
   monitoringEnabled: boolean
+  privacyEnforced?: boolean
   policy: {
     probeIntervalSec: number
     samplesPerRound: number
@@ -520,6 +523,7 @@ export interface AgentHistoryResponse {
   node: MonitorNode
   range: string
   history: HostMetric[]
+  privacyEnforced?: boolean
 }
 
 export interface AdminSettingsResponse {

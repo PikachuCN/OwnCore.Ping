@@ -2,6 +2,16 @@ package model
 
 import "testing"
 
+func TestDefaultSystemSettings(t *testing.T) {
+	def := DefaultSystemSettings()
+	if !def.GuestPrivacyMode {
+		t.Fatalf("expected DefaultSystemSettings().GuestPrivacyMode to be true by default")
+	}
+	if def.RequireLogin {
+		t.Fatalf("expected DefaultSystemSettings().RequireLogin to be false by default")
+	}
+}
+
 func TestSystemSettingsNormalize(t *testing.T) {
 	s := (SystemSettings{
 		CenterRegionCode:      " hk ",

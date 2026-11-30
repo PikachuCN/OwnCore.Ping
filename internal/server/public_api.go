@@ -201,6 +201,7 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 	}
 
 	if privacy {
+		probeName = MaskText(probeName)
 		probes = maskMonitorNodes(probes)
 		servers = maskAggregatedServerViews(servers)
 		reachableList = maskAggregatedServerViews(reachableList)
@@ -252,6 +253,8 @@ func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Requ
 	}
 	if isPrivacyEnforced(ctx) {
 		detail = maskServerDetailView(detail)
+	} else {
+		detail.PrivacyEnforced = false
 	}
 	writeJSON(w, http.StatusOK, detail)
 }
@@ -355,6 +358,7 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		"range":             normRange,
 		"serverId":          serverID,
 		"monitoringEnabled": settings.MonitoringEnabled,
+		"privacyEnforced":   privacy,
 		"policy": map[string]any{
 			"probeIntervalSec": settings.ProbeIntervalSec,
 			"samplesPerRound":  settings.SamplesPerRound,
@@ -436,15 +440,17 @@ func (s *Server) handleDashboardAgentHistory(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	privacy := isPrivacyEnforced(ctx)
 	nodeOut := *node
-	if isPrivacyEnforced(ctx) {
+	if privacy {
 		nodeOut = maskMonitorNode(nodeOut)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node":    nodeOut,
-		"range":   normRange,
-		"history": history,
+		"node":            nodeOut,
+		"range":           normRange,
+		"history":         history,
+		"privacyEnforced": privacy,
 	})
 }
 
@@ -460,6 +466,8 @@ func (s *Server) handleDashboardReport(w http.ResponseWriter, r *http.Request) {
 	}
 	if isPrivacyEnforced(ctx) {
 		report = maskStabilitySummary(report)
+	} else {
+		report.PrivacyEnforced = false
 	}
 	writeJSON(w, http.StatusOK, report)
 }
@@ -480,6 +488,8 @@ func (s *Server) handleDashboardReportExport(w http.ResponseWriter, r *http.Requ
 	}
 	if isPrivacyEnforced(ctx) {
 		report = maskStabilitySummary(report)
+	} else {
+		report.PrivacyEnforced = false
 	}
 
 	if format == "json" {
@@ -508,6 +518,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
+	_, authed := s.authenticateRequest(r)
 	privacy := isPrivacyEnforced(r.Context())
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -534,9 +545,36 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		case msg := <-sub.Ch:
 			payload := msg.Data
-			if privacy && msg.Event == "alert_event" {
-				if ev, ok := payload.(model.AlertEvent); ok {
-					payload = maskAlertEvent(ev)
+			if !authed && msg.Event == "settings_update" {
+				if m, ok := payload.(map[string]any); ok {
+					if gpm, ok := m["guestPrivacyMode"].(bool); ok {
+						privacy = gpm
+					}
+					if reqLogin, ok := m["requireLogin"].(bool); ok && reqLogin {
+						writeSSEEvent(w, flusher, msg.Event, payload)
+						return
+					}
+				}
+			}
+			if privacy {
+				switch msg.Event {
+				case "alert_event":
+					if ev, ok := payload.(model.AlertEvent); ok {
+						payload = maskAlertEvent(ev)
+					} else if evPtr, ok := payload.(*model.AlertEvent); ok && evPtr != nil {
+						payload = maskAlertEvent(*evPtr)
+					}
+				case "node_status":
+					if m, ok := payload.(map[string]any); ok {
+						cp := make(map[string]any, len(m))
+						for k, v := range m {
+							cp[k] = v
+						}
+						if name, ok := cp["name"].(string); ok {
+							cp["name"] = MaskText(name)
+						}
+						payload = cp
+					}
 				}
 			}
 			writeSSEEvent(w, flusher, msg.Event, payload)

@@ -141,7 +141,7 @@ export const DEMO_SETTINGS: SystemSettings = {
   rollup5mRetentionDays: 14,
   rollup1hRetentionDays: 90,
   requireLogin: false,
-  guestPrivacyMode: false,
+  guestPrivacyMode: true,
   geoDir: './data/geo',
 }
 
@@ -1069,8 +1069,8 @@ export function getDemoBootstrap(): BootstrapResponse {
     samplesPerRound: DEMO_SETTINGS.samplesPerRound,
     timeoutSec: DEMO_SETTINGS.timeoutSec,
     routeCheckEvery: DEMO_SETTINGS.routeCheckEvery,
-    requireLogin: false,
-    guestPrivacyMode: false,
+    requireLogin: DEMO_SETTINGS.requireLogin,
+    guestPrivacyMode: DEMO_SETTINGS.guestPrivacyMode,
     privacyEnforced: false,
     authenticated: true,
     adminUser: 'admin',

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -119,10 +121,11 @@ func isHTTPSRequest(r *http.Request) bool {
 // --- Server-Side Guest Privacy Masking (aligned with ClashTest privacy.tsx) ---
 
 var (
-	ipv4ExactRe  = regexp.MustCompile(`^(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?$`)
-	ipv4InTextRe = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b`)
-	urlInTextRe  = regexp.MustCompile(`https?://[^\s"'<>）)]+`)
-	dashDigitsRe = regexp.MustCompile(`\d+-\d+`)
+	ipv4ExactRe     = regexp.MustCompile(`^(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?$`)
+	ipv4InTextRe    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?::\d{1,5})?\b`)
+	ipv6CandidateRe = regexp.MustCompile(`(?i)\[?[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*(?:%[0-9a-zA-Z._-]+)?\]?(?:/\d{1,3})?`)
+	urlInTextRe     = regexp.MustCompile(`https?://[^\s"'<>）)]+`)
+	dashDigitsRe    = regexp.MustCompile(`\d+-\d+`)
 )
 
 var twoPartTLDs = map[string]struct{}{
@@ -138,18 +141,48 @@ func MaskIP(ip string) string {
 	if clean == "" {
 		return ""
 	}
+	if strings.Contains(clean, "*") {
+		return clean
+	}
 	addr := clean
 	prefix := ""
 	if idx := strings.IndexByte(clean, '/'); idx >= 0 {
 		addr = clean[:idx]
 		prefix = clean[idx:]
 	}
-	if strings.Contains(addr, ":") {
-		bare := strings.Trim(addr, "[]")
+	if h, _, err := net.SplitHostPort(addr); err == nil && h != "" {
+		addr = h
+	}
+	bare := strings.Trim(addr, "[]")
+	if zoneIdx := strings.IndexByte(bare, '%'); zoneIdx >= 0 {
+		bare = bare[:zoneIdx]
+	}
+	if parsed := net.ParseIP(bare); parsed != nil {
+		if ip4 := parsed.To4(); ip4 != nil {
+			maskedV4 := fmt.Sprintf("%d.%d.*.*", ip4[0], ip4[1])
+			if strings.Contains(bare, ":") {
+				return "::ffff:" + maskedV4 + prefix
+			}
+			return maskedV4 + prefix
+		}
+		if ip16 := parsed.To16(); ip16 != nil {
+			h0 := uint16(ip16[0])<<8 | uint16(ip16[1])
+			h1 := uint16(ip16[2])<<8 | uint16(ip16[3])
+			switch {
+			case h0 == 0 && h1 == 0:
+				return "::*" + prefix
+			case h1 == 0:
+				return fmt.Sprintf("%x::*%s", h0, prefix)
+			default:
+				return fmt.Sprintf("%x:%x::*%s", h0, h1, prefix)
+			}
+		}
+	}
+	if strings.Contains(bare, ":") {
 		groups := strings.Split(bare, ":")
 		var kept []string
 		for _, g := range groups {
-			if g != "" {
+			if g != "" && !strings.Contains(g, ".") {
 				kept = append(kept, g)
 				if len(kept) >= 2 {
 					break
@@ -164,14 +197,14 @@ func MaskIP(ip string) string {
 		}
 		return "::*" + prefix
 	}
-	octets := strings.Split(addr, ".")
+	octets := strings.Split(bare, ".")
 	if len(octets) == 4 {
 		return octets[0] + "." + octets[1] + ".*.*" + prefix
 	}
-	if len(addr) <= 4 {
+	if len(bare) <= 4 {
 		return "***"
 	}
-	return addr[:2] + "***" + addr[len(addr)-1:] + prefix
+	return bare[:2] + "***" + bare[len(bare)-1:] + prefix
 }
 
 func maskLabelPartial(label string) string {
@@ -207,10 +240,17 @@ func MaskHost(host string) string {
 	if clean == "" {
 		return ""
 	}
-	if ipv4ExactRe.MatchString(clean) || strings.Contains(clean, ":") {
-		return MaskIP(clean)
+	if strings.Contains(clean, "*") {
+		return clean
 	}
-	rawParts := strings.Split(clean, ".")
+	if h, _, err := net.SplitHostPort(clean); err == nil && h != "" {
+		clean = h
+	}
+	bare := strings.Trim(clean, "[]")
+	if ipv4ExactRe.MatchString(bare) || strings.Contains(bare, ":") {
+		return MaskIP(bare)
+	}
+	rawParts := strings.Split(bare, ".")
 	parts := make([]string, 0, len(rawParts))
 	for _, p := range rawParts {
 		if p != "" {
@@ -263,18 +303,129 @@ func MaskURL(raw string) string {
 	return parsed.Scheme + "://" + host + portPart + pathSuffix
 }
 
-// MaskText scrubs URLs and IPv4 literals embedded in diagnostic messages or alert details.
+func isASCIIAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func parseIPv6Candidate(token string) (addr, prefix string, bracketed, ok bool) {
+	core := token
+	if idx := strings.LastIndexByte(core, '/'); idx >= 0 {
+		prefix = core[idx:]
+		core = core[:idx]
+	}
+	if strings.HasPrefix(core, "[") && strings.HasSuffix(core, "]") {
+		bracketed = true
+		core = core[1 : len(core)-1]
+	}
+	if zoneIdx := strings.IndexByte(core, '%'); zoneIdx >= 0 {
+		core = core[:zoneIdx]
+	}
+	if core == "" || core == "::" || !strings.Contains(core, ":") {
+		return "", "", false, false
+	}
+	if net.ParseIP(core) == nil {
+		return "", "", false, false
+	}
+	return core, prefix, bracketed, true
+}
+
+func maskIPv6InText(text string) string {
+	matches := ipv6CandidateRe.FindAllStringIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if start < last {
+			continue
+		}
+		coreStart, coreEnd := start, end
+		// Trim trailing sentence dot if any.
+		for coreEnd > coreStart && text[coreEnd-1] == '.' {
+			coreEnd--
+		}
+		core := text[coreStart:coreEnd]
+		addr, prefix, bracketed, ok := parseIPv6Candidate(core)
+		if !ok && strings.HasSuffix(core, ":") && !strings.HasSuffix(core, "::") {
+			coreEnd--
+			core = text[coreStart:coreEnd]
+			addr, prefix, bracketed, ok = parseIPv6Candidate(core)
+		}
+		if !ok && strings.HasPrefix(core, ":") && !strings.HasPrefix(core, "::") {
+			coreStart++
+			core = text[coreStart:coreEnd]
+			addr, prefix, bracketed, ok = parseIPv6Candidate(core)
+		}
+		if !ok {
+			continue
+		}
+		// Avoid matching substrings of identifiers (e.g. foo::bar) or already-masked IPv6 (2001:db8::*).
+		if !bracketed && coreStart > 0 && isASCIIAlnum(text[coreStart-1]) {
+			continue
+		}
+		if !bracketed && coreEnd < len(text) && isASCIIAlnum(text[coreEnd]) {
+			continue
+		}
+		if strings.HasSuffix(addr, "::") && prefix == "" && coreEnd < len(text) && text[coreEnd] == '*' {
+			if !(coreEnd+1 < len(text) && text[coreEnd+1] == '*') {
+				continue
+			}
+		}
+
+		masked := MaskIP(addr + prefix)
+		if bracketed {
+			if prefix != "" {
+				masked = "[" + MaskIP(addr) + "]" + prefix
+			} else {
+				masked = "[" + masked + "]"
+			}
+			// Also mask trailing :port after bracketed IPv6 (e.g. [2606:4700::1111]:8443).
+			if coreEnd+1 < len(text) && text[coreEnd] == ':' && text[coreEnd+1] >= '0' && text[coreEnd+1] <= '9' {
+				portEnd := coreEnd + 1
+				for portEnd < len(text) && text[portEnd] >= '0' && text[portEnd] <= '9' {
+					portEnd++
+				}
+				if portEnd-coreEnd-1 <= 5 && (portEnd == len(text) || !isASCIIAlnum(text[portEnd])) {
+					masked += ":***"
+					coreEnd = portEnd
+				}
+			}
+		}
+		b.WriteString(text[last:coreStart])
+		b.WriteString(masked)
+		last = coreEnd
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// MaskText scrubs URLs, IPv6, and IPv4 literals embedded in diagnostic messages or alert details.
 func MaskText(text string) string {
 	if strings.TrimSpace(text) == "" {
 		return text
 	}
 	out := urlInTextRe.ReplaceAllStringFunc(text, MaskURL)
-	out = ipv4InTextRe.ReplaceAllStringFunc(out, MaskIP)
+	out = maskIPv6InText(out)
+	out = ipv4InTextRe.ReplaceAllStringFunc(out, func(m string) string {
+		if idx := strings.LastIndexByte(m, ':'); idx > 0 {
+			return MaskIP(m[:idx]) + ":***"
+		}
+		return MaskIP(m)
+	})
 	return out
 }
 
 func maskMonitorNode(n model.MonitorNode) model.MonitorNode {
 	n.TokenHash = ""
+	if n.Name != "" {
+		n.Name = MaskText(n.Name)
+	}
 	if n.PublicIP != "" {
 		n.PublicIP = MaskIP(n.PublicIP)
 	}
@@ -297,8 +448,14 @@ func maskMonitorNodes(nodes []model.MonitorNode) []model.MonitorNode {
 }
 
 func maskServerTarget(srv model.ServerTarget) model.ServerTarget {
+	rawHost := srv.Host
 	srv.Host = MaskHost(srv.Host)
 	srv.TCPPort = 0
+	if strings.EqualFold(strings.TrimSpace(srv.Name), strings.TrimSpace(rawHost)) {
+		srv.Name = srv.Host
+	} else {
+		srv.Name = MaskText(srv.Name)
+	}
 	if srv.HTTPURL != "" {
 		srv.HTTPURL = MaskURL(srv.HTTPURL)
 	}
@@ -327,6 +484,9 @@ func maskTracerouteSnapshot(t *model.TracerouteSnapshot) *model.TracerouteSnapsh
 	if cp.ResolvedIP != "" {
 		cp.ResolvedIP = MaskIP(cp.ResolvedIP)
 	}
+	if cp.DetourReason != "" {
+		cp.DetourReason = MaskText(cp.DetourReason)
+	}
 	if len(cp.Hops) > 0 {
 		hops := make([]model.RouteHop, len(cp.Hops))
 		for i, h := range cp.Hops {
@@ -346,6 +506,9 @@ func maskProbeMetricSummaries(list []model.ProbeMetricSummary) []model.ProbeMetr
 	}
 	out := make([]model.ProbeMetricSummary, len(list))
 	for i, item := range list {
+		if item.ProbeName != "" {
+			item.ProbeName = MaskText(item.ProbeName)
+		}
 		item.LatestSample = maskProbeSample(item.LatestSample)
 		item.LatestTrace = maskTracerouteSnapshot(item.LatestTrace)
 		out[i] = item
@@ -357,6 +520,12 @@ func maskAggregatedServerView(v model.AggregatedServerView) model.AggregatedServ
 	v.Server = maskServerTarget(v.Server)
 	if v.ResolvedIP != "" {
 		v.ResolvedIP = MaskIP(v.ResolvedIP)
+	}
+	if v.DetourReason != "" {
+		v.DetourReason = MaskText(v.DetourReason)
+	}
+	if v.BestProbeName != "" {
+		v.BestProbeName = MaskText(v.BestProbeName)
 	}
 	if v.LatestError != "" {
 		v.LatestError = MaskText(v.LatestError)
@@ -378,6 +547,8 @@ func maskAggregatedServerViews(list []model.AggregatedServerView) []model.Aggreg
 }
 
 func maskAlertEvent(ev model.AlertEvent) model.AlertEvent {
+	ev.TargetName = MaskText(ev.TargetName)
+	ev.ProbeNodeName = MaskText(ev.ProbeNodeName)
 	ev.Title = MaskText(ev.Title)
 	ev.Detail = MaskText(ev.Detail)
 	return ev
@@ -396,6 +567,7 @@ func maskServerDetailView(d *model.ServerDetailView) *model.ServerDetailView {
 		return nil
 	}
 	cp := *d
+	cp.PrivacyEnforced = true
 	cp.Summary = maskAggregatedServerView(cp.Summary)
 	cp.PerProbe = maskProbeMetricSummaries(cp.PerProbe)
 	if cp.BoundAgent != nil {
@@ -411,25 +583,77 @@ func maskStabilitySummary(r *model.StabilitySummary) *model.StabilitySummary {
 		return nil
 	}
 	cp := *r
-	cp.Summary = MaskText(cp.Summary)
-	if len(cp.Recommendations) > 0 {
-		recs := make([]string, len(cp.Recommendations))
-		for i, rec := range cp.Recommendations {
-			recs[i] = MaskText(rec)
-		}
-		cp.Recommendations = recs
+	cp.PrivacyEnforced = true
+	cp.ProbeNodeName = MaskText(cp.ProbeNodeName)
+
+	maskedNameByID := make(map[string]string, len(cp.Servers))
+	type nameReplacement struct {
+		raw    string
+		masked string
 	}
+	var replacements []nameReplacement
+
 	if len(cp.Servers) > 0 {
 		srvs := make([]model.ServerStabilityStat, len(cp.Servers))
 		for i, st := range cp.Servers {
+			rawHost := st.Host
+			rawName := st.ServerName
 			st.Host = MaskHost(st.Host)
 			st.TCPPort = 0
+			if strings.EqualFold(strings.TrimSpace(st.ServerName), strings.TrimSpace(rawHost)) {
+				st.ServerName = st.Host
+			} else {
+				st.ServerName = MaskText(st.ServerName)
+			}
 			if st.ResolvedIP != "" {
 				st.ResolvedIP = MaskIP(st.ResolvedIP)
+			}
+			if st.LatestDetourReason != "" {
+				st.LatestDetourReason = MaskText(st.LatestDetourReason)
+			}
+			if st.ServerID != "" {
+				maskedNameByID[st.ServerID] = st.ServerName
+			}
+			if rawName != "" && rawName != st.ServerName {
+				replacements = append(replacements, nameReplacement{raw: rawName, masked: st.ServerName})
 			}
 			srvs[i] = st
 		}
 		cp.Servers = srvs
+	}
+
+	if cp.BestServerID != "" {
+		if masked, ok := maskedNameByID[cp.BestServerID]; ok {
+			cp.BestServerName = masked
+		} else {
+			cp.BestServerName = MaskText(cp.BestServerName)
+		}
+	} else {
+		cp.BestServerName = MaskText(cp.BestServerName)
+	}
+	if cp.WorstServerID != "" {
+		if masked, ok := maskedNameByID[cp.WorstServerID]; ok {
+			cp.WorstServerName = masked
+		} else {
+			cp.WorstServerName = MaskText(cp.WorstServerName)
+		}
+	} else {
+		cp.WorstServerName = MaskText(cp.WorstServerName)
+	}
+
+	sanitizeNarrative := func(s string) string {
+		for _, rep := range replacements {
+			s = strings.ReplaceAll(s, rep.raw, rep.masked)
+		}
+		return MaskText(s)
+	}
+	cp.Summary = sanitizeNarrative(cp.Summary)
+	if len(cp.Recommendations) > 0 {
+		recs := make([]string, len(cp.Recommendations))
+		for i, rec := range cp.Recommendations {
+			recs[i] = sanitizeNarrative(rec)
+		}
+		cp.Recommendations = recs
 	}
 	cp.RecentEvents = maskAlertEvents(cp.RecentEvents)
 	return &cp

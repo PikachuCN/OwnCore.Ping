@@ -107,12 +107,72 @@ func loginAdmin(t *testing.T, handler http.Handler, password string) *http.Cooki
 	return nil
 }
 
+func TestMaskIPHostAndText(t *testing.T) {
+	ipCases := []struct {
+		in   string
+		want string
+	}{
+		{"107.148.216.70", "107.148.*.*"},
+		{"1.1.1.1/24", "1.1.*.*/24"},
+		{"1.1.1.1:443", "1.1.*.*"},
+		{"2001:db8:85a3::8a2e:370:7334", "2001:db8::*"},
+		{"[2606:4700:4700::1111]:443", "2606:4700::*"},
+		{"2400:3200::1/64", "2400:3200::*/64"},
+		{"fe80::1234%eth0", "fe80::*"},
+		{"::1", "::*"},
+		{"::ffff:192.0.2.128", "::ffff:192.0.*.*"},
+		{"107.148.*.*", "107.148.*.*"},
+		{"2001:db8::*", "2001:db8::*"},
+	}
+	for _, tc := range ipCases {
+		if got := MaskIP(tc.in); got != tc.want {
+			t.Errorf("MaskIP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if got := MaskHost("1.1.1.1:443"); got != "1.1.*.*" {
+		t.Errorf("MaskHost(1.1.1.1:443) = %q, want 1.1.*.*", got)
+	}
+	if got := MaskHost("[2606:4700:4700::1111]:443"); got != "2606:4700::*" {
+		t.Errorf("MaskHost([2606:4700:4700::1111]:443) = %q, want 2606:4700::*", got)
+	}
+
+	text := "2026-11-30T15:15:38Z dial tcp [2606:4700:4700::1111]:8443 & 2001:db8:85a3::8a2e:370:7334 & ::ffff:198.51.100.77 & 192.0.2.55:9443 via https://[2400:3200::1]:8443/healthz (foo::bar)"
+	masked := MaskText(text)
+	for _, forbidden := range []string{
+		"2606:4700:4700::1111",
+		"2001:db8:85a3::8a2e:370:7334",
+		"198.51.100.77",
+		"192.0.2.55",
+		"2400:3200::1",
+		"8443",
+		"9443",
+		"/healthz",
+	} {
+		if strings.Contains(masked, forbidden) {
+			t.Errorf("MaskText leaked %q in %q", forbidden, masked)
+		}
+	}
+	// Timestamp and non-IP identifiers must be preserved.
+	if !strings.Contains(masked, "2026-11-30T15:15:38Z") {
+		t.Errorf("MaskText corrupted ISO timestamp: %q", masked)
+	}
+	if !strings.Contains(masked, "foo::bar") {
+		t.Errorf("MaskText corrupted non-IP identifier foo::bar: %q", masked)
+	}
+	// Idempotency check.
+	if again := MaskText(masked); again != masked {
+		t.Errorf("MaskText is not idempotent: first=%q second=%q", masked, again)
+	}
+}
+
 func TestGuestPrivacyAndRequireLoginEnforcement(t *testing.T) {
 	ctx := context.Background()
 	srv, st, _, adminPass := newTestServer(t)
 	h := srv.Handler()
 
-	// Seed a server, remote node with public IP, sample, traceroute, and alert event.
+	// Seed a domain server, an IPv4 server with empty Name, an IPv6 server with empty Name,
+	// a dual-role probe/agent node with public IP & host metrics, samples, traceroutes, and alert events.
 	target, err := st.CreateServer(ctx, model.ServerTarget{
 		Name:        "HK-Core-01",
 		GroupName:   "Edge",
@@ -126,8 +186,37 @@ func TestGuestPrivacyAndRequireLoginEnforcement(t *testing.T) {
 		Enabled:     true,
 	})
 	if err != nil {
-		t.Fatalf("create server: %v", err)
+		t.Fatalf("create domain server: %v", err)
 	}
+	ipv4Target, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "", // empty name falls back to raw IPv4 host
+		GroupName:   "Direct",
+		Host:        "1.1.1.1",
+		TCPPort:     443,
+		EnableTCP:   true,
+		EnableICMP:  true,
+		EnableTrace: true,
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("create ipv4 server: %v", err)
+	}
+	ipv6Target, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "", // empty name falls back to raw IPv6 host
+		GroupName:   "IPv6",
+		Host:        "2606:4700:4700::1111",
+		TCPPort:     8443,
+		HTTPURL:     "https://[2606:4700:4700::1111]:8443/status",
+		EnableTCP:   true,
+		EnableICMP:  true,
+		EnableTrace: true,
+		EnableHTTP:  true,
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatalf("create ipv6 server: %v", err)
+	}
+
 	probe, _, err := st.CreateNode(ctx, model.MonitorNode{
 		Name:       "SH-Probe",
 		Role:       model.RoleBoth,
@@ -137,12 +226,21 @@ func TestGuestPrivacyAndRequireLoginEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create node: %v", err)
 	}
+	nowUnix := time.Now().UTC().Unix()
 	_ = st.UpdateNodeHeartbeat(ctx, probe.ID, model.NodeStatusOnline, "1.0.0", "107.148.216.70", nil, &model.HostMeta{
 		Hostname: "sh-box.secretcorp.com",
 		OS:       "linux",
-	}, time.Now().UTC().Unix())
+	}, nowUnix)
+	_ = st.InsertHostMetric(ctx, model.HostMetric{
+		NodeID:    probe.ID,
+		TsUnix:    nowUnix - 30,
+		CPUPct:    21.5,
+		MemUsed:   2048,
+		MemTotal:  8192,
+		DiskUsed:  10000,
+		DiskTotal: 50000,
+	})
 
-	nowUnix := time.Now().UTC().Unix()
 	_ = st.InsertProbeSample(ctx, model.ProbeSample{
 		ServerID:    target.ID,
 		ProbeNodeID: probe.ID,
@@ -152,6 +250,25 @@ func TestGuestPrivacyAndRequireLoginEnforcement(t *testing.T) {
 		EffectiveMs: 28.4,
 		Reachable:   true,
 	})
+	_ = st.InsertProbeSample(ctx, model.ProbeSample{
+		ServerID:    ipv4Target.ID,
+		ProbeNodeID: probe.ID,
+		TsUnix:      nowUnix,
+		ResolvedIP:  "1.1.1.1",
+		TCPAvgMs:    18.2,
+		EffectiveMs: 18.2,
+		Reachable:   true,
+	})
+	_ = st.InsertProbeSample(ctx, model.ProbeSample{
+		ServerID:         ipv6Target.ID,
+		ProbeNodeID:      probe.ID,
+		TsUnix:           nowUnix,
+		ResolvedIP:       "2606:4700:4700::1111",
+		EffectiveLossPct: 100,
+		Reachable:        false,
+		ErrorMsg:         "dial tcp [2606:4700:4700::1111]:8443: i/o timeout",
+	})
+
 	_ = st.InsertTracerouteSnapshot(ctx, model.TracerouteSnapshot{
 		ServerID:         target.ID,
 		ProbeNodeID:      probe.ID,
@@ -165,63 +282,185 @@ func TestGuestPrivacyAndRequireLoginEnforcement(t *testing.T) {
 			{TTL: 2, IP: "203.218.45.67", RTTMs: 28.4, CountryCode: "HK"},
 		},
 	})
-	_, _ = st.InsertAlertEvent(ctx, model.AlertEvent{
-		TargetID:  target.ID,
-		EventType: model.AlertRuleLatency,
-		Severity:  model.SeverityWarn,
-		Title:     "延迟升高",
-		Detail:    "目标 203.218.45.67 延迟达到 180ms",
-		TsUnix:    nowUnix,
+	_ = st.InsertTracerouteSnapshot(ctx, model.TracerouteSnapshot{
+		ServerID:         ipv6Target.ID,
+		ProbeNodeID:      probe.ID,
+		TsUnix:           nowUnix,
+		ResolvedIP:       "2606:4700:4700::1111",
+		EntryCountry:     "US",
+		EntryCountryName: "美国",
+		PrimaryCarrier:   "Cloudflare",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "2001:db8:85a3::8a2e:370:7334", RTTMs: 14.5, CountryCode: "CN"},
+			{TTL: 2, IP: "::ffff:198.51.100.77", RTTMs: 32.0, CountryCode: "US"},
+			{TTL: 3, IP: "2606:4700:4700::1111", RTTMs: 41.2, CountryCode: "US"},
+		},
 	})
 
-	// 1. Enable guest_privacy_mode (requireLogin=false).
-	settings, _ := st.GetSettings(ctx)
-	settings.GuestPrivacyMode = true
-	settings.RequireLogin = false
-	_, _ = st.SaveSettings(ctx, settings)
+	_, _ = st.InsertAlertEvent(ctx, model.AlertEvent{
+		TargetID:   target.ID,
+		TargetName: target.Name,
+		EventType:  model.AlertRuleLatency,
+		Severity:   model.SeverityWarn,
+		Title:      "延迟升高",
+		Detail:     "目标 203.218.45.67 延迟达到 180ms",
+		TsUnix:     nowUnix,
+	})
+	_, _ = st.InsertAlertEvent(ctx, model.AlertEvent{
+		TargetID:   ipv4Target.ID,
+		TargetName: ipv4Target.Name, // "1.1.1.1"
+		EventType:  model.AlertRuleLatency,
+		Severity:   model.SeverityWarn,
+		Title:      "1.1.1.1 抖动升高",
+		Detail:     "目标 1.1.1.1 抖动超过阈值",
+		TsUnix:     nowUnix,
+	})
+	_, _ = st.InsertAlertEvent(ctx, model.AlertEvent{
+		TargetID:   ipv6Target.ID,
+		TargetName: ipv6Target.Name, // "2606:4700:4700::1111"
+		EventType:  model.AlertRuleOutage,
+		Severity:   model.SeverityCritical,
+		Title:      "2606:4700:4700::1111 不可达",
+		Detail:     "经 2001:db8:85a3::8a2e:370:7334 连接 2606:4700:4700::1111 失败",
+		TsUnix:     nowUnix,
+	})
 
-	// Unauthenticated overview MUST NOT leak real hostname, IP, port, URL, or node public IP.
+	// 1. DEFAULT SETTINGS (do NOT manually toggle GuestPrivacyMode!) must enforce guest privacy.
+	allSecrets := []string{
+		"hk4.secretcorp.com",
+		"203.218.45.67",
+		"107.148.216.70",
+		"59.43.11.22",
+		"8443",
+		"sh-box.secretcorp.com",
+		"1.1.1.1",
+		"2606:4700:4700::1111",
+		"2001:db8:85a3::8a2e:370:7334",
+		"198.51.100.77",
+	}
+
+	assertNoLeaks := func(name, body string, checkPrivacyFlag bool) {
+		t.Helper()
+		if checkPrivacyFlag {
+			var flag struct {
+				PrivacyEnforced bool `json:"privacyEnforced"`
+			}
+			if err := json.Unmarshal([]byte(body), &flag); err != nil || !flag.PrivacyEnforced {
+				t.Errorf("%s expected privacyEnforced:true under default settings (err=%v), body=%s", name, err, body)
+			}
+		}
+		for _, secret := range allSecrets {
+			if strings.Contains(body, secret) {
+				t.Errorf("%s leaked %q under default guest privacy mode: %s", name, secret, body)
+			}
+		}
+	}
+
+	// /api/bootstrap
+	bootDefault := doReq(t, h, http.MethodGet, "/api/bootstrap", nil)
+	if bootDefault.Code != http.StatusOK {
+		t.Fatalf("bootstrap status=%d body=%s", bootDefault.Code, bootDefault.Body.String())
+	}
+	if !strings.Contains(bootDefault.Body.String(), `"guestPrivacyMode":true`) {
+		t.Fatalf("bootstrap expected guestPrivacyMode:true by default, body=%s", bootDefault.Body.String())
+	}
+	assertNoLeaks("/api/bootstrap", bootDefault.Body.String(), true)
+
+	// /api/dashboard/overview
 	rec := doReq(t, h, http.MethodGet, "/api/dashboard/overview?probeId=all", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("overview status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	body := rec.Body.String()
-	for _, secret := range []string{"hk4.secretcorp.com", "203.218.45.67", "107.148.216.70", "59.43.11.22", "8443", "sh-box.secretcorp.com"} {
-		if strings.Contains(body, secret) {
-			t.Errorf("guest privacy mode leaked %q in overview response: %s", secret, body)
-		}
+	assertNoLeaks("/api/dashboard/overview", rec.Body.String(), true)
+	if !strings.Contains(rec.Body.String(), `"1.1.*.*"`) || !strings.Contains(rec.Body.String(), `"2606:4700::*"`) {
+		t.Errorf("overview expected masked IPv4/IPv6 names & hosts, got: %s", rec.Body.String())
 	}
 
-	// Unauthenticated detail & report export MUST also mask everything.
-	detailRec := doReq(t, h, http.MethodGet, "/api/dashboard/server/"+target.ID+"/detail?range=24h", nil)
-	if detailRec.Code != http.StatusOK {
-		t.Fatalf("detail status=%d body=%s", detailRec.Code, detailRec.Body.String())
-	}
-	for _, secret := range []string{"hk4.secretcorp.com", "203.218.45.67", "59.43.11.22", "8443"} {
-		if strings.Contains(detailRec.Body.String(), secret) {
-			t.Errorf("guest privacy mode leaked %q in detail response", secret)
+	// /api/dashboard/server/{id}/detail (domain, IPv4, IPv6)
+	for _, id := range []string{target.ID, ipv4Target.ID, ipv6Target.ID} {
+		detailRec := doReq(t, h, http.MethodGet, "/api/dashboard/server/"+id+"/detail?range=24h", nil)
+		if detailRec.Code != http.StatusOK {
+			t.Fatalf("detail %s status=%d body=%s", id, detailRec.Code, detailRec.Body.String())
 		}
+		assertNoLeaks("/api/dashboard/server/"+id+"/detail", detailRec.Body.String(), true)
 	}
 
+	// /api/dashboard/monitor
+	monRec := doReq(t, h, http.MethodGet, "/api/dashboard/monitor?probeId=all&range=24h", nil)
+	if monRec.Code != http.StatusOK {
+		t.Fatalf("monitor status=%d body=%s", monRec.Code, monRec.Body.String())
+	}
+	assertNoLeaks("/api/dashboard/monitor", monRec.Body.String(), true)
+
+	// /api/dashboard/agents
+	agRec := doReq(t, h, http.MethodGet, "/api/dashboard/agents", nil)
+	if agRec.Code != http.StatusOK {
+		t.Fatalf("agents status=%d body=%s", agRec.Code, agRec.Body.String())
+	}
+	assertNoLeaks("/api/dashboard/agents", agRec.Body.String(), true)
+
+	// /api/dashboard/agents/{id}/history
+	histRec := doReq(t, h, http.MethodGet, "/api/dashboard/agents/"+probe.ID+"/history?range=6h", nil)
+	if histRec.Code != http.StatusOK {
+		t.Fatalf("agent history status=%d body=%s", histRec.Code, histRec.Body.String())
+	}
+	assertNoLeaks("/api/dashboard/agents/{id}/history", histRec.Body.String(), true)
+
+	// /api/dashboard/report
+	repRec := doReq(t, h, http.MethodGet, "/api/dashboard/report?range=24h", nil)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("report status=%d body=%s", repRec.Code, repRec.Body.String())
+	}
+	assertNoLeaks("/api/dashboard/report", repRec.Body.String(), true)
+
+	// /api/dashboard/report/export (md + json)
 	mdRec := doReq(t, h, http.MethodGet, "/api/dashboard/report/export?range=24h&format=md", nil)
 	if mdRec.Code != http.StatusOK || !strings.Contains(mdRec.Header().Get("Content-Type"), "text/markdown") {
 		t.Fatalf("markdown export failed: status=%d ct=%s", mdRec.Code, mdRec.Header().Get("Content-Type"))
 	}
-	if strings.Contains(mdRec.Body.String(), "hk4.secretcorp.com") || strings.Contains(mdRec.Body.String(), "203.218.45.67") {
-		t.Errorf("guest privacy mode leaked sensitive address in markdown export")
-	}
+	assertNoLeaks("/api/dashboard/report/export?format=md", mdRec.Body.String(), false)
 
-	// 2. Authenticated admin sees unmasked values!
+	jsonExpRec := doReq(t, h, http.MethodGet, "/api/dashboard/report/export?range=24h&format=json", nil)
+	if jsonExpRec.Code != http.StatusOK || !strings.Contains(jsonExpRec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("json export failed: status=%d ct=%s", jsonExpRec.Code, jsonExpRec.Header().Get("Content-Type"))
+	}
+	assertNoLeaks("/api/dashboard/report/export?format=json", jsonExpRec.Body.String(), true)
+
+	// 2. Authenticated admin sees full unmasked values even while guestPrivacyMode=true!
 	cookie := loginAdmin(t, h, adminPass)
 	authedRec := doReq(t, h, http.MethodGet, "/api/dashboard/overview?probeId=all", nil, cookie)
 	if authedRec.Code != http.StatusOK {
 		t.Fatalf("authed overview status=%d", authedRec.Code)
 	}
-	if !strings.Contains(authedRec.Body.String(), "hk4.secretcorp.com") || !strings.Contains(authedRec.Body.String(), "203.218.45.67") {
-		t.Errorf("authenticated admin should see unmasked host & IP")
+	authedBody := authedRec.Body.String()
+	if !strings.Contains(authedBody, `"privacyEnforced":false`) {
+		t.Errorf("authenticated admin should have privacyEnforced:false, got: %s", authedBody)
+	}
+	for _, expected := range []string{"hk4.secretcorp.com", "203.218.45.67", "107.148.216.70", "1.1.1.1", "2606:4700:4700::1111"} {
+		if !strings.Contains(authedBody, expected) {
+			t.Errorf("authenticated admin should see unmasked %q", expected)
+		}
 	}
 
-	// 3. Enable require_login=true -> unauthenticated dashboard endpoints return 401; bootstrap returns 200 with empty probes.
+	// 3. Admin can explicitly disable guestPrivacyMode in settings if desired.
+	settings, _ := st.GetSettings(ctx)
+	settings.GuestPrivacyMode = false
+	putRec := doReq(t, h, http.MethodPut, "/api/admin/settings", settings, cookie)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("disable guestPrivacyMode failed: status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	publicUnmasked := doReq(t, h, http.MethodGet, "/api/dashboard/overview?probeId=all", nil)
+	if publicUnmasked.Code != http.StatusOK {
+		t.Fatalf("unmasked overview status=%d", publicUnmasked.Code)
+	}
+	if !strings.Contains(publicUnmasked.Body.String(), `"privacyEnforced":false`) ||
+		!strings.Contains(publicUnmasked.Body.String(), "1.1.1.1") ||
+		!strings.Contains(publicUnmasked.Body.String(), "2606:4700:4700::1111") {
+		t.Errorf("expected unmasked IPs when admin explicitly disables guestPrivacyMode")
+	}
+
+	// 4. Enable require_login=true -> unauthenticated dashboard endpoints return 401; bootstrap returns 200 with empty probes.
+	settings.GuestPrivacyMode = true
 	settings.RequireLogin = true
 	_, _ = st.SaveSettings(ctx, settings)
 
@@ -405,22 +644,19 @@ func TestDashboardMonitorAgentHistoryAndSSEPrivacy(t *testing.T) {
 		NetTxBps:  25000,
 	})
 
-	// Enable guest privacy mode and query monitor & agent history endpoints.
-	settings, _ := st.GetSettings(ctx)
-	settings.GuestPrivacyMode = true
-	_, _ = st.SaveSettings(ctx, settings)
-
+	// Default settings enforce guest privacy without manual toggle.
 	monRec := doReq(t, h, http.MethodGet, "/api/dashboard/monitor?probeId=all&range=24h", nil)
-	if monRec.Code != http.StatusOK || !strings.Contains(monRec.Body.String(), `"policy"`) {
+	if monRec.Code != http.StatusOK || !strings.Contains(monRec.Body.String(), `"policy"`) || !strings.Contains(monRec.Body.String(), `"privacyEnforced":true`) {
 		t.Fatalf("monitor endpoint failed: status=%d body=%s", monRec.Code, monRec.Body.String())
 	}
 
 	histRec := doReq(t, h, http.MethodGet, "/api/dashboard/agents/"+agent.ID+"/history?range=6h", nil)
-	if histRec.Code != http.StatusOK || !strings.Contains(histRec.Body.String(), `"cpuPct":32.5`) {
+	if histRec.Code != http.StatusOK || !strings.Contains(histRec.Body.String(), `"cpuPct":32.5`) || !strings.Contains(histRec.Body.String(), `"privacyEnforced":true`) {
 		t.Fatalf("agent history endpoint failed: status=%d body=%s", histRec.Code, histRec.Body.String())
 	}
 
-	// SSE stream test with cancellation: verify connected event and masked alert_event.
+	// SSE stream test with cancellation: verify connected event, default masked IPv4 & IPv6 alert_event,
+	// and dynamic privacy update when settings_update toggles guestPrivacyMode while stream is open.
 	streamCtx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/stream", nil).WithContext(streamCtx)
 	rec := httptest.NewRecorder()
@@ -432,11 +668,41 @@ func TestDashboardMonitorAgentHistoryAndSSEPrivacy(t *testing.T) {
 
 	time.Sleep(40 * time.Millisecond)
 	srv.hub.BroadcastAlertEvent(model.AlertEvent{
-		EventType: model.AlertRuleOutage,
-		Severity:  model.SeverityCritical,
-		Title:     "不可达",
-		Detail:    "连接 198.51.100.42 失败",
-		TsUnix:    nowUnix,
+		TargetName: "198.51.100.42",
+		EventType:  model.AlertRuleOutage,
+		Severity:   model.SeverityCritical,
+		Title:      "不可达",
+		Detail:     "连接 198.51.100.42 和 2606:4700:4700::1111 失败",
+		TsUnix:     nowUnix,
+	})
+	time.Sleep(30 * time.Millisecond)
+
+	// Toggle guestPrivacyMode off dynamically via settings_update SSE.
+	settings, _ := st.GetSettings(ctx)
+	settings.GuestPrivacyMode = false
+	srv.hub.BroadcastSettings(settings)
+	time.Sleep(20 * time.Millisecond)
+	srv.hub.BroadcastAlertEvent(model.AlertEvent{
+		TargetName: "203.0.113.9",
+		EventType:  model.AlertRuleLatency,
+		Severity:   model.SeverityWarn,
+		Title:      "延迟升高",
+		Detail:     "连接 203.0.113.9 延迟升高",
+		TsUnix:     nowUnix,
+	})
+	time.Sleep(20 * time.Millisecond)
+
+	// Re-enable guestPrivacyMode dynamically via settings_update SSE.
+	settings.GuestPrivacyMode = true
+	srv.hub.BroadcastSettings(settings)
+	time.Sleep(20 * time.Millisecond)
+	srv.hub.BroadcastAlertEvent(model.AlertEvent{
+		TargetName: "192.0.2.88",
+		EventType:  model.AlertRuleOutage,
+		Severity:   model.SeverityCritical,
+		Title:      "再次中断",
+		Detail:     "连接 192.0.2.88 失败",
+		TsUnix:     nowUnix,
 	})
 	time.Sleep(40 * time.Millisecond)
 	cancel()
@@ -447,6 +713,15 @@ func TestDashboardMonitorAgentHistoryAndSSEPrivacy(t *testing.T) {
 		t.Fatalf("expected connected and alert_event in SSE stream, got: %s", sseBody)
 	}
 	if strings.Contains(sseBody, "198.51.100.42") || !strings.Contains(sseBody, "198.51.*.*") {
-		t.Fatalf("expected masked IP in guest SSE alert_event, got: %s", sseBody)
+		t.Fatalf("expected masked IPv4 in default guest SSE alert_event, got: %s", sseBody)
+	}
+	if strings.Contains(sseBody, "2606:4700:4700::1111") || !strings.Contains(sseBody, "2606:4700::*") {
+		t.Fatalf("expected masked IPv6 in default guest SSE alert_event, got: %s", sseBody)
+	}
+	if !strings.Contains(sseBody, "203.0.113.9") {
+		t.Fatalf("expected unmasked IP after settings_update disabled guestPrivacyMode, got: %s", sseBody)
+	}
+	if strings.Contains(sseBody, "192.0.2.88") || !strings.Contains(sseBody, "192.0.*.*") {
+		t.Fatalf("expected masked IP after settings_update re-enabled guestPrivacyMode, got: %s", sseBody)
 	}
 }

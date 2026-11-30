@@ -27,7 +27,7 @@
 
 ## 2. 核心不变量（Core Invariants）
 
-修改任何代码前必须确认不会破坏以下五项红线规则：
+修改任何代码前必须确认不会破坏以下六项红线规则：
 
 ### 不变量 1：纯 Go 零 CGO 与双产物轻量化边界
 - **全程 `CGO_ENABLED=0`**：全仓库所有 Go 包及测试必须可在 `CGO_ENABLED=0` 下直接构建与跨平台交叉编译（Windows amd64 / Linux amd64 / Linux arm64），禁止引入任何需要 C 编译器或 CGO 的依赖。
@@ -38,7 +38,7 @@
 - **严禁泄露敏感凭据**：公开接口（`/api/bootstrap`、`/api/dashboard/*`、`/api/stream`）绝对禁止返回节点 `token_hash`、明文 Token、管理员密码哈希或告警通道秘钥（Webhook Token / Telegram Bot Token / SMTP 密码等）。`MonitorNode.TokenHash` 与 `AdminUser.PasswordHash` 固定 `json:"-"`。
 - **服务端受控访问与脱敏**：
   - 开启 `require_login` 时，除认证与静态资源外的所有 `/api/dashboard/*` 与 `/api/stream` 接口必须在服务端校验有效 HMAC-SHA256 签名 `HttpOnly; SameSite=Lax` Cookie 会话。
-  - 开启 `guest_privacy_mode` 且请求未登录时，必须在服务端对公开响应中的目标域名、IP 地址与节点公网 IP 进行脱敏打码，不得仅依赖前端隐藏。
+  - `guest_privacy_mode` 默认开启（`true`），未登录访客默认处于隐私脱敏模式且绝不暴露任何具体 IPv4/IPv6 地址；必须在服务端对公开响应与实时 SSE 中的目标名称/域名、IP 地址、路由跳数 IP、告警详情与节点公网 IP 进行脱敏打码，不得仅依赖前端隐藏（已登录管理员可查看完整地址，并可在后台显式关闭该选项）。
 - **管理接口强鉴权**：所有 `/api/admin/*` 接口强制要求已认证管理员会话；首次启动若未通过环境变量指定密码，自动生成随机强密码并仅打印一次在启动日志中。
 
 ### 不变量 3：幂等断网补传与告警防抖不风暴
@@ -60,6 +60,10 @@
 
 ### 不变量 5：全链路中文本地化
 - 面向中文用户，世界路由地图枢纽、Tooltip、国家胶囊、筛选器、路由路径、告警通知与稳定性汇报统一使用简洁中文国家名（`geoCoords.ts` + `CountryBadge labelMode="zh"`），禁止在 Windows 浏览器裸露国旗 Emoji 或无语义的两位国家代码。
+
+### 不变量 6：新增功能必须独立提交中文 Git
+- **逐功能独立提交**：每完成一个新功能的开发与验收后，必须单独执行一次 Git 提交（`git commit`），禁止遗漏提交或将多个不相关的新功能混杂在同一提交中。
+- **中文提交规范**：Commit Message 必须使用简洁、准确的中文说明本次新增功能（推荐 `feat: <中文功能描述>` 格式），且同样严格遵守零 Emoji 规范。
 
 ---
 
@@ -137,3 +141,4 @@ npm --prefix frontend run build
 2. **零 CGO 与轻量化边界**：`CGO_ENABLED=0` 下全量 `go vet` / `go test` 与 Windows + Linux 双端交叉编译全绿；`cmd/owncore-agent` 未间接引入 `modernc.org/sqlite` 或 `webui.go`。
 3. **安全与隐私核验**：公开接口无 Token/密码/渠道密钥泄露，未登录且开启 `guest_privacy_mode` 时主机与 IP 已在服务端脱敏。
 4. **前端编译与双主题实机验收**：`npm --prefix frontend run build` 0 报错；涉及 UI 改动时，在 `1440x900` 桌面视口与窄屏下核验深色与浅色双主题，确认零重叠、零溢出、零控制台报错。
+5. **新增功能中文 Git 提交核验**：每项新增功能在验收通过后均已完成独立的中文 Git 提交（Commit Message 使用规范中文且不含 Emoji）。
