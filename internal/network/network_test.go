@@ -362,6 +362,105 @@ func TestHTTPProbeValidationAndProberOffline(t *testing.T) {
 	}
 }
 
+func TestMeasureDNSPreferredIPOrder(t *testing.T) {
+	toAddrs := func(ips ...string) []net.IPAddr {
+		out := make([]net.IPAddr, 0, len(ips))
+		for _, raw := range ips {
+			out = append(out, net.IPAddr{IP: net.ParseIP(raw)})
+		}
+		return out
+	}
+
+	cases := []struct {
+		name string
+		ips  []string
+		want string
+	}{
+		{
+			name: "public IPv4 wins over private IPv4 and public IPv6",
+			ips:  []string{"192.168.1.10", "100.64.0.2", "2606:4700:4700::1111", "114.114.114.114"},
+			want: "114.114.114.114",
+		},
+		{
+			name: "public IPv6 wins over private IPv4",
+			ips:  []string{"10.0.0.5", "fe80::1", "2400:3200::1"},
+			want: "2400:3200::1",
+		},
+		{
+			name: "private IPv4 wins over private IPv6",
+			ips:  []string{"fe80::1", "fc00::5", "192.168.8.8"},
+			want: "192.168.8.8",
+		},
+		{
+			name: "private IPv6 fallback when only private IPv6 present",
+			ips:  []string{"fd00::1234"},
+			want: "fd00::1234",
+		},
+		{
+			name: "mapped IPv4 public wins over private",
+			ips:  []string{"::ffff:192.168.1.2", "::ffff:223.5.5.5"},
+			want: "223.5.5.5",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selectPreferredIP(toAddrs(tc.ips...)); got != tc.want {
+				t.Fatalf("selectPreferredIP(%v) = %q, want %q", tc.ips, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnrichTracerouteEntryCity(t *testing.T) {
+	geo := &stubGeoResolver{
+		byIP: map[string]model.GeoInfo{
+			"114.114.114.114": {
+				IP:          "114.114.114.114",
+				CountryCode: "CN",
+				CountryName: "中国",
+				City:        "江苏省南京市",
+				ASN:         4134,
+				Org:         "电信",
+				CarrierTag:  "电信 163",
+			},
+			"192.168.1.10": {
+				IP:          "192.168.1.10",
+				CountryName: "内网/保留",
+				IsPrivate:   true,
+			},
+		},
+	}
+
+	snap := model.TracerouteSnapshot{
+		ServerID:         "srv-cn",
+		ProbeNodeID:      "center",
+		ResolvedIP:       "114.114.114.114",
+		EntryCountryName: "内网/保留",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "114.114.114.114", RTTMs: 12.3},
+		},
+	}
+	EnrichTraceroute(&snap, "CN", geo)
+	if snap.EntryCountry != "CN" || snap.EntryCountryName != "中国" || snap.EntryCity != "江苏省南京市" {
+		t.Fatalf("unexpected enriched entry metadata: country=%q name=%q city=%q", snap.EntryCountry, snap.EntryCountryName, snap.EntryCity)
+	}
+	if snap.Hops[0].City != "江苏省南京市" {
+		t.Fatalf("expected hop 0 city=江苏省南京市, got %q", snap.Hops[0].City)
+	}
+
+	// Private IP clears stale EntryCity.
+	privSnap := model.TracerouteSnapshot{
+		ServerID:   "srv-lan",
+		ResolvedIP: "192.168.1.10",
+		EntryCity:  "旧城市",
+	}
+	EnrichTraceroute(&privSnap, "CN", geo)
+	if privSnap.EntryCity != "" {
+		t.Fatalf("expected private ResolvedIP to clear stale EntryCity, got %q", privSnap.EntryCity)
+	}
+}
+
 func isSandboxNetBlocked(err error) bool {
 	if err == nil {
 		return false

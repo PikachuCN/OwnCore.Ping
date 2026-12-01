@@ -430,6 +430,13 @@ func maskMonitorNode(n model.MonitorNode) model.MonitorNode {
 	if n.PublicIP != "" {
 		n.PublicIP = MaskIP(n.PublicIP)
 	}
+	if n.PublicIPGeo != nil {
+		cp := *n.PublicIPGeo
+		if cp.IP != "" {
+			cp.IP = MaskIP(cp.IP)
+		}
+		n.PublicIPGeo = &cp
+	}
 	if n.HostMeta != nil {
 		cp := *n.HostMeta
 		if cp.Hostname != "" {

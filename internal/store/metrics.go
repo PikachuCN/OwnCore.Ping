@@ -128,10 +128,10 @@ INSERT INTO probe_samples (
 	traceStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO traceroute_snapshots (
 	server_id, probe_node_id, ts_unix, resolved_ip,
-	entry_country, entry_country_name, entry_asn, entry_org,
+	entry_country, entry_country_name, entry_city, entry_asn, entry_org,
 	hop_count, hops_json, country_path_json, carrier_tags_json,
 	primary_carrier, is_detour, detour_reason, path_signature
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return false, false, fmt.Errorf("prepare traceroute insert: %w", err)
 	}
@@ -155,7 +155,7 @@ INSERT INTO traceroute_snapshots (
 		}
 		if _, err := traceStmt.ExecContext(ctx,
 			tr.ServerID, pNode, ts, tr.ResolvedIP,
-			tr.EntryCountry, tr.EntryCountryName, tr.EntryASN, tr.EntryOrg,
+			tr.EntryCountry, tr.EntryCountryName, tr.EntryCity, tr.EntryASN, tr.EntryOrg,
 			hopCount,
 			marshalJSONOrDefault(tr.Hops, "[]"),
 			marshalJSONOrDefault(tr.CountryPath, "[]"),
@@ -188,7 +188,7 @@ func (s *Store) InsertTracerouteSnapshot(ctx context.Context, snap model.Tracero
 func (s *Store) GetLatestTraceroute(ctx context.Context, serverID, probeNodeID string) (*model.TracerouteSnapshot, error) {
 	row := s.readDB.QueryRowContext(ctx, `
 SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
-       entry_country, entry_country_name, entry_asn, entry_org,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
        hop_count, hops_json, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
 FROM traceroute_snapshots
@@ -196,7 +196,7 @@ WHERE server_id = ? AND probe_node_id = ?
 ORDER BY ts_unix DESC, id DESC
 LIMIT 1`, serverID, probeNodeID)
 
-	snap, err := scanTracerouteSnapshot(row)
+	snap, err := scanTracerouteSnapshotWithCity(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1166,6 +1166,7 @@ func (s *Store) BuildStabilityReport(ctx context.Context, probeNodeID, rangeStr 
 			if ts.latest != nil {
 				st.EntryCountry = ts.latest.EntryCountry
 				st.EntryCountryName = ts.latest.EntryCountryName
+				st.EntryCity = ts.latest.EntryCity
 				st.EntryASN = ts.latest.EntryASN
 				st.EntryOrg = ts.latest.EntryOrg
 				st.PrimaryCarrier = ts.latest.PrimaryCarrier
@@ -1531,7 +1532,7 @@ INNER JOIN (
 func (s *Store) loadLatestTracesMap(ctx context.Context) (map[samplePairKey]model.TracerouteSnapshot, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 SELECT t.id, t.server_id, t.probe_node_id, t.ts_unix, t.resolved_ip,
-       t.entry_country, t.entry_country_name, t.entry_asn, t.entry_org,
+       t.entry_country, t.entry_country_name, t.entry_city, t.entry_asn, t.entry_org,
        t.hop_count, t.hops_json, t.country_path_json, t.carrier_tags_json,
        t.primary_carrier, t.is_detour, t.detour_reason, t.path_signature
 FROM traceroute_snapshots t
@@ -1547,7 +1548,7 @@ INNER JOIN (
 
 	res := make(map[samplePairKey]model.TracerouteSnapshot)
 	for rows.Next() {
-		snap, scanErr := scanTracerouteSnapshot(rows)
+		snap, scanErr := scanTracerouteSnapshotWithCity(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -1649,7 +1650,7 @@ type traceWindowAgg struct {
 func (s *Store) loadTraceWindowStats(ctx context.Context, probeNodeID string, fromUnix, toUnix int64) (map[string]traceWindowAgg, error) {
 	query := `
 SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
-       entry_country, entry_country_name, entry_asn, entry_org,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
        hop_count, hops_json, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
 FROM traceroute_snapshots
@@ -1670,7 +1671,7 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 	res := make(map[string]traceWindowAgg)
 	lastSig := make(map[samplePairKey]string)
 	for rows.Next() {
-		snap, scanErr := scanTracerouteSnapshot(rows)
+		snap, scanErr := scanTracerouteSnapshotWithCity(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -1847,6 +1848,7 @@ func buildAggregatedView(
 		}
 		view.EntryCountry = chosenTrace.EntryCountry
 		view.EntryCountryName = chosenTrace.EntryCountryName
+		view.EntryCity = chosenTrace.EntryCity
 		view.EntryASN = chosenTrace.EntryASN
 		view.EntryOrg = chosenTrace.EntryOrg
 		view.PrimaryCarrier = chosenTrace.PrimaryCarrier
@@ -1917,6 +1919,25 @@ func scanTracerouteSnapshot(sc rowScanner) (model.TracerouteSnapshot, error) {
 	); err != nil {
 		return model.TracerouteSnapshot{}, err
 	}
+	return finalizeScannedTraceroute(tr, hopsJSON, pathJSON, carrierJSON, isDetour), nil
+}
+
+func scanTracerouteSnapshotWithCity(sc rowScanner) (model.TracerouteSnapshot, error) {
+	var tr model.TracerouteSnapshot
+	var hopsJSON, pathJSON, carrierJSON string
+	var isDetour int
+	if err := sc.Scan(
+		&tr.ID, &tr.ServerID, &tr.ProbeNodeID, &tr.TsUnix, &tr.ResolvedIP,
+		&tr.EntryCountry, &tr.EntryCountryName, &tr.EntryCity, &tr.EntryASN, &tr.EntryOrg,
+		&tr.HopCount, &hopsJSON, &pathJSON, &carrierJSON,
+		&tr.PrimaryCarrier, &isDetour, &tr.DetourReason, &tr.PathSignature,
+	); err != nil {
+		return model.TracerouteSnapshot{}, err
+	}
+	return finalizeScannedTraceroute(tr, hopsJSON, pathJSON, carrierJSON, isDetour), nil
+}
+
+func finalizeScannedTraceroute(tr model.TracerouteSnapshot, hopsJSON, pathJSON, carrierJSON string, isDetour int) model.TracerouteSnapshot {
 	tr.IsDetour = intToBool(isDetour)
 	tr.Timestamp = unixToRFC3339(tr.TsUnix)
 	if hopsJSON != "" {
@@ -1928,7 +1949,7 @@ func scanTracerouteSnapshot(sc rowScanner) (model.TracerouteSnapshot, error) {
 	if carrierJSON != "" {
 		_ = json.Unmarshal([]byte(carrierJSON), &tr.CarrierTags)
 	}
-	return tr, nil
+	return tr
 }
 
 func scanHostMetric(sc rowScanner) (model.HostMetric, error) {

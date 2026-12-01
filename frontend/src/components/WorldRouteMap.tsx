@@ -54,6 +54,7 @@ export interface MapServerRoute {
   resolvedIp?: string
   countryCode: string
   countryName: string
+  entryCity?: string
   inferredCountry?: boolean
   reachable: boolean
   tested: boolean
@@ -1275,6 +1276,14 @@ export function WorldRouteMap({
                   activeRenderedRoute.route.countryCode,
                   activeRenderedRoute.route.countryName,
                 )}
+              {activeRenderedRoute.route.entryCity &&
+              activeRenderedRoute.route.entryCity !==
+                getCountryNameZh(
+                  activeRenderedRoute.route.countryCode,
+                  activeRenderedRoute.route.countryName,
+                )
+                ? ` · ${activeRenderedRoute.route.entryCity}`
+                : ''}
             </span>
 
             <span className="num-tabular font-semibold text-blue-600 dark:text-blue-400">
@@ -1322,7 +1331,7 @@ export function WorldRouteMap({
                 10,
                 Math.min(
                   tooltipPos.y - 12,
-                  (containerRef.current?.clientHeight ?? 360) - 165,
+                  (containerRef.current?.clientHeight ?? 360) - 188,
                 ),
               ),
             }}
@@ -1342,6 +1351,23 @@ export function WorldRouteMap({
               {maskHost(hoveredRoute.host)}
               {hoveredRoute.resolvedIp ? ` · ${maskIP(hoveredRoute.resolvedIp)}` : ''}
             </div>
+            {(() => {
+              const cnName = getCountryNameZh(
+                hoveredRoute.countryCode,
+                hoveredRoute.countryName,
+              )
+              const city = (hoveredRoute.entryCity ?? '').trim()
+              const showCity = Boolean(city) && city !== cnName && city !== `中国${cnName}`
+              return (
+                <div className="mt-1 flex items-center gap-1 text-[10.5px] text-zinc-600 dark:text-zinc-300">
+                  <span className="shrink-0 text-zinc-400 dark:text-zinc-500">地区：</span>
+                  <span className="truncate font-medium text-zinc-800 dark:text-zinc-100">
+                    {cnName}
+                    {showCity ? ` · ${city}` : ''}
+                  </span>
+                </div>
+              )
+            })()}
             <div className="mt-1.5 grid grid-cols-2 gap-1 text-[10.5px] text-zinc-600 dark:text-zinc-300">
               <div>
                 TCPing：

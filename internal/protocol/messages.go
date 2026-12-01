@@ -93,6 +93,7 @@ type Heartbeat struct {
 	SpoolPending int                     `json:"spoolPending"`
 	SpoolBytes   int64                   `json:"spoolBytes"`
 	Capabilities *model.NodeCapabilities `json:"capabilities,omitempty"`
+	PublicIP     string                  `json:"publicIp,omitempty"`
 }
 
 // ProbePolicy defines live probing cadence and limits pushed from Center to Probe nodes.

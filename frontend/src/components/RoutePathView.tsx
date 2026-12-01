@@ -229,24 +229,35 @@ export function TracerouteTable({
                           size="xs"
                         />
                       ) : hop.countryCode || hop.countryName ? (
-                        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-zinc-700 dark:text-zinc-200">
-                          <CountryBadge
-                            code={hop.countryCode}
-                            fallbackName={hop.countryName}
-                            labelMode="zh"
-                            size="xs"
-                          />
-                          {hop.city &&
-                            hop.city.trim() !==
-                              getCountryNameZh(
-                                hop.countryCode,
-                                hop.countryName,
-                              ) && (
-                              <span className="text-zinc-400 dark:text-zinc-500">
-                                · {hop.city}
-                              </span>
-                            )}
-                        </span>
+                        (() => {
+                          const countryLabel = getCountryNameZh(
+                            hop.countryCode,
+                            hop.countryName,
+                          )
+                          const cityLabel = (hop.city ?? '').trim()
+                          const showCity =
+                            Boolean(cityLabel) &&
+                            cityLabel !== countryLabel &&
+                            cityLabel !== `中国${countryLabel}`
+                          return (
+                            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-zinc-700 dark:text-zinc-200">
+                              <CountryBadge
+                                code={hop.countryCode}
+                                fallbackName={hop.countryName}
+                                labelMode="zh"
+                                size="xs"
+                              />
+                              {showCity && (
+                                <span
+                                  title={cityLabel}
+                                  className="max-w-[180px] truncate text-[11.5px] text-zinc-600 dark:text-zinc-300"
+                                >
+                                  · {cityLabel}
+                                </span>
+                              )}
+                            </span>
+                          )
+                        })()
                       ) : (
                         <CountryBadge
                           fallbackName="未识别"

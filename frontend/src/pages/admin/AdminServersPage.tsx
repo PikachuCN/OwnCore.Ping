@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   Cpu,
   Edit3,
   Plus,
@@ -25,6 +26,44 @@ import {
 } from '../../components/ui'
 import type { MonitorNode, ServerTarget } from '../../types/api'
 import { extractErrorMessage } from '../../utils/format'
+import { isPrivateIPv4OrV6 } from '../../utils/geoCoords'
+
+function isPrivateOrLoopbackHost(raw?: string): boolean {
+  if (!raw) return false
+  let host = raw.trim().toLowerCase()
+  if (!host) return false
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname.toLowerCase()
+    } catch {
+      // Keep raw host for fallback parsing below.
+    }
+  }
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']')
+    if (end > 1) host = host.slice(1, end)
+  } else if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(host)) {
+    host = host.split(':')[0]
+  } else if (/^localhost:\d+$/.test(host)) {
+    host = 'localhost'
+  }
+  host = host.split('%')[0]
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  if (host.includes(':')) {
+    if (host === '::1' || host === '::') return true
+    if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+      return true
+    }
+    if (host.startsWith('::ffff:')) {
+      return isPrivateIPv4OrV6(host.slice(7))
+    }
+    return false
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return isPrivateIPv4OrV6(host)
+  }
+  return false
+}
 
 interface AdminServersPageProps {
   onMutated: () => void
@@ -100,6 +139,19 @@ export function AdminServersPage({
     () => nodes.filter((n) => n.role === 'agent' || n.role === 'both'),
     [nodes],
   )
+  const isDraftHostPrivate = useMemo(
+    () => isPrivateOrLoopbackHost(draft.host),
+    [draft.host],
+  )
+  const selectedBoundAgent = useMemo(
+    () => agentNodes.find((a) => a.id === draft.boundAgentId) ?? null,
+    [agentNodes, draft.boundAgentId],
+  )
+  const boundAgentPublicIp = useMemo(() => {
+    const ip = selectedBoundAgent?.publicIp?.trim() ?? ''
+    if (!ip || isPrivateOrLoopbackHost(ip)) return ''
+    return ip
+  }, [selectedBoundAgent])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -313,8 +365,20 @@ export function AdminServersPage({
                         )}
                       </td>
                       <td className="px-3 py-2.5 font-mono-code">
-                        <div className="text-zinc-800 dark:text-zinc-100">
-                          {srv.host}:{srv.tcpPort}
+                        <div className="flex flex-wrap items-center gap-1.5 text-zinc-800 dark:text-zinc-100">
+                          <span>
+                            {srv.host}:{srv.tcpPort}
+                          </span>
+                          {isPrivateOrLoopbackHost(srv.host) && (
+                            <span
+                              title="当前为内网地址，建议改为外网公网 IP 或域名以准确识别路由出口归属地"
+                              className="inline-flex shrink-0 font-sans"
+                            >
+                              <Badge tone="amber" size="xs">
+                                内网地址
+                              </Badge>
+                            </span>
+                          )}
                         </div>
                         {srv.httpUrl && (
                           <div className="max-w-[220px] truncate text-[10px] text-zinc-400">
@@ -457,6 +521,26 @@ export function AdminServersPage({
             />
           </div>
 
+          {isDraftHostPrivate && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-400/25 dark:bg-amber-500/10 dark:text-amber-300">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span className="leading-snug">
+                  检测到内网地址：服务器建议使用外网公网 IP 或域名，否则路由出口将显示为内网。
+                </span>
+              </div>
+              {boundAgentPublicIp && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => setDraft({ ...draft, host: boundAgentPublicIp })}
+                >
+                  <span>改用绑定主机外网 IP ({boundAgentPublicIp})</span>
+                </Button>
+              )}
+            </div>
+          )}
+
           <FieldInput
             label="可选 HTTP/HTTPS 探测 URL"
             mono
@@ -589,6 +673,12 @@ export function AdminServersPage({
           <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
             导入的服务器默认开启 TCPing、ICMP 与周期 Traceroute，并自动下发给全部在线探针节点。
           </p>
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-400/25 dark:bg-amber-500/10 dark:text-amber-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="leading-snug">
+              建议优先填写外网公网 IP 或域名；若填写私有内网 IP，探测路由出口与归属地将仅识别为内网。
+            </span>
+          </div>
         </div>
       </ModalDialog>
     </div>

@@ -51,7 +51,51 @@ import {
   getUsageBarClass,
   getUsageTextClass,
 } from '../../utils/format'
+import { getCountryNameZh, isPrivateIPv4OrV6 } from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
+
+function isAgentPrivateIp(agent: MonitorNode): boolean {
+  if (agent.publicIpGeo?.isPrivate) return true
+  const ip = (agent.publicIp ?? '').trim().toLowerCase()
+  if (!ip) return false
+  if (ip === 'localhost' || ip === '::1' || ip === '::') return true
+  if (ip.includes(':')) {
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)) {
+      return true
+    }
+    if (ip.startsWith('::ffff:')) {
+      return isPrivateIPv4OrV6(ip.slice(7))
+    }
+    return false
+  }
+  return isPrivateIPv4OrV6(ip)
+}
+
+function formatAgentGeoParts(agent: MonitorNode): {
+  full: string
+  subRegion: string
+  carrierTag: string
+} {
+  const geo = agent.publicIpGeo
+  if (!geo || geo.isPrivate) {
+    return { full: '', subRegion: '', carrierTag: '' }
+  }
+  const country =
+    geo.countryCode || geo.countryName
+      ? getCountryNameZh(geo.countryCode, geo.countryName)
+      : ''
+  const city = (geo.city ?? '').trim()
+  const subRegion =
+    city && city !== country && city !== `中国${country}` ? city : ''
+  const parts: string[] = []
+  if (country && country !== '未识别') parts.push(country)
+  if (subRegion) parts.push(subRegion)
+  return {
+    full: parts.join(' · '),
+    subRegion,
+    carrierTag: (geo.carrierTag ?? '').trim(),
+  }
+}
 
 interface AgentsViewProps {
   agents: MonitorNode[]
@@ -140,7 +184,10 @@ export function AgentsView({
         (a.hostMeta?.hostname ?? '').toLowerCase().includes(q) ||
         (a.hostMeta?.platform ?? '').toLowerCase().includes(q) ||
         (a.regionName ?? '').toLowerCase().includes(q) ||
-        (a.publicIp ?? '').toLowerCase().includes(q)
+        (a.publicIp ?? '').toLowerCase().includes(q) ||
+        (a.publicIpGeo?.city ?? '').toLowerCase().includes(q) ||
+        (a.publicIpGeo?.countryName ?? '').toLowerCase().includes(q) ||
+        (a.publicIpGeo?.carrierTag ?? '').toLowerCase().includes(q)
       )
     })
   }, [agents, search, statusFilter])
@@ -293,6 +340,8 @@ export function AgentsView({
               const diskPct =
                 m && m.diskTotal > 0 ? (m.diskUsed / m.diskTotal) * 100 : 0
               const online = agent.status === 'online'
+              const isPrivIp = isAgentPrivateIp(agent)
+              const geoParts = formatAgentGeoParts(agent)
 
               return (
                 <SurfaceCard
@@ -317,13 +366,13 @@ export function AgentsView({
                           {agent.name}
                         </h3>
                         <CountryBadge
-                          code={agent.regionCode}
-                          fallbackName={agent.regionName}
+                          code={agent.regionCode || agent.publicIpGeo?.countryCode}
+                          fallbackName={agent.regionName || agent.publicIpGeo?.countryName}
                           labelMode="zh"
                           size="xs"
                         />
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span>
                           {agent.hostMeta?.platform || agent.capabilities.os || 'Linux'}{' '}
                           · {agent.hostMeta?.arch || agent.capabilities.arch || 'amd64'}
@@ -334,6 +383,36 @@ export function AgentsView({
                           </Badge>
                         )}
                       </div>
+                      {(agent.publicIp || geoParts.full || geoParts.carrierTag) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                          {agent.publicIp && (
+                            <span className="font-mono-code text-zinc-600 dark:text-zinc-300">
+                              {maskIP(agent.publicIp)}
+                            </span>
+                          )}
+                          {isPrivIp ? (
+                            <Badge tone="amber" size="xs">
+                              内网 IP
+                            </Badge>
+                          ) : (
+                            <>
+                              {geoParts.full && (
+                                <span
+                                  title={geoParts.full}
+                                  className="max-w-[170px] truncate text-zinc-600 dark:text-zinc-300"
+                                >
+                                  {geoParts.full}
+                                </span>
+                              )}
+                              {geoParts.carrierTag && (
+                                <Badge tone="neutral" size="xs">
+                                  {geoParts.carrierTag}
+                                </Badge>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <div className="shrink-0 text-right">
                       <Badge tone={online ? 'emerald' : 'neutral'} size="xs">
@@ -454,11 +533,11 @@ export function AgentsView({
         ) : (
           <SurfaceCard padding="none" className="overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[1060px] border-collapse text-left text-xs">
                 <thead className="bg-[#F4F4F6]/90 dark:bg-[#141418]/90">
                   <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
                     <th className="px-3 py-2">主机名称 / 系统</th>
-                    <th className="px-2 py-2">地区</th>
+                    <th className="px-2 py-2">地区 / 外网出口</th>
                     <th className="px-2 py-2">CPU</th>
                     <th className="px-2 py-2">内存 / Swap</th>
                     <th className="px-2 py-2">磁盘</th>
@@ -473,6 +552,8 @@ export function AgentsView({
                     const m = agent.latestHostMetric
                     const memPct = m && m.memTotal > 0 ? (m.memUsed / m.memTotal) * 100 : 0
                     const diskPct = m && m.diskTotal > 0 ? (m.diskUsed / m.diskTotal) * 100 : 0
+                    const isPrivIp = isAgentPrivateIp(agent)
+                    const geoParts = formatAgentGeoParts(agent)
                     return (
                       <tr
                         key={agent.id}
@@ -499,12 +580,39 @@ export function AgentsView({
                           </div>
                         </td>
                         <td className="px-2 py-2">
-                          <CountryBadge
-                            code={agent.regionCode}
-                            fallbackName={agent.regionName}
-                            labelMode="zh"
-                            size="xs"
-                          />
+                          <div className="flex flex-wrap items-center gap-1">
+                            <CountryBadge
+                              code={agent.regionCode || agent.publicIpGeo?.countryCode}
+                              fallbackName={agent.regionName || agent.publicIpGeo?.countryName}
+                              labelMode="zh"
+                              size="xs"
+                            />
+                            {!isPrivIp && geoParts.subRegion && (
+                              <span
+                                title={geoParts.full || geoParts.subRegion}
+                                className="max-w-[120px] truncate text-[11px] font-medium text-zinc-700 dark:text-zinc-300"
+                              >
+                                {geoParts.subRegion}
+                              </span>
+                            )}
+                            {!isPrivIp && geoParts.carrierTag && (
+                              <Badge tone="neutral" size="xs">
+                                {geoParts.carrierTag}
+                              </Badge>
+                            )}
+                          </div>
+                          {agent.publicIp && (
+                            <div className="mt-0.5 flex items-center gap-1.5 font-mono-code text-[10px] text-zinc-400 dark:text-zinc-500">
+                              <span>{maskIP(agent.publicIp)}</span>
+                              {isPrivIp && (
+                                <span className="font-sans">
+                                  <Badge tone="amber" size="xs">
+                                    内网 IP
+                                  </Badge>
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="num-tabular px-2 py-2 font-mono-code">
                           {m ? (
@@ -584,23 +692,47 @@ export function AgentsView({
                       {selectedAgent.name}
                     </span>
                     <CountryBadge
-                      code={selectedAgent.regionCode}
-                      fallbackName={selectedAgent.regionName}
+                      code={selectedAgent.regionCode || selectedAgent.publicIpGeo?.countryCode}
+                      fallbackName={selectedAgent.regionName || selectedAgent.publicIpGeo?.countryName}
                       labelMode="zh"
                       size="xs"
                     />
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-3 text-[11px] text-zinc-500 dark:text-zinc-400">
-                    <span>{selectedAgent.hostMeta?.platform || 'Linux'}</span>
-                    {selectedAgent.hostMeta?.cpuModel && (
-                      <span className="truncate">{selectedAgent.hostMeta.cpuModel}</span>
-                    )}
-                    {selectedAgent.publicIp && (
-                      <span className="font-mono-code">
-                        IP: {maskIP(selectedAgent.publicIp)}
-                      </span>
-                    )}
-                  </div>
+                  {(() => {
+                    const isPrivIp = isAgentPrivateIp(selectedAgent)
+                    const geoParts = formatAgentGeoParts(selectedAgent)
+                    return (
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                        <span>{selectedAgent.hostMeta?.platform || 'Linux'}</span>
+                        {selectedAgent.hostMeta?.cpuModel && (
+                          <span className="truncate">{selectedAgent.hostMeta.cpuModel}</span>
+                        )}
+                        {selectedAgent.publicIp && (
+                          <span className="font-mono-code">
+                            IP: {maskIP(selectedAgent.publicIp)}
+                          </span>
+                        )}
+                        {selectedAgent.publicIp && isPrivIp ? (
+                          <Badge tone="amber" size="xs">
+                            内网 IP
+                          </Badge>
+                        ) : (
+                          <>
+                            {geoParts.full && (
+                              <span className="text-zinc-600 dark:text-zinc-300">
+                                出口：{geoParts.full}
+                              </span>
+                            )}
+                            {geoParts.carrierTag && (
+                              <Badge tone="neutral" size="xs">
+                                {geoParts.carrierTag}
+                              </Badge>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )
+                  })()}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-2">

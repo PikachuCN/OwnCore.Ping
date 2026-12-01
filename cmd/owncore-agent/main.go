@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -33,12 +34,15 @@ import (
 var Version = version.Default
 
 const (
-	defaultSpoolDir      = "./spool"
-	defaultSpoolMaxMB    = 32
-	defaultHeartbeatSec  = 10
-	defaultProbeInterval = 15
-	defaultHostInterval  = 5
-	wsReadLimitBytes     = 8 << 20 // 8 MiB
+	defaultSpoolDir         = "./spool"
+	defaultSpoolMaxMB       = 32
+	defaultHeartbeatSec     = 10
+	defaultProbeInterval    = 15
+	defaultHostInterval     = 5
+	wsReadLimitBytes        = 8 << 20 // 8 MiB
+	startupPublicIPWait     = 2500 * time.Millisecond
+	publicIPRefreshInterval = 15 * time.Minute
+	publicIPRetryInterval   = 1 * time.Minute
 )
 
 type agentConfig struct {
@@ -47,6 +51,7 @@ type agentConfig struct {
 	Mode       string // "agent", "probe", "both"
 	SpoolDir   string
 	SpoolMaxMB int
+	PublicIP   string
 }
 
 func main() {
@@ -56,6 +61,7 @@ func main() {
 		flagMode       = flag.String("mode", envOrDefault("OWNCORE_MODE", model.RoleBoth), "Operating mode: agent, probe, or both")
 		flagSpoolDir   = flag.String("spool-dir", envOrDefault("OWNCORE_SPOOL_DIR", defaultSpoolDir), "Local disk spool directory for offline probe batches")
 		flagSpoolMaxMB = flag.Int("spool-max-mb", envIntOrDefault("OWNCORE_SPOOL_MAX_MB", defaultSpoolMaxMB), "Maximum disk spool capacity in MiB")
+		flagPublicIP   = flag.String("public-ip", envOrDefault("OWNCORE_PUBLIC_IP", ""), "Explicit public egress IP override (env: OWNCORE_PUBLIC_IP)")
 		flagVersion    = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Parse()
@@ -71,6 +77,7 @@ func main() {
 		Mode:       strings.ToLower(strings.TrimSpace(*flagMode)),
 		SpoolDir:   strings.TrimSpace(*flagSpoolDir),
 		SpoolMaxMB: *flagSpoolMaxMB,
+		PublicIP:   strings.TrimSpace(*flagPublicIP),
 	}
 
 	if err := validateConfig(&cfg); err != nil {
@@ -117,6 +124,14 @@ func validateConfig(cfg *agentConfig) error {
 	}
 	if cfg.SpoolMaxMB <= 0 {
 		cfg.SpoolMaxMB = defaultSpoolMaxMB
+	}
+	if cfg.PublicIP != "" {
+		cleanIP := strings.Trim(strings.TrimSpace(cfg.PublicIP), "[]")
+		addr, err := netip.ParseAddr(cleanIP)
+		if err != nil {
+			return fmt.Errorf("invalid --public-ip %q: %w", cfg.PublicIP, err)
+		}
+		cfg.PublicIP = addr.Unmap().String()
 	}
 	return nil
 }
@@ -192,6 +207,9 @@ type agentRunner struct {
 	syncCfg    protocol.ConfigSync
 	hasConfig  bool
 
+	publicIPMu sync.RWMutex
+	publicIP   string
+
 	connMu  sync.RWMutex
 	session *wsSession
 
@@ -238,14 +256,15 @@ func newAgentRunner(cfg agentConfig) (*agentRunner, error) {
 	}
 
 	return &agentRunner{
-		cfg:             cfg,
-		wsURL:           wsURL,
-		prober:          network.NewProber(nil),
-		collector:       coll,
-		spool:           sp,
-		caps:            caps,
-		hostMeta:        meta,
-		heartbeat:       defaultHeartbeatSec,
+		cfg:                 cfg,
+		wsURL:               wsURL,
+		prober:              network.NewProber(nil),
+		collector:           coll,
+		spool:               sp,
+		caps:                caps,
+		hostMeta:            meta,
+		heartbeat:           defaultHeartbeatSec,
+		publicIP:            cfg.PublicIP,
 		ackWaiters:          make(map[string]chan protocol.BatchAck),
 		configChangedCh:     make(chan struct{}, 1),
 		hostConfigChangedCh: make(chan struct{}, 1),
@@ -275,7 +294,21 @@ func (r *agentRunner) canReportHost() bool {
 // Run starts the WebSocket reconnect loop, probe loop, spool replay loop, and host telemetry loop,
 // blocking until ctx is canceled.
 func (r *agentRunner) Run(ctx context.Context) {
+	// Detect public egress IP with a short bounded wait before opening the first WS session
+	// so the very first Hello carries the real egress IP without blocking offline startups.
+	if r.cfg.PublicIP == "" {
+		r.refreshPublicIP(ctx, startupPublicIPWait)
+	}
+
 	var wg sync.WaitGroup
+
+	if r.cfg.PublicIP == "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.publicIPLoop(ctx)
+		}()
+	}
 
 	if r.canProbe() {
 		wg.Add(1)
@@ -366,6 +399,7 @@ func (r *agentRunner) runSingleConnection(ctx context.Context) error {
 		Role:         r.cfg.Mode,
 		Capabilities: r.currentCapabilities(),
 		HostMeta:     r.hostMeta,
+		PublicIP:     r.getPublicIP(),
 	}
 	env, err := protocol.NewEnvelope(protocol.MsgHello, "", helloPayload)
 	if err != nil {
@@ -489,6 +523,7 @@ func (r *agentRunner) heartbeatLoop(ctx context.Context, sess *wsSession) {
 			SpoolPending: caps.SpoolPending,
 			SpoolBytes:   caps.SpoolBytes,
 			Capabilities: &caps,
+			PublicIP:     r.getPublicIP(),
 		}
 		env, err := protocol.NewEnvelope(protocol.MsgHeartbeat, "", hb)
 		if err != nil {
@@ -882,6 +917,57 @@ func (r *agentRunner) getHeartbeatSec() int {
 		return defaultHeartbeatSec
 	}
 	return r.heartbeat
+}
+
+func (r *agentRunner) getPublicIP() string {
+	if r.cfg.PublicIP != "" {
+		return r.cfg.PublicIP
+	}
+	r.publicIPMu.RLock()
+	defer r.publicIPMu.RUnlock()
+	return r.publicIP
+}
+
+func (r *agentRunner) refreshPublicIP(ctx context.Context, timeout time.Duration) {
+	if r.cfg.PublicIP != "" || ctx.Err() != nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	detCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ip, err := network.DetectPublicIP(detCtx)
+	if err != nil || !network.IsPublicIP(ip) {
+		return
+	}
+
+	r.publicIPMu.Lock()
+	prev := r.publicIP
+	r.publicIP = ip
+	r.publicIPMu.Unlock()
+
+	if ip != prev {
+		log.Printf("detected public egress IP: %s", ip)
+	}
+}
+
+func (r *agentRunner) publicIPLoop(ctx context.Context) {
+	for {
+		waitDur := publicIPRefreshInterval
+		if r.getPublicIP() == "" {
+			waitDur = publicIPRetryInterval
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			r.refreshPublicIP(ctx, 5*time.Second)
+		}
+	}
 }
 
 func (r *agentRunner) setSession(sess *wsSession) {

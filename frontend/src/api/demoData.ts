@@ -128,8 +128,14 @@ export const DEMO_GEO_STATUS: GeoDBStatus = {
   asnPath: './data/geo/GeoLite2-ASN.mmdb',
   asnSize: 8_912_400,
   asnUpdatedAt: ISO_NOW,
+  qqwryLoaded: true,
+  qqwryPath: './data/geo/qqwry.dat',
+  qqwrySize: 10_240_000,
+  qqwryUpdatedAt: ISO_NOW,
+  qqwryVersion: '2026年11月30日IP数据',
+  qqwryRecordCount: 562_410,
   usingFallback: false,
-  message: '离线 GeoIP2 与 ASN 数据库完整就绪',
+  message: '离线 Country、ASN 与纯真国内 IP 库均已加载',
 }
 
 export const DEMO_SETTINGS: SystemSettings = {
@@ -171,6 +177,7 @@ export const DEMO_DB_STATS: DBStats = {
 }
 
 const agentHistHK = makeHostHistory('node-hk-edge', 24.6, 8, 0.48, 120, 0.36, 18.4, 26.2)
+const agentHistSZ = makeHostHistory('node-cn-sz', 31.4, 16, 0.54, 200, 0.42, 42.6, 38.9)
 const agentHistJP = makeHostHistory('node-jp-tyo', 41.2, 16, 0.62, 240, 0.51, 32.1, 41.8)
 const agentHistUS = makeHostHistory('node-us-lax', 68.4, 32, 0.74, 500, 0.64, 54.0, 48.3)
 const agentHistDE = makeHostHistory('node-de-fra', 16.8, 8, 0.34, 160, 0.28, 9.6, 11.4)
@@ -181,10 +188,20 @@ export const DEMO_NODES: MonitorNode[] = [
     name: '上海主控探测点',
     role: 'center',
     regionCode: 'CN',
-    regionName: '上海电信',
+    regionName: '上海市',
     latitude: 31.23,
     longitude: 121.47,
     publicIp: '101.88.24.19',
+    publicIpGeo: {
+      ip: '101.88.24.19',
+      countryCode: 'CN',
+      countryName: '中国',
+      city: '上海市',
+      asn: 4134,
+      org: '中国电信',
+      carrierTag: '电信 163',
+      isPrivate: false,
+    },
     status: 'online',
     version: 'v1.0.0',
     capabilities: {
@@ -211,6 +228,16 @@ export const DEMO_NODES: MonitorNode[] = [
     latitude: 22.32,
     longitude: 114.17,
     publicIp: '45.134.88.12',
+    publicIpGeo: {
+      ip: '45.134.88.12',
+      countryCode: 'HK',
+      countryName: '香港',
+      city: '香港',
+      asn: 137409,
+      org: 'OwnCore HK BGP',
+      carrierTag: 'PCCW',
+      isPrivate: false,
+    },
     status: 'online',
     version: 'v1.0.0',
     capabilities: {
@@ -242,6 +269,55 @@ export const DEMO_NODES: MonitorNode[] = [
     lastSeenUnix: NOW_SEC - 2,
   },
   {
+    id: 'node-cn-sz',
+    name: '深圳华南 BGP 主机',
+    role: 'agent',
+    regionCode: 'CN',
+    regionName: '广东省深圳市',
+    latitude: 22.54,
+    longitude: 114.06,
+    publicIp: '119.147.15.88',
+    publicIpGeo: {
+      ip: '119.147.15.88',
+      countryCode: 'CN',
+      countryName: '中国',
+      city: '广东省深圳市',
+      asn: 4134,
+      org: '中国电信',
+      carrierTag: '电信 163',
+      isPrivate: false,
+    },
+    status: 'online',
+    version: 'v1.0.0',
+    capabilities: {
+      icmpMode: 'none',
+      traceMode: 'none',
+      canIcmp: false,
+      canTrace: false,
+      canHttp: false,
+      canHostMetrics: true,
+      os: 'linux',
+      arch: 'amd64',
+      spoolPending: 0,
+      spoolBytes: 0,
+    },
+    hostMeta: {
+      hostname: 'sz-ct-edge-01.owncore.net',
+      os: 'linux',
+      platform: 'Ubuntu 24.04 LTS',
+      kernelVersion: '6.8.0-49-generic',
+      arch: 'x86_64',
+      cpuModel: 'Intel Xeon Gold 6338 8 vCPU',
+      cpuCores: 8,
+      cpuThreads: 8,
+      memTotal: 16 * 1024 ** 3,
+      diskTotal: 200 * 1024 ** 3,
+    },
+    latestHostMetric: agentHistSZ[agentHistSZ.length - 1],
+    lastSeenAt: ISO_NOW,
+    lastSeenUnix: NOW_SEC - 2,
+  },
+  {
     id: 'node-jp-tyo',
     name: '东京 IIJ 节点',
     role: 'both',
@@ -250,6 +326,16 @@ export const DEMO_NODES: MonitorNode[] = [
     latitude: 35.69,
     longitude: 139.69,
     publicIp: '103.79.142.31',
+    publicIpGeo: {
+      ip: '103.79.142.31',
+      countryCode: 'JP',
+      countryName: '日本',
+      city: '东京',
+      asn: 2497,
+      org: 'Internet Initiative Japan',
+      carrierTag: 'IIJ',
+      isPrivate: false,
+    },
     status: 'online',
     version: 'v1.0.0',
     capabilities: {
@@ -289,6 +375,16 @@ export const DEMO_NODES: MonitorNode[] = [
     latitude: 34.05,
     longitude: -118.24,
     publicIp: '38.147.162.88',
+    publicIpGeo: {
+      ip: '38.147.162.88',
+      countryCode: 'US',
+      countryName: '美国',
+      city: 'Los Angeles',
+      asn: 25820,
+      org: 'IT7 Networks',
+      carrierTag: 'CN2 GIA',
+      isPrivate: false,
+    },
     status: 'online',
     version: 'v1.0.0',
     capabilities: {
@@ -328,6 +424,16 @@ export const DEMO_NODES: MonitorNode[] = [
     latitude: 50.11,
     longitude: 8.68,
     publicIp: '185.214.68.42',
+    publicIpGeo: {
+      ip: '185.214.68.42',
+      countryCode: 'DE',
+      countryName: '德国',
+      city: 'Frankfurt',
+      asn: 24940,
+      org: 'Hetzner Online',
+      carrierTag: '联通 9929',
+      isPrivate: false,
+    },
     status: 'online',
     version: 'v1.0.0',
     capabilities: {
@@ -360,33 +466,48 @@ export const DEMO_NODES: MonitorNode[] = [
   },
 ]
 
+const SAMPLE_HOPS_CN_SZ: RouteHop[] = [
+  { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 0.8, isPrivate: true },
+  { ttl: 2, ip: '101.88.0.1', timeout: false, rttMs: 3.9, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 4134, org: '中国电信', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 3, ip: '202.97.33.102', timeout: false, rttMs: 11.4, countryCode: 'CN', countryName: '中国', city: '浙江省杭州市', asn: 4134, org: '中国电信骨干网', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 4, ip: '202.97.94.66', timeout: false, rttMs: 21.6, countryCode: 'CN', countryName: '中国', city: '广东省广州市', asn: 4134, org: '中国电信骨干网', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 5, ip: '119.147.15.88', timeout: false, rttMs: 24.8, countryCode: 'CN', countryName: '中国', city: '广东省深圳市', asn: 4134, org: '中国电信', carrierTag: '电信 163', isPrivate: false },
+]
+
+const SAMPLE_HOPS_CN_HZ: RouteHop[] = [
+  { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 0.7, isPrivate: true },
+  { ttl: 2, ip: '101.88.0.1', timeout: false, rttMs: 3.8, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 4134, org: '中国电信', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 3, ip: '202.97.50.18', timeout: false, rttMs: 7.4, countryCode: 'CN', countryName: '中国', city: '浙江省杭州市', asn: 4134, org: '中国电信骨干网', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 4, ip: '47.96.112.45', timeout: false, rttMs: 9.2, countryCode: 'CN', countryName: '中国', city: '浙江省杭州市', asn: 37963, org: '阿里云 BGP', carrierTag: '电信 163', isPrivate: false },
+]
+
 const SAMPLE_HOPS_HK: RouteHop[] = [
   { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 0.9, isPrivate: true },
-  { ttl: 2, ip: '101.88.0.1', timeout: false, rttMs: 4.2, countryCode: 'CN', countryName: '中国', city: '上海', asn: 4134, org: 'China Telecom', carrierTag: '电信 163', isPrivate: false },
-  { ttl: 3, ip: '59.43.138.12', timeout: false, rttMs: 8.6, countryCode: 'CN', countryName: '中国', city: '上海', asn: 4809, org: 'China Telecom Next Generation Carrier Network', carrierTag: 'CN2 GIA', isPrivate: false },
-  { ttl: 4, ip: '59.43.246.182', timeout: false, rttMs: 28.4, countryCode: 'CN', countryName: '中国', city: '广州', asn: 4809, org: 'China Telecom CN2', carrierTag: 'CN2 GIA', isPrivate: false },
+  { ttl: 2, ip: '101.88.0.1', timeout: false, rttMs: 4.2, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 4134, org: 'China Telecom', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 3, ip: '59.43.138.12', timeout: false, rttMs: 8.6, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 4809, org: 'China Telecom Next Generation Carrier Network', carrierTag: 'CN2 GIA', isPrivate: false },
+  { ttl: 4, ip: '59.43.246.182', timeout: false, rttMs: 28.4, countryCode: 'CN', countryName: '中国', city: '广东省广州市', asn: 4809, org: 'China Telecom CN2', carrierTag: 'CN2 GIA', isPrivate: false },
   { ttl: 5, ip: '203.22.178.9', timeout: false, rttMs: 32.1, countryCode: 'HK', countryName: '香港', city: '香港', asn: 4809, org: 'China Telecom Global HK', carrierTag: 'CN2 GIA', isPrivate: false },
   { ttl: 6, ip: '45.134.88.12', timeout: false, rttMs: 33.4, countryCode: 'HK', countryName: '香港', city: '香港', asn: 137409, org: 'OwnCore HK BGP', carrierTag: 'PCCW', isPrivate: false },
 ]
 
 const SAMPLE_HOPS_JP: RouteHop[] = [
   { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 0.8, isPrivate: true },
-  { ttl: 2, ip: '101.88.0.1', timeout: false, rttMs: 4.1, countryCode: 'CN', countryName: '中国', city: '上海', asn: 4134, org: 'China Telecom', carrierTag: '电信 163', isPrivate: false },
-  { ttl: 3, ip: '218.105.2.98', timeout: false, rttMs: 11.4, countryCode: 'CN', countryName: '中国', city: '上海', asn: 9929, org: 'China Unicom Industrial Internet', carrierTag: '联通 9929', isPrivate: false },
+  { ttl: 2, ip: '101.88.0.1', timeout: false, rttMs: 4.1, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 4134, org: 'China Telecom', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 3, ip: '218.105.2.98', timeout: false, rttMs: 11.4, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 9929, org: 'China Unicom Industrial Internet', carrierTag: '联通 9929', isPrivate: false },
   { ttl: 4, ip: '210.173.176.22', timeout: false, rttMs: 46.8, countryCode: 'JP', countryName: '日本', city: '东京', asn: 2497, org: 'Internet Initiative Japan', carrierTag: 'IIJ', isPrivate: false },
   { ttl: 5, ip: '103.79.142.31', timeout: false, rttMs: 49.2, countryCode: 'JP', countryName: '日本', city: '东京', asn: 2497, org: 'IIJ Tokyo DC', carrierTag: 'IIJ', isPrivate: false },
 ]
 
 const SAMPLE_HOPS_US: RouteHop[] = [
   { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 1.0, isPrivate: true },
-  { ttl: 2, ip: '59.43.80.34', timeout: false, rttMs: 6.4, countryCode: 'CN', countryName: '中国', city: '上海', asn: 4809, org: 'China Telecom CN2', carrierTag: 'CN2 GIA', isPrivate: false },
+  { ttl: 2, ip: '59.43.80.34', timeout: false, rttMs: 6.4, countryCode: 'CN', countryName: '中国', city: '上海市', asn: 4809, org: 'China Telecom CN2', carrierTag: 'CN2 GIA', isPrivate: false },
   { ttl: 3, ip: '59.43.247.14', timeout: false, rttMs: 132.5, countryCode: 'US', countryName: '美国', city: 'Los Angeles', asn: 4809, org: 'China Telecom Americas', carrierTag: 'CN2 GIA', isPrivate: false },
   { ttl: 4, ip: '38.147.162.88', timeout: false, rttMs: 138.4, countryCode: 'US', countryName: '美国', city: 'Los Angeles', asn: 25820, org: 'IT7 Networks', carrierTag: 'CN2 GIA', isPrivate: false },
 ]
 
 const SAMPLE_HOPS_SG_DETOUR: RouteHop[] = [
   { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 1.1, isPrivate: true },
-  { ttl: 2, ip: '202.97.53.14', timeout: false, rttMs: 16.5, countryCode: 'CN', countryName: '中国', city: '广州', asn: 4134, org: 'ChinaNet Backbone', carrierTag: '电信 163', isPrivate: false },
+  { ttl: 2, ip: '202.97.53.14', timeout: false, rttMs: 16.5, countryCode: 'CN', countryName: '中国', city: '广东省广州市', asn: 4134, org: 'ChinaNet Backbone', carrierTag: '电信 163', isPrivate: false },
   { ttl: 3, ip: '202.97.90.122', timeout: false, rttMs: 148.2, countryCode: 'US', countryName: '美国', city: 'San Jose', asn: 4134, org: 'China Telecom US POP', carrierTag: '电信 163', isPrivate: false },
   { ttl: 4, ip: '129.250.3.71', timeout: false, rttMs: 214.0, countryCode: 'JP', countryName: '日本', city: '东京', asn: 2914, org: 'NTT America', carrierTag: 'NTT', isPrivate: false },
   { ttl: 5, ip: '103.112.44.91', timeout: false, rttMs: 268.5, countryCode: 'SG', countryName: '新加坡', city: '新加坡', asn: 2914, org: 'NTT Singapore', carrierTag: 'NTT', isPrivate: false },
@@ -394,12 +515,45 @@ const SAMPLE_HOPS_SG_DETOUR: RouteHop[] = [
 
 const SAMPLE_HOPS_DE: RouteHop[] = [
   { ttl: 1, ip: '192.168.1.1', timeout: false, rttMs: 0.9, isPrivate: true },
-  { ttl: 2, ip: '218.105.2.15', timeout: false, rttMs: 12.1, countryCode: 'CN', countryName: '中国', city: '北京', asn: 9929, org: 'China Unicom 9929', carrierTag: '联通 9929', isPrivate: false },
+  { ttl: 2, ip: '218.105.2.15', timeout: false, rttMs: 12.1, countryCode: 'CN', countryName: '中国', city: '北京市', asn: 9929, org: 'China Unicom 9929', carrierTag: '联通 9929', isPrivate: false },
   { ttl: 3, ip: '80.81.192.210', timeout: false, rttMs: 146.3, countryCode: 'DE', countryName: '德国', city: 'Frankfurt', asn: 6695, org: 'DE-CIX Frankfurt', carrierTag: '联通 9929', isPrivate: false },
   { ttl: 4, ip: '185.214.68.42', timeout: false, rttMs: 151.8, countryCode: 'DE', countryName: '德国', city: 'Frankfurt', asn: 24940, org: 'Hetzner Online', carrierTag: '联通 9929', isPrivate: false },
 ]
 
 const DEMO_SERVER_TARGETS: ServerTarget[] = [
+  {
+    id: 'srv-cn-sz',
+    name: '深圳华南电信入口',
+    groupName: '国内骨干',
+    host: 'sz-ct.owncore.net',
+    tcpPort: 443,
+    httpUrl: 'https://sz-ct.owncore.net/health',
+    enableTcp: true,
+    enableIcmp: true,
+    enableTrace: true,
+    enableHttp: true,
+    probeNodeIds: [],
+    boundAgentId: 'node-cn-sz',
+    enabled: true,
+    sortOrder: 1,
+    tags: ['国内', '华南', '电信'],
+  },
+  {
+    id: 'srv-cn-hz',
+    name: '杭州阿里云 BGP 节点',
+    groupName: '国内骨干',
+    host: 'hz-bgp.owncore.net',
+    tcpPort: 443,
+    httpUrl: 'https://hz-bgp.owncore.net/health',
+    enableTcp: true,
+    enableIcmp: true,
+    enableTrace: true,
+    enableHttp: true,
+    probeNodeIds: [],
+    enabled: true,
+    sortOrder: 2,
+    tags: ['国内', '华东', 'BGP'],
+  },
   {
     id: 'srv-hk-gia',
     name: '香港核心网关 GIA',
@@ -414,7 +568,7 @@ const DEMO_SERVER_TARGETS: ServerTarget[] = [
     probeNodeIds: [],
     boundAgentId: 'node-hk-edge',
     enabled: true,
-    sortOrder: 1,
+    sortOrder: 3,
     tags: ['核心', 'CN2 GIA'],
   },
   {
@@ -431,7 +585,7 @@ const DEMO_SERVER_TARGETS: ServerTarget[] = [
     probeNodeIds: [],
     boundAgentId: 'node-jp-tyo',
     enabled: true,
-    sortOrder: 2,
+    sortOrder: 4,
     tags: ['亚太', 'IIJ'],
   },
   {
@@ -448,7 +602,7 @@ const DEMO_SERVER_TARGETS: ServerTarget[] = [
     probeNodeIds: [],
     boundAgentId: 'node-us-lax',
     enabled: true,
-    sortOrder: 3,
+    sortOrder: 5,
     tags: ['北美', 'CN2 GIA'],
   },
   {
@@ -464,7 +618,7 @@ const DEMO_SERVER_TARGETS: ServerTarget[] = [
     probeNodeIds: [],
     boundAgentId: 'node-de-fra',
     enabled: true,
-    sortOrder: 4,
+    sortOrder: 6,
     tags: ['欧洲', '9929'],
   },
   {
@@ -480,7 +634,7 @@ const DEMO_SERVER_TARGETS: ServerTarget[] = [
     enableHttp: true,
     probeNodeIds: [],
     enabled: true,
-    sortOrder: 5,
+    sortOrder: 7,
     tags: ['亚太', 'NTT'],
   },
   {
@@ -495,16 +649,25 @@ const DEMO_SERVER_TARGETS: ServerTarget[] = [
     enableHttp: false,
     probeNodeIds: [],
     enabled: true,
-    sortOrder: 6,
+    sortOrder: 8,
     tags: ['欧洲', 'CMI'],
   },
 ]
+
+function findDemoNode(id: string): MonitorNode | undefined {
+  return DEMO_NODES.find((n) => n.id === id)
+}
+
+function findDemoTarget(id: string): ServerTarget {
+  return DEMO_SERVER_TARGETS.find((s) => s.id === id) ?? DEMO_SERVER_TARGETS[0]
+}
 
 function makePerProbe(
   serverId: string,
   resolvedIp: string,
   entryCountry: string,
   entryCountryName: string,
+  entryCity: string | undefined,
   entryAsn: number,
   entryOrg: string,
   baseByProbe: Record<string, { ms: number; jitter: number; loss: number; carrier: string; path: string[]; hops: RouteHop[]; detour?: boolean; detourReason?: string; httpMs?: number }>,
@@ -555,6 +718,7 @@ function makePerProbe(
         resolvedIp,
         entryCountry,
         entryCountryName,
+        entryCity,
         entryAsn,
         entryOrg,
         hopCount: cfg.hops.length,
@@ -572,11 +736,117 @@ function makePerProbe(
 
 const DEMO_AGG_SERVERS: AggregatedServerView[] = [
   {
-    server: DEMO_SERVER_TARGETS[0],
+    server: findDemoTarget('srv-cn-hz'),
+    probeNodeId: 'all',
+    resolvedIp: '47.96.112.45',
+    entryCountry: 'CN',
+    entryCountryName: '中国',
+    entryCity: '浙江省杭州市',
+    entryAsn: 37963,
+    entryOrg: '阿里云 BGP',
+    primaryCarrier: '电信 163',
+    carrierTags: ['电信 163'],
+    countryPath: ['CN'],
+    hopCount: 4,
+    isDetour: false,
+    reachable: true,
+    onlineProbes: 4,
+    totalProbes: 4,
+    dnsLatencyMs: 2.1,
+    tcpMinMs: 8.6,
+    tcpAvgMs: 9.2,
+    tcpMaxMs: 10.4,
+    tcpJitterMs: 0.6,
+    tcpFailPct: 0,
+    icmpMinMs: 8.2,
+    icmpAvgMs: 8.9,
+    icmpMaxMs: 9.8,
+    icmpJitterMs: 0.5,
+    icmpLossPct: 0,
+    httpStatus: 200,
+    httpMs: 22.6,
+    effectiveMs: 9.2,
+    effectiveJitterMs: 0.6,
+    effectiveLossPct: 0,
+    uptimePct24h: 99.99,
+    stabilityScore: 99.1,
+    stabilityGrade: 'excellent',
+    rank: 1,
+    bestProbeNodeId: 'center',
+    bestProbeName: '上海主控探测点',
+    bestOriginCountry: 'CN',
+    bestOriginLat: 31.23,
+    bestOriginLng: 121.47,
+    latestTestedAt: ISO_NOW,
+    latestTestedUnix: NOW_SEC - 2,
+    sparkline: [9, 9.4, 9.1, 9.3, 9.0, 8.9, 9.2, 9.5, 9.1, 9.2, 9.0, 9.3, 9.2, 9.1, 9.2, 9.2],
+    perProbe: makePerProbe('srv-cn-hz', '47.96.112.45', 'CN', '中国', '浙江省杭州市', 37963, '阿里云 BGP', {
+      center: { ms: 9.2, jitter: 0.6, loss: 0, carrier: '电信 163', path: ['CN'], hops: SAMPLE_HOPS_CN_HZ, httpMs: 22.6 },
+      'node-hk-edge': { ms: 34.8, jitter: 1.4, loss: 0, carrier: 'CN2 GIA', path: ['HK', 'CN'], hops: SAMPLE_HOPS_CN_HZ, httpMs: 68.2 },
+      'node-jp-tyo': { ms: 56.4, jitter: 2.0, loss: 0, carrier: 'IIJ', path: ['JP', 'CN'], hops: SAMPLE_HOPS_CN_HZ, httpMs: 112.4 },
+      'node-de-fra': { ms: 164.2, jitter: 3.4, loss: 0, carrier: '联通 9929', path: ['DE', 'CN'], hops: SAMPLE_HOPS_CN_HZ, httpMs: 248.0 },
+    }),
+  },
+  {
+    server: findDemoTarget('srv-cn-sz'),
+    probeNodeId: 'all',
+    resolvedIp: '119.147.15.88',
+    entryCountry: 'CN',
+    entryCountryName: '中国',
+    entryCity: '广东省深圳市',
+    entryAsn: 4134,
+    entryOrg: '中国电信',
+    primaryCarrier: '电信 163',
+    carrierTags: ['电信 163'],
+    countryPath: ['CN'],
+    hopCount: 5,
+    isDetour: false,
+    reachable: true,
+    onlineProbes: 4,
+    totalProbes: 4,
+    dnsLatencyMs: 2.6,
+    tcpMinMs: 23.4,
+    tcpAvgMs: 24.8,
+    tcpMaxMs: 26.9,
+    tcpJitterMs: 1.0,
+    tcpFailPct: 0,
+    icmpMinMs: 22.9,
+    icmpAvgMs: 24.1,
+    icmpMaxMs: 26.2,
+    icmpJitterMs: 0.8,
+    icmpLossPct: 0,
+    httpStatus: 200,
+    httpMs: 49.5,
+    effectiveMs: 24.8,
+    effectiveJitterMs: 1.0,
+    effectiveLossPct: 0,
+    uptimePct24h: 99.96,
+    stabilityScore: 98.7,
+    stabilityGrade: 'excellent',
+    rank: 2,
+    bestProbeNodeId: 'node-hk-edge',
+    bestProbeName: '香港 BGP 探测节点',
+    bestOriginCountry: 'HK',
+    bestOriginLat: 22.32,
+    bestOriginLng: 114.17,
+    latestTestedAt: ISO_NOW,
+    latestTestedUnix: NOW_SEC - 2,
+    sparkline: [24, 25, 24.5, 25.2, 24.8, 24.4, 25.1, 24.6, 24.9, 25.0, 24.7, 24.8, 24.6, 25.1, 24.7, 24.8],
+    boundAgent: findDemoNode('node-cn-sz'),
+    perProbe: makePerProbe('srv-cn-sz', '119.147.15.88', 'CN', '中国', '广东省深圳市', 4134, '中国电信', {
+      center: { ms: 24.8, jitter: 1.0, loss: 0, carrier: '电信 163', path: ['CN'], hops: SAMPLE_HOPS_CN_SZ, httpMs: 49.5 },
+      'node-hk-edge': { ms: 7.4, jitter: 0.5, loss: 0, carrier: '电信 163', path: ['HK', 'CN'], hops: SAMPLE_HOPS_CN_SZ.slice(-3), httpMs: 19.2 },
+      'node-jp-tyo': { ms: 61.2, jitter: 2.1, loss: 0, carrier: 'IIJ', path: ['JP', 'CN'], hops: SAMPLE_HOPS_CN_SZ, httpMs: 118.0 },
+      'node-de-fra': { ms: 171.6, jitter: 3.6, loss: 0, carrier: '联通 9929', path: ['DE', 'CN'], hops: SAMPLE_HOPS_CN_SZ, httpMs: 262.4 },
+    }),
+  },
+  {
+    server: findDemoTarget('srv-hk-gia'),
     probeNodeId: 'all',
     resolvedIp: '45.134.88.12',
     entryCountry: 'HK',
     entryCountryName: '香港',
+    entryCity: '香港',
     entryAsn: 137409,
     entryOrg: 'OwnCore HK BGP',
     primaryCarrier: 'CN2 GIA',
@@ -606,7 +876,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     uptimePct24h: 99.98,
     stabilityScore: 98.4,
     stabilityGrade: 'excellent',
-    rank: 1,
+    rank: 3,
     bestProbeNodeId: 'center',
     bestProbeName: '上海主控探测点',
     bestOriginCountry: 'CN',
@@ -615,8 +885,8 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     latestTestedAt: ISO_NOW,
     latestTestedUnix: NOW_SEC - 3,
     sparkline: [32, 34, 33, 33, 35, 32, 34, 33, 32, 34, 33, 33, 34, 33, 32, 33],
-    boundAgent: DEMO_NODES[1],
-    perProbe: makePerProbe('srv-hk-gia', '45.134.88.12', 'HK', '香港', 137409, 'OwnCore HK BGP', {
+    boundAgent: findDemoNode('node-hk-edge'),
+    perProbe: makePerProbe('srv-hk-gia', '45.134.88.12', 'HK', '香港', '香港', 137409, 'OwnCore HK BGP', {
       center: { ms: 33.4, jitter: 1.2, loss: 0, carrier: 'CN2 GIA', path: ['CN', 'HK'], hops: SAMPLE_HOPS_HK, httpMs: 68.4 },
       'node-hk-edge': { ms: 2.1, jitter: 0.3, loss: 0, carrier: 'PCCW', path: ['HK'], hops: SAMPLE_HOPS_HK.slice(-2), httpMs: 14.2 },
       'node-jp-tyo': { ms: 48.6, jitter: 1.8, loss: 0, carrier: 'NTT', path: ['JP', 'HK'], hops: SAMPLE_HOPS_HK, httpMs: 92.1 },
@@ -624,11 +894,12 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     }),
   },
   {
-    server: DEMO_SERVER_TARGETS[1],
+    server: findDemoTarget('srv-jp-tyo'),
     probeNodeId: 'all',
     resolvedIp: '103.79.142.31',
     entryCountry: 'JP',
     entryCountryName: '日本',
+    entryCity: '东京',
     entryAsn: 2497,
     entryOrg: 'Internet Initiative Japan',
     primaryCarrier: '联通 9929',
@@ -658,7 +929,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     uptimePct24h: 99.92,
     stabilityScore: 95.8,
     stabilityGrade: 'excellent',
-    rank: 2,
+    rank: 4,
     bestProbeNodeId: 'center',
     bestProbeName: '上海主控探测点',
     bestOriginCountry: 'CN',
@@ -667,8 +938,8 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     latestTestedAt: ISO_NOW,
     latestTestedUnix: NOW_SEC - 4,
     sparkline: [48, 50, 49, 51, 49, 48, 52, 49, 48, 49, 50, 48, 49, 50, 49, 49],
-    boundAgent: DEMO_NODES[2],
-    perProbe: makePerProbe('srv-jp-tyo', '103.79.142.31', 'JP', '日本', 2497, 'Internet Initiative Japan', {
+    boundAgent: findDemoNode('node-jp-tyo'),
+    perProbe: makePerProbe('srv-jp-tyo', '103.79.142.31', 'JP', '日本', '东京', 2497, 'Internet Initiative Japan', {
       center: { ms: 49.2, jitter: 1.8, loss: 0, carrier: '联通 9929', path: ['CN', 'JP'], hops: SAMPLE_HOPS_JP, httpMs: 94.2 },
       'node-hk-edge': { ms: 46.1, jitter: 1.5, loss: 0, carrier: 'IIJ', path: ['HK', 'JP'], hops: SAMPLE_HOPS_JP, httpMs: 88.5 },
       'node-jp-tyo': { ms: 1.8, jitter: 0.2, loss: 0, carrier: 'IIJ', path: ['JP'], hops: SAMPLE_HOPS_JP.slice(-2), httpMs: 12.1 },
@@ -676,11 +947,12 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     }),
   },
   {
-    server: DEMO_SERVER_TARGETS[2],
+    server: findDemoTarget('srv-us-lax'),
     probeNodeId: 'all',
     resolvedIp: '38.147.162.88',
     entryCountry: 'US',
     entryCountryName: '美国',
+    entryCity: 'Los Angeles',
     entryAsn: 25820,
     entryOrg: 'IT7 Networks Inc.',
     primaryCarrier: 'CN2 GIA',
@@ -710,7 +982,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     uptimePct24h: 99.85,
     stabilityScore: 92.6,
     stabilityGrade: 'excellent',
-    rank: 3,
+    rank: 5,
     bestProbeNodeId: 'node-jp-tyo',
     bestProbeName: '东京 IIJ 节点',
     bestOriginCountry: 'JP',
@@ -719,8 +991,8 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     latestTestedAt: ISO_NOW,
     latestTestedUnix: NOW_SEC - 5,
     sparkline: [137, 139, 138, 140, 136, 138, 141, 139, 138, 137, 139, 138, 140, 138, 137, 138],
-    boundAgent: DEMO_NODES[3],
-    perProbe: makePerProbe('srv-us-lax', '38.147.162.88', 'US', '美国', 25820, 'IT7 Networks Inc.', {
+    boundAgent: findDemoNode('node-us-lax'),
+    perProbe: makePerProbe('srv-us-lax', '38.147.162.88', 'US', '美国', 'Los Angeles', 25820, 'IT7 Networks Inc.', {
       center: { ms: 138.4, jitter: 2.6, loss: 0, carrier: 'CN2 GIA', path: ['CN', 'US'], hops: SAMPLE_HOPS_US, httpMs: 248.6 },
       'node-hk-edge': { ms: 149.2, jitter: 3.0, loss: 0, carrier: 'PCCW', path: ['HK', 'US'], hops: SAMPLE_HOPS_US, httpMs: 265.0 },
       'node-jp-tyo': { ms: 102.5, jitter: 1.9, loss: 0, carrier: 'NTT', path: ['JP', 'US'], hops: SAMPLE_HOPS_US, httpMs: 184.2 },
@@ -728,11 +1000,12 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     }),
   },
   {
-    server: DEMO_SERVER_TARGETS[3],
+    server: findDemoTarget('srv-de-fra'),
     probeNodeId: 'all',
     resolvedIp: '185.214.68.42',
     entryCountry: 'DE',
     entryCountryName: '德国',
+    entryCity: 'Frankfurt',
     entryAsn: 24940,
     entryOrg: 'Hetzner Online GmbH',
     primaryCarrier: '联通 9929',
@@ -760,7 +1033,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     uptimePct24h: 99.64,
     stabilityScore: 89.2,
     stabilityGrade: 'good',
-    rank: 4,
+    rank: 6,
     bestProbeNodeId: 'node-de-fra',
     bestProbeName: '法兰克福探针节点',
     bestOriginCountry: 'DE',
@@ -769,8 +1042,8 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     latestTestedAt: ISO_NOW,
     latestTestedUnix: NOW_SEC - 6,
     sparkline: [150, 152, 151, 154, 152, 149, 153, 151, 150, 152, 155, 152, 151, 150, 152, 152],
-    boundAgent: DEMO_NODES[4],
-    perProbe: makePerProbe('srv-de-fra', '185.214.68.42', 'DE', '德国', 24940, 'Hetzner Online GmbH', {
+    boundAgent: findDemoNode('node-de-fra'),
+    perProbe: makePerProbe('srv-de-fra', '185.214.68.42', 'DE', '德国', 'Frankfurt', 24940, 'Hetzner Online GmbH', {
       center: { ms: 151.8, jitter: 3.1, loss: 0, carrier: '联通 9929', path: ['CN', 'DE'], hops: SAMPLE_HOPS_DE },
       'node-hk-edge': { ms: 168.4, jitter: 3.8, loss: 0, carrier: 'CMI', path: ['HK', 'SG', 'DE'], hops: SAMPLE_HOPS_DE },
       'node-jp-tyo': { ms: 218.2, jitter: 4.5, loss: 0.4, carrier: 'IIJ', path: ['JP', 'DE'], hops: SAMPLE_HOPS_DE },
@@ -778,11 +1051,12 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     }),
   },
   {
-    server: DEMO_SERVER_TARGETS[5],
+    server: findDemoTarget('srv-gb-lon'),
     probeNodeId: 'all',
     resolvedIp: '194.36.110.27',
     entryCountry: 'GB',
     entryCountryName: '英国',
+    entryCity: 'London',
     entryAsn: 58453,
     entryOrg: 'China Mobile International UK',
     primaryCarrier: 'CMI',
@@ -810,7 +1084,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     uptimePct24h: 98.42,
     stabilityScore: 81.5,
     stabilityGrade: 'good',
-    rank: 5,
+    rank: 7,
     bestProbeNodeId: 'node-de-fra',
     bestProbeName: '法兰克福探针节点',
     bestOriginCountry: 'DE',
@@ -819,7 +1093,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     latestTestedAt: ISO_NOW,
     latestTestedUnix: NOW_SEC - 7,
     sparkline: [175, 180, 178, 182, 176, 179, 188, 177, 176, 178, 181, 179, 177, 180, 178, 179],
-    perProbe: makePerProbe('srv-gb-lon', '194.36.110.27', 'GB', '英国', 58453, 'China Mobile International UK', {
+    perProbe: makePerProbe('srv-gb-lon', '194.36.110.27', 'GB', '英国', 'London', 58453, 'China Mobile International UK', {
       center: { ms: 178.6, jitter: 5.4, loss: 0.8, carrier: 'CMI', path: ['CN', 'HK', 'GB'], hops: SAMPLE_HOPS_DE },
       'node-hk-edge': { ms: 158.0, jitter: 3.4, loss: 0, carrier: 'CMI', path: ['HK', 'GB'], hops: SAMPLE_HOPS_DE },
       'node-jp-tyo': { ms: 205.6, jitter: 6.1, loss: 1.2, carrier: 'NTT', path: ['JP', 'GB'], hops: SAMPLE_HOPS_DE },
@@ -827,11 +1101,12 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     }),
   },
   {
-    server: DEMO_SERVER_TARGETS[4],
+    server: findDemoTarget('srv-sg-ntt'),
     probeNodeId: 'all',
     resolvedIp: '103.112.44.91',
     entryCountry: 'SG',
     entryCountryName: '新加坡',
+    entryCity: '新加坡',
     entryAsn: 2914,
     entryOrg: 'NTT America Singapore',
     primaryCarrier: '电信 163',
@@ -862,7 +1137,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     uptimePct24h: 94.1,
     stabilityScore: 61.2,
     stabilityGrade: 'fair',
-    rank: 6,
+    rank: 8,
     bestProbeNodeId: 'node-hk-edge',
     bestProbeName: '香港 BGP 探测节点',
     bestOriginCountry: 'HK',
@@ -871,7 +1146,7 @@ const DEMO_AGG_SERVERS: AggregatedServerView[] = [
     latestTestedAt: ISO_NOW,
     latestTestedUnix: NOW_SEC - 8,
     sparkline: [250, 268, 290, 255, 272, 310, 266, 260, 278, 295, 262, 268, 270, 265, 274, 269],
-    perProbe: makePerProbe('srv-sg-ntt', '103.112.44.91', 'SG', '新加坡', 2914, 'NTT America Singapore', {
+    perProbe: makePerProbe('srv-sg-ntt', '103.112.44.91', 'SG', '新加坡', '新加坡', 2914, 'NTT America Singapore', {
       center: { ms: 268.5, jitter: 18.6, loss: 6.2, carrier: '电信 163', path: ['CN', 'US', 'JP', 'SG'], hops: SAMPLE_HOPS_SG_DETOUR, detour: true, detourReason: '亚太目标存在跨美绕路：CN → US → JP → SG', httpMs: 418.0 },
       'node-hk-edge': { ms: 34.2, jitter: 1.4, loss: 0, carrier: 'NTT', path: ['HK', 'SG'], hops: SAMPLE_HOPS_HK, httpMs: 65.2 },
       'node-jp-tyo': { ms: 68.5, jitter: 2.2, loss: 0, carrier: 'NTT', path: ['JP', 'SG'], hops: SAMPLE_HOPS_JP, httpMs: 118.4 },
@@ -1039,6 +1314,7 @@ function buildStabilityStats(probeId: string): ServerStabilityStat[] {
       tcpPort: agg.server.tcpPort,
       entryCountry: agg.entryCountry,
       entryCountryName: agg.entryCountryName,
+      entryCity: agg.entryCity,
       entryAsn: agg.entryAsn,
       entryOrg: agg.entryOrg,
       primaryCarrier: p?.latestTrace?.primaryCarrier ?? agg.primaryCarrier,
@@ -1122,6 +1398,7 @@ export function getDemoOverview(probeId = 'all'): DashboardOverviewResponse {
       effectiveJitterMs: s.effectiveJitterMs,
       effectiveLossPct: s.effectiveLossPct,
       reachable: s.reachable,
+      entryCity: t?.entryCity ?? agg.entryCity,
       primaryCarrier: t?.primaryCarrier ?? agg.primaryCarrier,
       carrierTags: t?.carrierTags ?? agg.carrierTags,
       countryPath: t?.countryPath ?? agg.countryPath,
@@ -1187,13 +1464,15 @@ export function getDemoServerDetail(serverId: string, range: string): ServerDeta
     agentHistory:
       agg.boundAgent?.id === 'node-hk-edge'
         ? agentHistHK
-        : agg.boundAgent?.id === 'node-jp-tyo'
-          ? agentHistJP
-          : agg.boundAgent?.id === 'node-us-lax'
-            ? agentHistUS
-            : agg.boundAgent?.id === 'node-de-fra'
-              ? agentHistDE
-              : undefined,
+        : agg.boundAgent?.id === 'node-cn-sz'
+          ? agentHistSZ
+          : agg.boundAgent?.id === 'node-jp-tyo'
+            ? agentHistJP
+            : agg.boundAgent?.id === 'node-us-lax'
+              ? agentHistUS
+              : agg.boundAgent?.id === 'node-de-fra'
+                ? agentHistDE
+                : undefined,
     recentAlerts: DEMO_ALERT_EVENTS.filter((e) => e.targetId === agg.server.id),
   }
 }
@@ -1257,6 +1536,7 @@ export function getDemoAgentHistory(nodeId: string, range: string): AgentHistory
   const node = DEMO_NODES.find((n) => n.id === nodeId) ?? DEMO_NODES[1]
   const map: Record<string, HostMetric[]> = {
     'node-hk-edge': agentHistHK,
+    'node-cn-sz': agentHistSZ,
     'node-jp-tyo': agentHistJP,
     'node-us-lax': agentHistUS,
     'node-de-fra': agentHistDE,
@@ -1298,9 +1578,9 @@ export function getDemoReport(probeId: string, range: ReportRange): StabilitySum
     totalOutages: 4,
     totalRouteChanges: 2,
     totalAlerts: DEMO_ALERT_EVENTS.length,
-    bestServerId: 'srv-hk-gia',
-    bestServerName: '香港核心网关 GIA',
-    bestServerScore: 98.4,
+    bestServerId: 'srv-cn-hz',
+    bestServerName: '杭州阿里云 BGP 节点',
+    bestServerScore: 99.1,
     worstServerId: 'srv-sg-ntt',
     worstServerName: '新加坡 NTT 边缘节点',
     worstServerScore: 61.2,
@@ -1411,6 +1691,26 @@ interface DemoServerWindowProfile {
 }
 
 const DEMO_SERVER_PROFILES: Record<string, DemoServerWindowProfile> = {
+  'srv-cn-hz': {
+    offPeakMs: 8.8,
+    morningFactor: 1.04,
+    daytimeFactor: 1.03,
+    eveningFactor: 1.09,
+    offPeakLoss: 0.0,
+    eveningLoss: 0.0,
+    offPeakJitter: 0.5,
+    eveningJitter: 0.9,
+  },
+  'srv-cn-sz': {
+    offPeakMs: 23.6,
+    morningFactor: 1.05,
+    daytimeFactor: 1.04,
+    eveningFactor: 1.12,
+    offPeakLoss: 0.0,
+    eveningLoss: 0.05,
+    offPeakJitter: 0.8,
+    eveningJitter: 1.5,
+  },
   'srv-hk-gia': {
     offPeakMs: 31.8,
     morningFactor: 1.04,
@@ -1807,6 +2107,7 @@ export function getDemoWindowAnalysis(
       tcpPort: agg.server.tcpPort,
       entryCountry: agg.entryCountry,
       entryCountryName: agg.entryCountryName,
+      entryCity: agg.entryCity,
       primaryCarrier: agg.primaryCarrier,
       baselineWindowId: baseRaw.window.id,
       baselineAvgMs: baseRaw.avgMs,
@@ -2102,6 +2403,7 @@ export function generateDemoWindowReport(
       tcpPort: agg.server.tcpPort,
       entryCountry: agg.entryCountry,
       entryCountryName: agg.entryCountryName,
+      entryCity: agg.entryCity,
       primaryCarrier: agg.primaryCarrier,
       sampleCount,
       okCount,

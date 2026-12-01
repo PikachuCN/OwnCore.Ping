@@ -37,13 +37,21 @@ var defaultASNMirrors = []string{
 	"https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
 }
 
-// DownloadDatabases downloads open-source country.mmdb and GeoLite2-ASN.mmdb atomically
-// using 4-mirror fallback, validates each MMDB before replacement, and reloads the resolver.
+var defaultQQWryMirrors = []string{
+	"https://raw.githubusercontent.com/out0fmemory/qqwry.dat/master/qqwry_lastest.dat",
+	"https://cdn.jsdelivr.net/gh/out0fmemory/qqwry.dat@master/qqwry_lastest.dat",
+	"https://fastly.jsdelivr.net/gh/out0fmemory/qqwry.dat@master/qqwry_lastest.dat",
+	"https://github.com/metowolf/qqwry.dat/releases/latest/download/qqwry.dat",
+	"https://cdn.jsdelivr.net/gh/metowolf/qqwry.dat@latest/qqwry.dat",
+}
+
+// DownloadDatabases downloads open-source country.mmdb, GeoLite2-ASN.mmdb, and qqwry.dat atomically
+// using multi-mirror fallback, validates each file before replacement, and reloads the resolver.
 func (r *Resolver) DownloadDatabases(ctx context.Context, onProgress func(DownloadProgress)) (model.GeoDBStatus, error) {
 	return r.DownloadDatabase(ctx, "all", onProgress)
 }
 
-// DownloadDatabase downloads "all", "country", or "asn" MMDB files atomically with mirror fallback.
+// DownloadDatabase downloads "all", "country", "asn", or "qqwry" database files atomically with mirror fallback.
 func (r *Resolver) DownloadDatabase(ctx context.Context, target string, onProgress func(DownloadProgress)) (model.GeoDBStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -52,8 +60,8 @@ func (r *Resolver) DownloadDatabase(ctx context.Context, target string, onProgre
 	if target == "" {
 		target = "all"
 	}
-	if target != "all" && target != "country" && target != "asn" {
-		return r.Status(), fmt.Errorf("invalid download target %q: must be \"all\", \"country\", or \"asn\"", target)
+	if target != "all" && target != "country" && target != "asn" && target != "qqwry" {
+		return r.Status(), fmt.Errorf("invalid download target %q: must be \"all\", \"country\", \"asn\", or \"qqwry\"", target)
 	}
 	if err := os.MkdirAll(r.geoDir, 0o755); err != nil {
 		return r.Status(), fmt.Errorf("create geo directory %s: %w", r.geoDir, err)
@@ -61,6 +69,20 @@ func (r *Resolver) DownloadDatabase(ctx context.Context, target string, onProgre
 
 	wantCountry := target == "all" || target == "country"
 	wantASN := target == "all" || target == "asn"
+	wantQQWry := target == "all" || target == "qqwry"
+
+	totalItems := 0
+	if wantCountry {
+		totalItems++
+	}
+	if wantASN {
+		totalItems++
+	}
+	if wantQQWry {
+		totalItems++
+	}
+	spanPct := 90.0 / float64(totalItems)
+	itemIdx := 0
 
 	emit := func(percent float64, item, msg string) {
 		if onProgress == nil {
@@ -80,14 +102,12 @@ func (r *Resolver) DownloadDatabase(ctx context.Context, target string, onProgre
 		})
 	}
 
-	var countryErr, asnErr error
+	var countryErr, asnErr, qqwryErr error
 	if wantCountry {
-		emit(2, defaultCountryFile, "准备下载 Country GeoIP 数据库...")
+		basePct := 5.0 + float64(itemIdx)*spanPct
+		itemIdx++
+		emit(basePct, defaultCountryFile, "准备下载 Country GeoIP 数据库...")
 		countryDest := r.targetCountryPath()
-		basePct, spanPct := 5.0, 45.0
-		if !wantASN {
-			spanPct = 90.0
-		}
 		countryErr = r.downloadWithMirrors(ctx, "country", r.countryMirrors, countryDest, func(frac float64, msg string) {
 			emit(basePct+frac*spanPct, defaultCountryFile, msg)
 		})
@@ -103,10 +123,8 @@ func (r *Resolver) DownloadDatabase(ctx context.Context, target string, onProgre
 	}
 
 	if wantASN {
-		basePct, spanPct := 52.0, 45.0
-		if !wantCountry {
-			basePct, spanPct = 5.0, 90.0
-		}
+		basePct := 5.0 + float64(itemIdx)*spanPct
+		itemIdx++
 		emit(basePct, defaultASNFile, "准备下载 GeoLite2-ASN 数据库...")
 		asnDest := r.targetASNPath()
 		asnErr = r.downloadWithMirrors(ctx, "asn", r.asnMirrors, asnDest, func(frac float64, msg string) {
@@ -119,46 +137,65 @@ func (r *Resolver) DownloadDatabase(ctx context.Context, target string, onProgre
 		}
 	}
 
-	emit(98, "reload", "正在重新加载离线 GeoIP / ASN 数据库...")
+	if err := ctx.Err(); err != nil {
+		return r.Status(), err
+	}
+
+	if wantQQWry {
+		basePct := 5.0 + float64(itemIdx)*spanPct
+		itemIdx++
+		emit(basePct, defaultQQWryFile, "准备下载纯真国内 IP 数据库 (qqwry.dat)...")
+		qqwryDest := r.targetQQWryPath()
+		qqwryErr = r.downloadWithMirrors(ctx, "qqwry", r.qqwryMirrors, qqwryDest, func(frac float64, msg string) {
+			emit(basePct+frac*spanPct, defaultQQWryFile, msg)
+		})
+		if qqwryErr != nil {
+			if errors.Is(qqwryErr, context.Canceled) || errors.Is(qqwryErr, context.DeadlineExceeded) {
+				return r.Status(), qqwryErr
+			}
+		}
+	}
+
+	emit(98, "reload", "正在重新加载离线 GeoIP / ASN / 纯真 IP 数据库...")
 	_ = r.Reload()
 	status := r.Status()
 
-	if countryErr != nil && asnErr != nil {
-		return status, fmt.Errorf("download geo databases failed: country=%v; asn=%v", countryErr, asnErr)
-	}
+	var errParts []string
 	if countryErr != nil {
-		return status, fmt.Errorf("country.mmdb download failed: %w", countryErr)
+		errParts = append(errParts, fmt.Sprintf("country.mmdb: %v", countryErr))
 	}
 	if asnErr != nil {
-		return status, fmt.Errorf("GeoLite2-ASN.mmdb download failed: %w", asnErr)
+		errParts = append(errParts, fmt.Sprintf("GeoLite2-ASN.mmdb: %v", asnErr))
+	}
+	if qqwryErr != nil {
+		errParts = append(errParts, fmt.Sprintf("qqwry.dat: %v", qqwryErr))
+	}
+	if len(errParts) > 0 {
+		return status, fmt.Errorf("download geo databases failed: %s", strings.Join(errParts, "; "))
 	}
 
-	emit(100, "done", "GeoIP / ASN 数据库下载并校验完成")
+	emit(100, "done", "离线 GeoIP / ASN / 纯真 IP 数据库下载并校验完成")
 	return status, nil
 }
 
-// ImportDatabase validates a local .mmdb file via maxminddb.Open, copies it atomically
+// ImportDatabase validates a local .mmdb or qqwry.dat file, copies it atomically
 // into geoDir, and reloads the resolver.
 func (r *Resolver) ImportDatabase(kind string, filePath string) (model.GeoDBStatus, error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
-	if kind != "country" && kind != "asn" {
-		return r.Status(), fmt.Errorf("invalid database kind %q: must be \"country\" or \"asn\"", kind)
+	if kind != "country" && kind != "asn" && kind != "qqwry" {
+		return r.Status(), fmt.Errorf("invalid database kind %q: must be \"country\", \"asn\", or \"qqwry\"", kind)
 	}
 	filePath = strings.TrimSpace(filePath)
 	if filePath == "" {
 		return r.Status(), errors.New("file path is required")
 	}
 
-	// Validate the source file first via maxminddb.Open.
-	if err := validateMMDBFile(filePath); err != nil {
-		return r.Status(), fmt.Errorf("invalid %s MMDB file: %w", kind, err)
+	// Validate the source file first before staging or overwriting.
+	if err := validateDatabaseFile(kind, filePath); err != nil {
+		return r.Status(), fmt.Errorf("invalid %s database file: %w", kind, err)
 	}
 
-	destPath := r.targetCountryPath()
-	if kind == "asn" {
-		destPath = r.targetASNPath()
-	}
-
+	destPath := r.targetPathForKind(kind)
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return r.Status(), fmt.Errorf("create geo directory: %w", err)
 	}
@@ -174,35 +211,32 @@ func (r *Resolver) ImportDatabase(kind string, filePath string) (model.GeoDBStat
 
 	in, err := os.Open(filePath)
 	if err != nil {
-		return r.Status(), fmt.Errorf("open %s MMDB file: %w", kind, err)
+		return r.Status(), fmt.Errorf("open %s database file: %w", kind, err)
 	}
 	defer in.Close()
 
 	return r.ImportDatabaseReader(kind, in)
 }
 
-// ImportDatabaseReader streams an uploaded .mmdb file into a temporary file in geoDir,
-// validates it with maxminddb.Open, atomically swaps it into place, and hot-reloads.
+// ImportDatabaseReader streams an uploaded .mmdb or qqwry.dat file into a temporary file in geoDir,
+// validates it, atomically swaps it into place, and hot-reloads.
 func (r *Resolver) ImportDatabaseReader(kind string, src io.Reader) (model.GeoDBStatus, error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
-	if kind != "country" && kind != "asn" {
-		return r.Status(), fmt.Errorf("invalid database kind %q: must be \"country\" or \"asn\"", kind)
+	if kind != "country" && kind != "asn" && kind != "qqwry" {
+		return r.Status(), fmt.Errorf("invalid database kind %q: must be \"country\", \"asn\", or \"qqwry\"", kind)
 	}
 	if src == nil {
 		return r.Status(), errors.New("reader is required")
 	}
 
-	destPath := r.targetCountryPath()
-	if kind == "asn" {
-		destPath = r.targetASNPath()
-	}
+	destPath := r.targetPathForKind(kind)
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return r.Status(), fmt.Errorf("create geo directory: %w", err)
 	}
 
 	tmpPath, err := writeReaderToTempFile(src, filepath.Dir(destPath), filepath.Base(destPath))
 	if err != nil {
-		return r.Status(), fmt.Errorf("stage %s MMDB file: %w", kind, err)
+		return r.Status(), fmt.Errorf("stage %s database file: %w", kind, err)
 	}
 	defer func() {
 		if tmpPath != "" {
@@ -210,8 +244,8 @@ func (r *Resolver) ImportDatabaseReader(kind string, src io.Reader) (model.GeoDB
 		}
 	}()
 
-	if err := validateMMDBFile(tmpPath); err != nil {
-		return r.Status(), fmt.Errorf("invalid %s MMDB file: %w", kind, err)
+	if err := validateDatabaseFile(kind, tmpPath); err != nil {
+		return r.Status(), fmt.Errorf("invalid %s database file: %w", kind, err)
 	}
 
 	if err := r.atomicReplaceDBFile(kind, tmpPath, destPath); err != nil {
@@ -223,6 +257,24 @@ func (r *Resolver) ImportDatabaseReader(kind string, src io.Reader) (model.GeoDB
 		return r.Status(), err
 	}
 	return r.Status(), nil
+}
+
+func (r *Resolver) targetPathForKind(kind string) string {
+	switch kind {
+	case "asn":
+		return r.targetASNPath()
+	case "qqwry":
+		return r.targetQQWryPath()
+	default:
+		return r.targetCountryPath()
+	}
+}
+
+func validateDatabaseFile(kind, path string) error {
+	if kind == "qqwry" {
+		return ValidateQQWryFile(path)
+	}
+	return validateMMDBFile(path)
 }
 
 func (r *Resolver) downloadWithMirrors(
@@ -263,9 +315,9 @@ func (r *Resolver) downloadWithMirrors(
 		if onStep != nil {
 			onStep(0.95, fmt.Sprintf("校验 %s 完整性...", filepath.Base(destPath)))
 		}
-		if err := validateMMDBFile(tmpPath); err != nil {
+		if err := validateDatabaseFile(kind, tmpPath); err != nil {
 			_ = os.Remove(tmpPath)
-			errs = append(errs, fmt.Sprintf("%s: invalid mmdb: %v", rawURL, err))
+			errs = append(errs, fmt.Sprintf("%s: invalid %s database: %v", rawURL, kind, err))
 			continue
 		}
 

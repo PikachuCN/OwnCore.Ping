@@ -13,15 +13,20 @@ import (
 )
 
 var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	testNet1Prefix  = netip.MustParsePrefix("192.0.2.0/24")
-	testNet2Prefix  = netip.MustParsePrefix("198.51.100.0/24")
-	testNet3Prefix  = netip.MustParsePrefix("203.0.113.0/24")
-	reservedPrefix  = netip.MustParsePrefix("240.0.0.0/4")
+	thisNetPrefix     = netip.MustParsePrefix("0.0.0.0/8")
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	ietfProtoPrefix   = netip.MustParsePrefix("192.0.0.0/24")
+	benchmarkPrefix   = netip.MustParsePrefix("198.18.0.0/15")
+	testNet1Prefix    = netip.MustParsePrefix("192.0.2.0/24")
+	testNet2Prefix    = netip.MustParsePrefix("198.51.100.0/24")
+	testNet3Prefix    = netip.MustParsePrefix("203.0.113.0/24")
+	reservedPrefix    = netip.MustParsePrefix("240.0.0.0/4")
+	v6DocPrefix       = netip.MustParsePrefix("2001:db8::/32")
+	v6DiscardPrefix   = netip.MustParsePrefix("100::/64")
 )
 
-// MeasureDNS resolves host and returns the preferred IP (IPv4 preferred over IPv6) and resolution latency in ms.
+// MeasureDNS resolves host and returns the preferred IP
+// (public IPv4 -> public IPv6 -> private IPv4 -> private IPv6) and resolution latency in ms.
 // If host is already an IP literal, it returns immediately with 0ms latency.
 func MeasureDNS(ctx context.Context, host string, timeout time.Duration) (resolvedIP string, dnsMs float64, err error) {
 	clean := cleanHostString(host)
@@ -49,23 +54,54 @@ func MeasureDNS(ctx context.Context, host string, timeout time.Duration) (resolv
 		return "", elapsedMs, fmt.Errorf("no IP addresses resolved for %q", clean)
 	}
 
-	// Prefer IPv4 for broad ICMP/TCP compatibility; fall back to IPv6.
-	var fallback string
+	if chosen := selectPreferredIP(addrs); chosen != "" {
+		return chosen, elapsedMs, nil
+	}
+	return "", elapsedMs, fmt.Errorf("no valid IP addresses resolved for %q", clean)
+}
+
+// selectPreferredIP chooses the best resolved IP in priority order:
+// public IPv4 -> public IPv6 -> private IPv4 -> private IPv6.
+func selectPreferredIP(addrs []net.IPAddr) string {
+	var pubV4, pubV6, privV4, privV6 string
 	for _, a := range addrs {
 		if a.IP == nil {
 			continue
 		}
-		if v4 := a.IP.To4(); v4 != nil {
-			return v4.String(), elapsedMs, nil
+		addr, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			continue
 		}
-		if fallback == "" {
-			fallback = a.IP.String()
+		addr = addr.Unmap()
+		priv := isPrivateAddr(addr)
+		if addr.Is4() {
+			if !priv {
+				if pubV4 == "" {
+					pubV4 = addr.String()
+				}
+			} else if privV4 == "" {
+				privV4 = addr.String()
+			}
+		} else if addr.Is6() {
+			if !priv {
+				if pubV6 == "" {
+					pubV6 = addr.String()
+				}
+			} else if privV6 == "" {
+				privV6 = addr.String()
+			}
 		}
 	}
-	if fallback != "" {
-		return fallback, elapsedMs, nil
+	switch {
+	case pubV4 != "":
+		return pubV4
+	case pubV6 != "":
+		return pubV6
+	case privV4 != "":
+		return privV4
+	default:
+		return privV6
 	}
-	return "", elapsedMs, fmt.Errorf("no valid IP addresses resolved for %q", clean)
 }
 
 // TCPing performs repeated TCP handshakes against target:port (default 5 samples) and computes
@@ -166,24 +202,44 @@ func cleanHostString(host string) string {
 	return strings.TrimSpace(s)
 }
 
-func isPrivateIP(ipStr string) bool {
+func parseIPAddr(ipStr string) (netip.Addr, error) {
 	addr, err := netip.ParseAddr(cleanHostString(ipStr))
 	if err != nil {
+		return netip.Addr{}, err
+	}
+	return addr.Unmap(), nil
+}
+
+func isPrivateAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
 	}
 	if addr.Is4() {
-		if cgnatPrefix.Contains(addr) || benchmarkPrefix.Contains(addr) ||
+		if thisNetPrefix.Contains(addr) || cgnatPrefix.Contains(addr) ||
+			ietfProtoPrefix.Contains(addr) || benchmarkPrefix.Contains(addr) ||
 			testNet1Prefix.Contains(addr) || testNet2Prefix.Contains(addr) ||
 			testNet3Prefix.Contains(addr) || reservedPrefix.Contains(addr) {
 			return true
 		}
+	} else if addr.Is6() {
+		if v6DocPrefix.Contains(addr) || v6DiscardPrefix.Contains(addr) {
+			return true
+		}
 	}
 	return false
+}
+
+func isPrivateIP(ipStr string) bool {
+	addr, err := parseIPAddr(ipStr)
+	if err != nil {
+		return false
+	}
+	return isPrivateAddr(addr)
 }
 
 func round2(v float64) float64 {

@@ -31,8 +31,25 @@ export interface GeoDBStatus {
   asnPath?: string
   asnSize: number
   asnUpdatedAt?: string
+  qqwryLoaded?: boolean
+  qqwryPath?: string
+  qqwrySize?: number
+  qqwryUpdatedAt?: string
+  qqwryVersion?: string
+  qqwryRecordCount?: number
   usingFallback: boolean
   message?: string
+}
+
+export interface GeoInfo {
+  ip?: string
+  countryCode?: string
+  countryName?: string
+  city?: string
+  asn?: number
+  org?: string
+  carrierTag?: string
+  isPrivate?: boolean
 }
 
 export interface SystemSettings {
@@ -121,6 +138,7 @@ export interface MonitorNode {
   latitude: number
   longitude: number
   publicIp?: string
+  publicIpGeo?: GeoInfo
   status: 'online' | 'offline'
   version?: string
   capabilities: NodeCapabilities
@@ -202,6 +220,7 @@ export interface TracerouteSnapshot {
   resolvedIp?: string
   entryCountry?: string
   entryCountryName?: string
+  entryCity?: string
   entryAsn?: number
   entryOrg?: string
   hopCount: number
@@ -249,6 +268,7 @@ export interface AggregatedServerView {
   resolvedIp?: string
   entryCountry?: string
   entryCountryName?: string
+  entryCity?: string
   entryAsn?: number
   entryOrg?: string
   primaryCarrier?: string
@@ -313,6 +333,7 @@ export interface ServerStabilityStat {
   tcpPort: number
   entryCountry?: string
   entryCountryName?: string
+  entryCity?: string
   entryAsn?: number
   entryOrg?: string
   primaryCarrier?: string
@@ -553,6 +574,7 @@ export interface ServerWindowBreakdown {
   tcpPort: number
   entryCountry?: string
   entryCountryName?: string
+  entryCity?: string
   primaryCarrier?: string
   baselineWindowId?: string
   baselineAvgMs: number
@@ -599,6 +621,7 @@ export interface WindowReportServerStat {
   tcpPort: number
   entryCountry?: string
   entryCountryName?: string
+  entryCity?: string
   primaryCarrier?: string
   sampleCount: number
   okCount: number

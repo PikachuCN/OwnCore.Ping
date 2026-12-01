@@ -107,8 +107,15 @@ func EnrichTraceroute(snap *model.TracerouteSnapshot, originCountry string, reso
 	var entryCarrier string
 	if resolver != nil && strings.TrimSpace(snap.ResolvedIP) != "" {
 		info := resolver.LookupIP(snap.ResolvedIP)
-		if !info.IsPrivate && snap.EntryCountryName == "内网/保留" {
-			snap.EntryCountryName = ""
+		if info.IsPrivate {
+			snap.EntryCity = ""
+		} else {
+			if snap.EntryCountryName == "内网/保留" {
+				snap.EntryCountryName = ""
+			}
+			if info.City != "" {
+				snap.EntryCity = info.City
+			}
 		}
 		if info.CountryCode != "" {
 			snap.EntryCountry = normalizeCountryCode(info.CountryCode)
@@ -138,6 +145,7 @@ func EnrichTraceroute(snap *model.TracerouteSnapshot, originCountry string, reso
 			info := resolver.LookupIP(h.IP)
 			if info.IsPrivate {
 				h.IsPrivate = true
+				h.City = ""
 				continue
 			}
 			if info.CountryCode != "" {

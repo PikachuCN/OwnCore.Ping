@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
   Copy,
   Cpu,
@@ -24,14 +25,68 @@ import {
   SurfaceCard,
   cn,
 } from '../../components/ui'
-import type { MonitorNode } from '../../types/api'
+import type { GeoInfo, MonitorNode } from '../../types/api'
 import {
   extractErrorMessage,
   formatBytes,
   formatRelativeTime,
   getNodeRoleLabel,
 } from '../../utils/format'
-import { REGION_PRESET_OPTIONS } from '../../utils/geoCoords'
+import {
+  getCountryNameZh,
+  isPrivateIPv4OrV6,
+  REGION_PRESET_OPTIONS,
+} from '../../utils/geoCoords'
+
+function isPrivateOrLoopbackAddress(raw?: string): boolean {
+  if (!raw) return false
+  let host = raw.trim().toLowerCase()
+  if (!host) return false
+  if (host.includes('://')) {
+    try {
+      host = new URL(host).hostname.toLowerCase()
+    } catch {
+      // Keep raw host for fallback parsing below.
+    }
+  }
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']')
+    if (end > 1) host = host.slice(1, end)
+  } else if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(host)) {
+    host = host.split(':')[0]
+  } else if (/^localhost:\d+$/.test(host)) {
+    host = 'localhost'
+  }
+  host = host.split('%')[0]
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  if (host.includes(':')) {
+    if (host === '::1' || host === '::') return true
+    if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) {
+      return true
+    }
+    if (host.startsWith('::ffff:')) {
+      return isPrivateIPv4OrV6(host.slice(7))
+    }
+    return false
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return isPrivateIPv4OrV6(host)
+  }
+  return false
+}
+
+function formatNodePublicGeo(geo?: GeoInfo): string {
+  if (!geo || geo.isPrivate) return ''
+  const country =
+    geo.countryCode || geo.countryName
+      ? getCountryNameZh(geo.countryCode, geo.countryName)
+      : ''
+  const city = (geo.city ?? '').trim()
+  const parts: string[] = []
+  if (country && country !== '未识别') parts.push(country)
+  if (city && city !== country && city !== `中国${country}`) parts.push(city)
+  return parts.join(' · ')
+}
 
 interface AdminNodesPageProps {
   onMutated: () => void
@@ -334,16 +389,56 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
                           {formatRelativeTime(node.lastSeenAt || node.lastSeenUnix)}
                         </div>
                       </td>
-                      <td className="px-3 py-2.5 font-mono-code">
-                        <div className="text-zinc-700 dark:text-zinc-200">
-                          {node.publicIp || '—'}
-                        </div>
-                        <div className="text-[10px] text-zinc-400">
-                          {node.version || '—'}{' '}
-                          {node.capabilities?.os
-                            ? `· ${node.capabilities.os}/${node.capabilities.arch}`
-                            : ''}
-                        </div>
+                      <td className="px-3 py-2.5">
+                        {(() => {
+                          const isPrivIp =
+                            Boolean(node.publicIpGeo?.isPrivate) ||
+                            isPrivateOrLoopbackAddress(node.publicIp)
+                          const geoLocation = formatNodePublicGeo(node.publicIpGeo)
+                          const carrierTag = !isPrivIp
+                            ? node.publicIpGeo?.carrierTag?.trim() ?? ''
+                            : ''
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono-code text-zinc-700 dark:text-zinc-200">
+                                <span>{node.publicIp || '—'}</span>
+                                {node.publicIp && isPrivIp && (
+                                  <span
+                                    title="未探测到外网 IP，建议检查节点外网连通性或手动配置外网地址"
+                                    className="inline-flex shrink-0 font-sans"
+                                  >
+                                    <Badge tone="amber" size="xs">
+                                      内网 IP
+                                    </Badge>
+                                  </span>
+                                )}
+                              </div>
+                              {(geoLocation || carrierTag) && (
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                                  {geoLocation && (
+                                    <span
+                                      title={geoLocation}
+                                      className="max-w-[180px] truncate text-zinc-600 dark:text-zinc-300"
+                                    >
+                                      {geoLocation}
+                                    </span>
+                                  )}
+                                  {carrierTag && (
+                                    <Badge tone="neutral" size="xs">
+                                      {carrierTag}
+                                    </Badge>
+                                  )}
+                                </div>
+                              )}
+                              <div className="mt-0.5 font-mono-code text-[10px] text-zinc-400">
+                                {node.version || '—'}{' '}
+                                {node.capabilities?.os
+                                  ? `· ${node.capabilities.os}/${node.capabilities.arch}`
+                                  : ''}
+                              </div>
+                            </>
+                          )
+                        })()}
                       </td>
                       <td className="px-3 py-2.5">
                         <div className="flex flex-wrap items-center gap-1">
@@ -557,13 +652,23 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
               </div>
             )}
 
-            <FieldInput
-              label="主控中心公网访问地址（被控节点用于连接主控）"
-              mono
-              value={centerBaseUrl}
-              onChange={(e) => setCenterBaseUrl(e.target.value)}
-              placeholder="https://ping.example.com"
-            />
+            <div className="space-y-2">
+              <FieldInput
+                label="主控中心公网访问地址（被控节点用于连接主控）"
+                mono
+                value={centerBaseUrl}
+                onChange={(e) => setCenterBaseUrl(e.target.value)}
+                placeholder="https://ping.example.com"
+              />
+              {isPrivateOrLoopbackAddress(centerBaseUrl) && (
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-400/25 dark:bg-amber-500/10 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="leading-snug">
+                    当前主控地址为内网地址；若远端探针/主机位于公网，请改为主控的外网域名或公网 IP。
+                  </span>
+                </div>
+              )}
+            </div>
 
             <div className="flex items-center justify-between gap-2">
               <SegmentedControl<InstallTab>

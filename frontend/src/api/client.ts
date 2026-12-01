@@ -971,7 +971,7 @@ export const api = {
   },
 
   async downloadGeoDBs(
-    target: 'all' | 'country' | 'asn' = 'all',
+    target: 'all' | 'country' | 'asn' | 'qqwry' = 'all',
   ): Promise<GeoDBStatus> {
     if (isDemoMode()) return DEMO_GEO_STATUS
     const res = await request<{ ok: boolean; status: GeoDBStatus }>(
@@ -984,7 +984,10 @@ export const api = {
     return res.status
   },
 
-  async uploadGeoDB(kind: 'country' | 'asn', file: File): Promise<GeoDBStatus> {
+  async uploadGeoDB(
+    kind: 'country' | 'asn' | 'qqwry',
+    file: File,
+  ): Promise<GeoDBStatus> {
     if (isDemoMode()) return DEMO_GEO_STATUS
     const fd = new FormData()
     fd.append('kind', kind)

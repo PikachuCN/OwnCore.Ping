@@ -97,6 +97,14 @@ type SortKey =
 const TOPOLOGY_VIEW_STORAGE_KEY = 'owncore-ping-topology-view'
 const TOPOLOGY_DISPLAY_STORAGE_KEY = 'owncore-ping-topology-display'
 
+function formatSubRegion(city?: string, countryName?: string): string {
+  const c = (city ?? '').trim()
+  if (!c) return ''
+  const cnName = (countryName ?? '').trim()
+  if (cnName && (c === cnName || c === `中国${cnName}`)) return ''
+  return c
+}
+
 const CARD_SORT_OPTIONS: Array<{ value: SortKey; label: string }> = [
   { value: 'score', label: '按评分' },
   { value: 'tcp', label: '按 TCP' },
@@ -274,11 +282,13 @@ export function TopologyView({
         avgMs: ms,
         reachable: ms > 0,
       }))
+      const entryCity = formatSubRegion(item.entryCity, countryName)
 
       return {
         item,
         cc,
         countryName,
+        entryCity,
         inferred,
         allCarriers,
         effectivePath,
@@ -377,6 +387,8 @@ export function TopologyView({
         r.item.server.host.toLowerCase().includes(q) ||
         (r.item.resolvedIp ?? '').toLowerCase().includes(q) ||
         r.countryName.toLowerCase().includes(q) ||
+        r.entryCity.toLowerCase().includes(q) ||
+        (r.item.entryCity ?? '').toLowerCase().includes(q) ||
         r.cc.toLowerCase().includes(q) ||
         (r.item.server.groupName ?? '').toLowerCase().includes(q) ||
         (r.item.entryOrg ?? '').toLowerCase().includes(q) ||
@@ -468,6 +480,7 @@ export function TopologyView({
         resolvedIp: r.item.resolvedIp,
         countryCode: r.cc,
         countryName: r.countryName,
+        entryCity: r.entryCity || undefined,
         inferredCountry: r.inferred,
         reachable: r.item.reachable,
         tested: Boolean(r.item.latestTestedUnix || r.item.effectiveMs > 0),
@@ -755,6 +768,14 @@ export function TopologyView({
                           labelMode="zh"
                           size="xs"
                         />
+                        {row.entryCity && (
+                          <span
+                            title={row.entryCity}
+                            className="shrink-0 text-zinc-600 dark:text-zinc-300"
+                          >
+                            {row.entryCity}
+                          </span>
+                        )}
                         {pathLabel && (
                           <span className="truncate">{pathLabel}</span>
                         )}
@@ -1060,7 +1081,7 @@ export function TopologyView({
             {/* Table OR Card Grid Body */}
             {displayMode === 'list' ? (
               <div className="min-h-0 flex-1 overflow-auto">
-                <table className="w-full min-w-[1040px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[1080px] border-collapse text-left text-xs">
                   <thead className="sticky top-0 z-10 bg-[#F4F4F6]/95 backdrop-blur-sm dark:bg-[#141418]/95">
                     <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
                       <th className="w-[88px] whitespace-nowrap px-3 py-2">
@@ -1073,7 +1094,7 @@ export function TopologyView({
                           <SortIcon col="score" />
                         </button>
                       </th>
-                      <th className="w-[104px] whitespace-nowrap px-2 py-2">
+                      <th className="w-[158px] whitespace-nowrap px-2 py-2">
                         <button
                           type="button"
                           onClick={() => handleSort('country')}
@@ -1186,13 +1207,23 @@ export function TopologyView({
 
                           <td className="px-2 py-1.5">
                             <div className="min-w-0">
-                              <CountryBadge
-                                code={row.cc}
-                                labelMode="zh"
-                                fallbackName={row.countryName}
-                                inferred={row.inferred}
-                                size="xs"
-                              />
+                              <div className="flex items-center gap-1.5">
+                                <CountryBadge
+                                  code={row.cc}
+                                  labelMode="zh"
+                                  fallbackName={row.countryName}
+                                  inferred={row.inferred}
+                                  size="xs"
+                                />
+                                {row.entryCity && (
+                                  <span
+                                    title={row.entryCity}
+                                    className="max-w-[104px] truncate text-[11px] font-medium text-zinc-700 dark:text-zinc-300"
+                                  >
+                                    {row.entryCity}
+                                  </span>
+                                )}
+                              </div>
                               {s.entryAsn ? (
                                 <div className="num-tabular mt-0.5 truncate pl-0.5 font-mono-code text-[10px] text-zinc-400 dark:text-zinc-500">
                                   AS{s.entryAsn}
@@ -1419,7 +1450,7 @@ export function TopologyView({
                                 )}
                               </div>
 
-                              <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-zinc-400 dark:text-zinc-500">
                                 <CountryBadge
                                   code={row.cc}
                                   labelMode="zh"
@@ -1427,12 +1458,20 @@ export function TopologyView({
                                   inferred={row.inferred}
                                   size="xs"
                                 />
+                                {row.entryCity && (
+                                  <span
+                                    title={row.entryCity}
+                                    className="max-w-[120px] truncate font-medium text-zinc-600 dark:text-zinc-300"
+                                  >
+                                    {row.entryCity}
+                                  </span>
+                                )}
                                 {s.entryAsn ? (
                                   <span className="num-tabular shrink-0 font-mono-code text-[10px]">
                                     AS{s.entryAsn}
                                   </span>
                                 ) : null}
-                                <span className="truncate font-mono-code text-[10px]">
+                                <span className="min-w-0 truncate font-mono-code text-[10px]">
                                   {s.resolvedIp
                                     ? `${maskHost(s.server.host)} · ${maskIpPort(s.resolvedIp, s.server.tcpPort)}`
                                     : maskAddress(s.server.host, s.server.tcpPort)}
@@ -1624,6 +1663,11 @@ export function TopologyView({
                     fallbackName={selectedRow.countryName}
                     size="xs"
                   />
+                  {selectedRow.entryCity && (
+                    <span className="text-[12px] font-medium text-zinc-600 dark:text-zinc-300">
+                      {selectedRow.entryCity}
+                    </span>
+                  )}
                   {selectedRow.item.server.groupName && (
                     <Badge tone="neutral" size="xs">
                       {selectedRow.item.server.groupName}

@@ -48,8 +48,10 @@ export function AdminLayout({
   onLogout,
   children,
 }: AdminLayoutProps) {
+  const qqwryLoaded = Boolean(geoStatus.qqwryLoaded)
+  const geoAllReady = geoStatus.countryLoaded && geoStatus.asnLoaded && qqwryLoaded
   const geoReady = geoStatus.countryLoaded && geoStatus.asnLoaded
-  const geoPartial = geoStatus.countryLoaded || geoStatus.asnLoaded
+  const geoPartial = geoStatus.countryLoaded || geoStatus.asnLoaded || qqwryLoaded
 
   const navItems: Array<{
     id: AdminTab
@@ -193,7 +195,7 @@ export function AdminLayout({
           <button
             type="button"
             onClick={() => onSelectTab('system')}
-            title={geoStatus.message || '管理离线 GeoIP2 / ASN 数据库'}
+            title={geoStatus.message || '管理离线 GeoIP2 / ASN 与纯真国内 IP 库'}
             className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-zinc-200/90 bg-white px-2.5 py-2 text-left transition hover:border-zinc-300 hover:bg-zinc-50 dark:border-white/[0.08] dark:bg-[#141418] dark:hover:border-white/[0.15]"
           >
             <Database
@@ -220,15 +222,17 @@ export function AdminLayout({
                   )}
                 />
                 <span className="truncate text-[11px] font-medium text-zinc-800 dark:text-zinc-200">
-                  {geoReady
+                  {geoAllReady
                     ? 'GeoDB 完整就绪'
-                    : geoPartial
-                      ? 'GeoDB 部分就绪'
-                      : 'GeoDB 降级模式'}
+                    : geoReady
+                      ? 'GeoDB 就绪'
+                      : geoPartial
+                        ? 'GeoDB 部分就绪'
+                        : 'GeoDB 降级模式'}
                 </span>
               </div>
-              <div className="mt-1 flex items-center gap-2.5 text-[10px] text-zinc-500 dark:text-zinc-400">
-                <span className="inline-flex items-center gap-1">
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full',
@@ -239,7 +243,7 @@ export function AdminLayout({
                   />
                   Country
                 </span>
-                <span className="inline-flex items-center gap-1">
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full',
@@ -249,6 +253,17 @@ export function AdminLayout({
                     )}
                   />
                   ASN
+                </span>
+                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      qqwryLoaded
+                        ? 'bg-emerald-500'
+                        : 'bg-zinc-300 dark:bg-zinc-700',
+                    )}
+                  />
+                  纯真IP
                 </span>
               </div>
             </div>

@@ -427,6 +427,7 @@ type ServerWindowBreakdown struct {
 	TCPPort          int                     `json:"tcpPort"`
 	EntryCountry     string                  `json:"entryCountry,omitempty"`
 	EntryCountryName string                  `json:"entryCountryName,omitempty"`
+	EntryCity        string                  `json:"entryCity,omitempty"`
 	PrimaryCarrier   string                  `json:"primaryCarrier,omitempty"`
 	BaselineWindowID string                  `json:"baselineWindowId,omitempty"`
 	BaselineAvgMs    float64                 `json:"baselineAvgMs"`
@@ -475,6 +476,7 @@ type WindowReportServerStat struct {
 	TCPPort          int         `json:"tcpPort"`
 	EntryCountry     string      `json:"entryCountry,omitempty"`
 	EntryCountryName string      `json:"entryCountryName,omitempty"`
+	EntryCity        string      `json:"entryCity,omitempty"`
 	PrimaryCarrier   string      `json:"primaryCarrier,omitempty"`
 	SampleCount      int         `json:"sampleCount"`
 	OkCount          int         `json:"okCount"`

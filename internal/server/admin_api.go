@@ -428,6 +428,7 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "读取节点列表失败")
 		return
 	}
+	s.enrichMonitorNodesGeo(nodes)
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 }
 
@@ -719,6 +720,12 @@ func (s *Server) handleAdminGeoDownload(w http.ResponseWriter, r *http.Request) 
 	if target == "" {
 		target = "all"
 	}
+	switch target {
+	case "all", "country", "asn", "qqwry":
+	default:
+		writeError(w, http.StatusBadRequest, "target 参数必须为 all、country、asn 或 qqwry")
+		return
+	}
 	status, err := s.geo.DownloadDatabase(r.Context(), target, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -751,13 +758,13 @@ func (s *Server) handleAdminGeoUpload(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	kind := strings.ToLower(strings.TrimSpace(r.FormValue("kind")))
-	if kind != "country" && kind != "asn" {
-		writeError(w, http.StatusBadRequest, "kind 参数必须为 country 或 asn")
+	if kind != "country" && kind != "asn" && kind != "qqwry" {
+		writeError(w, http.StatusBadRequest, "kind 参数必须为 country、asn 或 qqwry")
 		return
 	}
 	file, _, err := r.FormFile("file")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "缺少上传的 MMDB 文件")
+		writeError(w, http.StatusBadRequest, "缺少上传的数据库文件")
 		return
 	}
 	defer file.Close()

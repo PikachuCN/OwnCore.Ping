@@ -74,7 +74,7 @@ type GeoInfo struct {
 	IsPrivate   bool   `json:"isPrivate,omitempty"`
 }
 
-// GeoDBStatus describes the load status of local offline GeoIP2 and ASN MMDB databases.
+// GeoDBStatus describes the load status of local offline GeoIP2, ASN MMDB, and QQWry databases.
 type GeoDBStatus struct {
 	GeoDir           string `json:"geoDir"`
 	CountryLoaded    bool   `json:"countryLoaded"`
@@ -85,6 +85,12 @@ type GeoDBStatus struct {
 	ASNPath          string `json:"asnPath,omitempty"`
 	ASNSize          int64  `json:"asnSize"`
 	ASNUpdatedAt     string `json:"asnUpdatedAt,omitempty"`
+	QQWryLoaded      bool   `json:"qqwryLoaded"`
+	QQWryPath        string `json:"qqwryPath,omitempty"`
+	QQWrySize        int64  `json:"qqwrySize"`
+	QQWryUpdatedAt   string `json:"qqwryUpdatedAt,omitempty"`
+	QQWryVersion     string `json:"qqwryVersion,omitempty"`
+	QQWryRecordCount int    `json:"qqwryRecordCount,omitempty"`
 	UsingFallback    bool   `json:"usingFallback"`
 	Message          string `json:"message,omitempty"`
 }
@@ -272,6 +278,7 @@ type MonitorNode struct {
 	Latitude         float64          `json:"latitude"`
 	Longitude        float64          `json:"longitude"`
 	PublicIP         string           `json:"publicIp,omitempty"`
+	PublicIPGeo      *GeoInfo         `json:"publicIpGeo,omitempty"`
 	Status           string           `json:"status"` // "online", "offline"
 	Version          string           `json:"version,omitempty"`
 	Capabilities     NodeCapabilities `json:"capabilities"`
@@ -367,6 +374,7 @@ type TracerouteSnapshot struct {
 	ResolvedIP       string     `json:"resolvedIp,omitempty"`
 	EntryCountry     string     `json:"entryCountry,omitempty"`
 	EntryCountryName string     `json:"entryCountryName,omitempty"`
+	EntryCity        string     `json:"entryCity,omitempty"`
 	EntryASN         uint       `json:"entryAsn,omitempty"`
 	EntryOrg         string     `json:"entryOrg,omitempty"`
 	HopCount         int        `json:"hopCount"`
@@ -441,6 +449,7 @@ type AggregatedServerView struct {
 	ResolvedIP        string               `json:"resolvedIp,omitempty"`
 	EntryCountry      string               `json:"entryCountry,omitempty"`
 	EntryCountryName  string               `json:"entryCountryName,omitempty"`
+	EntryCity         string               `json:"entryCity,omitempty"`
 	EntryASN          uint                 `json:"entryAsn,omitempty"`
 	EntryOrg          string               `json:"entryOrg,omitempty"`
 	PrimaryCarrier    string               `json:"primaryCarrier,omitempty"`
@@ -507,6 +516,7 @@ type ServerStabilityStat struct {
 	TCPPort            int             `json:"tcpPort"`
 	EntryCountry       string          `json:"entryCountry,omitempty"`
 	EntryCountryName   string          `json:"entryCountryName,omitempty"`
+	EntryCity          string          `json:"entryCity,omitempty"`
 	EntryASN           uint            `json:"entryAsn,omitempty"`
 	EntryOrg           string          `json:"entryOrg,omitempty"`
 	PrimaryCarrier     string          `json:"primaryCarrier,omitempty"`

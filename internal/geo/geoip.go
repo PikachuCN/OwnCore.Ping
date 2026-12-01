@@ -21,16 +21,18 @@ const (
 	defaultGeoDir      = "./data/geo"
 	defaultCountryFile = "country.mmdb"
 	defaultASNFile     = "GeoLite2-ASN.mmdb"
+	defaultQQWryFile   = "qqwry.dat"
 )
 
-// Resolver performs offline GeoIP2 Country and ASN lookups backed by MaxMind MMDB
-// files with hot-reload support and graceful heuristic fallback.
+// Resolver performs offline GeoIP2 Country, ASN MMDB, and domestic QQWry lookups
+// with hot-reload support and graceful heuristic fallback.
 type Resolver struct {
 	mu sync.RWMutex
 
 	geoDir      string
 	countryPath string // optional explicit path override
 	asnPath     string // optional explicit path override
+	qqwryPath   string // optional explicit path override
 
 	countryReader       *maxminddb.Reader
 	countryDBType       string
@@ -44,16 +46,22 @@ type Resolver struct {
 	asnSize         int64
 	asnUpdatedAt    string
 
+	qqwryDB           *QQWryDB
+	resolvedQQWryPath string
+	qqwrySize         int64
+	qqwryUpdatedAt    string
+
 	lastMessage string
 
 	// Download configuration (overridable in tests).
 	httpClient     *http.Client
 	countryMirrors []string
 	asnMirrors     []string
+	qqwryMirrors   []string
 }
 
-// NewResolver creates a new GeoIP/ASN resolver rooted at geoDir.
-// Missing MMDB files are non-fatal; the resolver starts cleanly in fallback mode.
+// NewResolver creates a new GeoIP/ASN/QQWry resolver rooted at geoDir.
+// Missing database files are non-fatal; the resolver starts cleanly in fallback mode.
 func NewResolver(geoDir, countryPath, asnPath string) (*Resolver, error) {
 	geoDir = strings.TrimSpace(geoDir)
 	if geoDir == "" {
@@ -69,6 +77,7 @@ func NewResolver(geoDir, countryPath, asnPath string) (*Resolver, error) {
 		},
 		countryMirrors: append([]string(nil), defaultCountryMirrors...),
 		asnMirrors:     append([]string(nil), defaultASNMirrors...),
+		qqwryMirrors:   append([]string(nil), defaultQQWryMirrors...),
 	}
 
 	_ = r.Reload()
@@ -80,10 +89,11 @@ func (r *Resolver) IdentifyCarrier(ip string, asn uint, org string) string {
 	return IdentifyCarrier(ip, asn, org)
 }
 
-// Reload opens (or re-opens) the local Country and ASN MMDB files atomically.
+// Reload opens (or re-opens) the local Country, ASN MMDB, and QQWry database files atomically.
 func (r *Resolver) Reload() error {
 	countryCandidate := r.findCountryFile()
 	asnCandidate := r.findASNFile()
+	qqwryCandidate := r.findQQWryFile()
 
 	var (
 		newCountry     *maxminddb.Reader
@@ -123,6 +133,25 @@ func (r *Resolver) Reload() error {
 		}
 	}
 
+	var (
+		newQQWry     *QQWryDB
+		newQQWryPath string
+		newQQWrySize int64
+		newQQWryMod  string
+		qqwryErr     error
+	)
+	if qqwryCandidate != "" {
+		db, size, mod, err := OpenQQWry(qqwryCandidate)
+		if err != nil {
+			qqwryErr = fmt.Errorf("qqwry dat (%s): %w", filepath.Base(qqwryCandidate), err)
+		} else {
+			newQQWry = db
+			newQQWryPath = qqwryCandidate
+			newQQWrySize = size
+			newQQWryMod = mod
+		}
+	}
+
 	r.mu.Lock()
 	oldCountry := r.countryReader
 	oldASN := r.asnReader
@@ -147,7 +176,12 @@ func (r *Resolver) Reload() error {
 		r.asnDBType = ""
 	}
 
-	r.lastMessage = buildStatusMessage(newCountry != nil, newASN != nil, countryErr, asnErr)
+	r.qqwryDB = newQQWry
+	r.resolvedQQWryPath = newQQWryPath
+	r.qqwrySize = newQQWrySize
+	r.qqwryUpdatedAt = newQQWryMod
+
+	r.lastMessage = buildStatusMessage(newCountry != nil, newASN != nil, newQQWry != nil, countryErr, asnErr, qqwryErr)
 	r.mu.Unlock()
 
 	if oldCountry != nil {
@@ -157,22 +191,30 @@ func (r *Resolver) Reload() error {
 		_ = oldASN.Close()
 	}
 
-	if countryErr != nil && asnErr != nil {
-		return fmt.Errorf("%v; %v", countryErr, asnErr)
-	}
+	var errs []string
 	if countryErr != nil {
-		return countryErr
+		errs = append(errs, countryErr.Error())
 	}
-	return asnErr
+	if asnErr != nil {
+		errs = append(errs, asnErr.Error())
+	}
+	if qqwryErr != nil {
+		errs = append(errs, qqwryErr.Error())
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
-// Close releases any open MMDB memory maps.
+// Close releases any open MMDB memory maps and clears the in-memory QQWry reference.
 func (r *Resolver) Close() error {
 	r.mu.Lock()
 	c := r.countryReader
 	a := r.asnReader
 	r.countryReader = nil
 	r.asnReader = nil
+	r.qqwryDB = nil
 	r.mu.Unlock()
 
 	var errs []string
@@ -192,16 +234,23 @@ func (r *Resolver) Close() error {
 	return nil
 }
 
-// Status reports the current load status of both offline MMDB databases.
+// Status reports the current load status of all offline GeoIP, ASN, and QQWry databases.
 func (r *Resolver) Status() model.GeoDBStatus {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	countryLoaded := r.countryReader != nil
 	asnLoaded := r.asnReader != nil
+	qqwryLoaded := r.qqwryDB != nil
+	var qqwryVersion string
+	var qqwryRecordCount int
+	if r.qqwryDB != nil {
+		qqwryVersion = r.qqwryDB.Version()
+		qqwryRecordCount = r.qqwryDB.RecordCount()
+	}
 	msg := r.lastMessage
 	if msg == "" {
-		msg = buildStatusMessage(countryLoaded, asnLoaded, nil, nil)
+		msg = buildStatusMessage(countryLoaded, asnLoaded, qqwryLoaded, nil, nil, nil)
 	}
 
 	return model.GeoDBStatus{
@@ -214,6 +263,12 @@ func (r *Resolver) Status() model.GeoDBStatus {
 		ASNPath:          r.resolvedASNPath,
 		ASNSize:          r.asnSize,
 		ASNUpdatedAt:     r.asnUpdatedAt,
+		QQWryLoaded:      qqwryLoaded,
+		QQWryPath:        r.resolvedQQWryPath,
+		QQWrySize:        r.qqwrySize,
+		QQWryUpdatedAt:   r.qqwryUpdatedAt,
+		QQWryVersion:     qqwryVersion,
+		QQWryRecordCount: qqwryRecordCount,
 		UsingFallback:    !countryLoaded || !asnLoaded,
 		Message:          msg,
 	}
@@ -256,7 +311,53 @@ func (r *Resolver) LookupIP(ip string) model.GeoInfo {
 		info.ASN = asn
 		info.Org = org
 	}
+	qqwry := r.qqwryDB
 	r.mu.RUnlock()
+
+	var qqwryOrgHint string
+	if qqwry != nil && addr.Is4() {
+		if countryRaw, areaRaw, ok := qqwry.LookupIPv4(addr.As4()); ok {
+			qCode, qName, qCity, qOrg, isChinaRegion := parseQQWryLocation(countryRaw, areaRaw)
+			normMMDBCode := normalizeCountryCode(info.CountryCode)
+			mmdbIsChina := normMMDBCode == "CN" || normMMDBCode == "HK" || normMMDBCode == "MO" || normMMDBCode == "TW"
+
+			if (mmdbIsChina && (isChinaRegion || qCode == "")) || (normMMDBCode == "" && isChinaRegion) {
+				if isChinaRegion {
+					if qCode != "" && (normMMDBCode == "" || mmdbIsChina) {
+						info.CountryCode = qCode
+					}
+					if qName != "" {
+						info.CountryName = qName
+					}
+					if qCity != "" {
+						info.City = qCity
+					}
+				}
+				if info.Org == "" && qOrg != "" {
+					info.Org = qOrg
+				}
+				if qOrg != "" {
+					qqwryOrgHint = qOrg
+				}
+			} else if normMMDBCode == "" && (qCode != "" || qName != "") {
+				if qCode != "" {
+					info.CountryCode = qCode
+				}
+				if qName != "" {
+					info.CountryName = qName
+				}
+				if info.City == "" && qCity != "" {
+					info.City = qCity
+				}
+				if info.Org == "" && qOrg != "" {
+					info.Org = qOrg
+				}
+				if qOrg != "" {
+					qqwryOrgHint = qOrg
+				}
+			}
+		}
+	}
 
 	// Graceful fallback heuristics when one or both MMDB databases are unavailable or have no record.
 	if info.CountryCode == "" || info.ASN == 0 || info.Org == "" {
@@ -287,6 +388,9 @@ func (r *Resolver) LookupIP(ip string) model.GeoInfo {
 	}
 
 	info.CarrierTag = IdentifyCarrier(info.IP, info.ASN, info.Org)
+	if info.CarrierTag == "" && qqwryOrgHint != "" {
+		info.CarrierTag = IdentifyCarrier(info.IP, 0, qqwryOrgHint)
+	}
 	return info
 }
 
@@ -302,6 +406,13 @@ func (r *Resolver) targetASNPath() string {
 		return r.asnPath
 	}
 	return filepath.Join(r.geoDir, defaultASNFile)
+}
+
+func (r *Resolver) targetQQWryPath() string {
+	if r.qqwryPath != "" {
+		return r.qqwryPath
+	}
+	return filepath.Join(r.geoDir, defaultQQWryFile)
 }
 
 func (r *Resolver) findCountryFile() string {
@@ -341,6 +452,24 @@ func (r *Resolver) findASNFile() string {
 	return ""
 }
 
+func (r *Resolver) findQQWryFile() string {
+	candidates := []string{}
+	if r.qqwryPath != "" {
+		candidates = append(candidates, r.qqwryPath)
+	}
+	candidates = append(candidates,
+		filepath.Join(r.geoDir, defaultQQWryFile),
+		filepath.Join(r.geoDir, "qqwry_lastest.dat"),
+		filepath.Join(r.geoDir, "QQWry.dat"),
+	)
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			return p
+		}
+	}
+	return ""
+}
+
 func openMMDBWithStat(path string) (*maxminddb.Reader, int64, string, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -362,26 +491,43 @@ func openMMDBWithStat(path string) (*maxminddb.Reader, int64, string, error) {
 	return reader, fi.Size(), fi.ModTime().UTC().Format(time.RFC3339), nil
 }
 
-func buildStatusMessage(countryLoaded, asnLoaded bool, countryErr, asnErr error) string {
+func buildStatusMessage(countryLoaded, asnLoaded, qqwryLoaded bool, countryErr, asnErr, qqwryErr error) string {
+	var base string
 	switch {
 	case countryLoaded && asnLoaded:
-		return "离线 Country 与 ASN 数据库均已加载"
+		if qqwryLoaded {
+			return "离线 Country、ASN 与纯真国内 IP 数据库均已加载"
+		}
+		base = "离线 Country 与 ASN 数据库均已加载"
 	case countryLoaded && !asnLoaded:
 		if asnErr != nil {
-			return fmt.Sprintf("Country 数据库已加载；ASN 加载失败（已启用兜底）: %v", asnErr)
+			base = fmt.Sprintf("Country 数据库已加载；ASN 加载失败（已启用兜底）: %v", asnErr)
+		} else {
+			base = "Country 数据库已加载；缺少 ASN 数据库（已启用内置骨干网兜底）"
 		}
-		return "Country 数据库已加载；缺少 ASN 数据库（已启用内置骨干网兜底）"
 	case !countryLoaded && asnLoaded:
 		if countryErr != nil {
-			return fmt.Sprintf("ASN 数据库已加载；Country 加载失败（已启用兜底）: %v", countryErr)
+			base = fmt.Sprintf("ASN 数据库已加载；Country 加载失败（已启用兜底）: %v", countryErr)
+		} else {
+			base = "ASN 数据库已加载；缺少 Country 数据库（已启用兜底）"
 		}
-		return "ASN 数据库已加载；缺少 Country 数据库（已启用兜底）"
 	default:
 		if countryErr != nil || asnErr != nil {
-			return fmt.Sprintf("数据库加载异常（已启用内置兜底）: %v %v", countryErr, asnErr)
+			base = fmt.Sprintf("数据库加载异常（已启用内置兜底）: %v %v", countryErr, asnErr)
+		} else if qqwryLoaded {
+			return "纯真国内 IP 数据库已加载；缺少 Country / ASN MMDB（全球路由使用内置兜底）"
+		} else {
+			base = "未检测到离线 MMDB 数据库，当前使用内置启发式兜底；可在后台系统设置页面一键下载"
 		}
-		return "未检测到离线 MMDB 数据库，当前使用内置启发式兜底；可在后台安全与 GeoIP 页面一键下载"
 	}
+
+	if qqwryLoaded {
+		return base + "；纯真国内 IP 数据库已加载"
+	}
+	if qqwryErr != nil {
+		return fmt.Sprintf("%s；纯真国内 IP 库加载失败: %v", base, qqwryErr)
+	}
+	return base
 }
 
 type maxmindCountryRecord struct {

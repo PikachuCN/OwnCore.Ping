@@ -179,6 +179,10 @@ func TestResolverMMDBImportHotReloadAndDownload(t *testing.T) {
 	}
 
 	// 3. DownloadDatabases with mirror fallback and hot-reload
+	qqwryBytes := buildSyntheticQQWryForTest(t, []qqwryTestEntry{
+		{startIP: [4]byte{114, 114, 114, 0}, endIP: [4]byte{114, 114, 114, 255}, country: "江苏省南京市", area: "电信"},
+		{startIP: [4]byte{255, 255, 255, 0}, endIP: [4]byte{255, 255, 255, 255}, country: "纯真网络", area: "2026年04月01日IP数据"},
+	})
 	var hits atomic.Int32
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		hits.Add(1)
@@ -194,6 +198,9 @@ func TestResolverMMDBImportHotReloadAndDownload(t *testing.T) {
 		case "/asn.mmdb":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(asnBytes)
+		case "/qqwry.dat":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(qqwryBytes)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -202,6 +209,7 @@ func TestResolverMMDBImportHotReloadAndDownload(t *testing.T) {
 	r.httpClient = &http.Client{Transport: handlerRoundTripper(handler)}
 	r.countryMirrors = []string{"https://mirror.test/fail", "https://mirror.test/corrupt", "https://mirror.test/meta-country.mmdb"}
 	r.asnMirrors = []string{"https://mirror.test/fail", "https://mirror.test/asn.mmdb"}
+	r.qqwryMirrors = []string{"https://mirror.test/fail", "https://mirror.test/corrupt", "https://mirror.test/qqwry.dat"}
 
 	var progressCount int
 	st, err = r.DownloadDatabases(context.Background(), func(p DownloadProgress) {
@@ -213,7 +221,7 @@ func TestResolverMMDBImportHotReloadAndDownload(t *testing.T) {
 	if progressCount == 0 {
 		t.Fatalf("expected progress callbacks during DownloadDatabases")
 	}
-	if !st.CountryLoaded || !st.ASNLoaded || st.UsingFallback {
+	if !st.CountryLoaded || !st.ASNLoaded || !st.QQWryLoaded || st.UsingFallback {
 		t.Fatalf("unexpected status after download: %+v", st)
 	}
 
@@ -221,8 +229,8 @@ func TestResolverMMDBImportHotReloadAndDownload(t *testing.T) {
 	if reloaded.CountryCode != "HK" || reloaded.CountryName != "香港" {
 		t.Fatalf("expected hot-reloaded Meta-geoip0 HK/香港, got %+v", reloaded)
 	}
-	if hits.Load() != 5 {
-		t.Errorf("expected 5 mirror requests (3 country + 2 asn), got %d", hits.Load())
+	if hits.Load() != 8 {
+		t.Errorf("expected 8 mirror requests (3 country + 2 asn + 3 qqwry), got %d", hits.Load())
 	}
 }
 

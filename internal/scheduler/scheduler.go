@@ -3,11 +3,13 @@ package scheduler
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
 	"owncore.ping/internal/hub"
 	"owncore.ping/internal/model"
+	"owncore.ping/internal/network"
 	"owncore.ping/internal/store"
 )
 
@@ -37,6 +39,8 @@ type Options struct {
 	StaleNodeTimeout          time.Duration
 	WindowReportCheckInterval time.Duration
 	WindowReportGracePeriod   time.Duration
+	PublicIPRefreshInterval   time.Duration
+	PublicIPDetector          func(ctx context.Context) (string, error)
 	ReportNotifier            WindowReportNotifier
 	NowFunc                   func() time.Time
 	LocalCapabilities         *model.NodeCapabilities
@@ -54,9 +58,10 @@ type Scheduler struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 
-	mu          sync.Mutex
-	started     bool
-	roundCounts map[string]int
+	mu             sync.Mutex
+	started        bool
+	roundCounts    map[string]int
+	centerPublicIP string
 }
 
 // New creates a Scheduler bound to store, hub, and an optional local network prober.
@@ -76,6 +81,12 @@ func New(st *store.Store, h *hub.Hub, prober LocalProber, opts Options) *Schedul
 	if opts.WindowReportGracePeriod <= 0 {
 		opts.WindowReportGracePeriod = 2 * time.Minute
 	}
+	if opts.PublicIPRefreshInterval <= 0 {
+		opts.PublicIPRefreshInterval = 15 * time.Minute
+	}
+	if opts.PublicIPDetector == nil {
+		opts.PublicIPDetector = network.DetectPublicIP
+	}
 	if opts.NowFunc == nil {
 		opts.NowFunc = time.Now
 	}
@@ -87,6 +98,59 @@ func New(st *store.Store, h *hub.Hub, prober LocalProber, opts Options) *Schedul
 		configCh:    make(chan struct{}, 1),
 		roundCounts: make(map[string]int),
 	}
+}
+
+// CenterPublicIP returns the latest cached public egress IP detected for the built-in Center node.
+func (s *Scheduler) CenterPublicIP() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.centerPublicIP
+}
+
+// RefreshCenterPublicIP detects Center's public egress IP, caches it, and persists it onto the built-in
+// center node record regardless of whether CenterProbeEnabled is true.
+func (s *Scheduler) RefreshCenterPublicIP(ctx context.Context) string {
+	if s.opts.PublicIPDetector == nil {
+		return s.CenterPublicIP()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	detCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ip, err := s.opts.PublicIPDetector(detCtx)
+	cancel()
+	if err != nil {
+		return s.CenterPublicIP()
+	}
+	ip = strings.TrimSpace(ip)
+	if !network.IsPublicIP(ip) {
+		return s.CenterPublicIP()
+	}
+
+	s.mu.Lock()
+	prev := s.centerPublicIP
+	s.centerPublicIP = ip
+	s.mu.Unlock()
+
+	if ip != prev {
+		log.Printf("[scheduler] detected center public egress IP: %s", ip)
+	}
+
+	if s.store != nil {
+		pCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.store.UpdateNodeHeartbeat(
+			pCtx,
+			model.DefaultCenterNodeID,
+			model.NodeStatusOnline,
+			"center",
+			ip,
+			s.opts.LocalCapabilities,
+			nil,
+			s.opts.NowFunc().UTC().Unix(),
+		)
+		pCancel()
+	}
+	return ip
 }
 
 // Start launches all background scheduler loops until ctx is canceled or Stop is called.
@@ -101,7 +165,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	s.started = true
 	s.mu.Unlock()
 
-	s.wg.Add(4)
+	s.wg.Add(5)
 	go func() {
 		defer s.wg.Done()
 		s.probeLoop(runCtx)
@@ -117,6 +181,10 @@ func (s *Scheduler) Start(ctx context.Context) {
 	go func() {
 		defer s.wg.Done()
 		s.windowReportLoop(runCtx)
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.publicIPLoop(runCtx)
 	}()
 }
 
@@ -190,7 +258,7 @@ func (s *Scheduler) RunProbeRoundOnce(ctx context.Context) error {
 	}
 
 	nowUnix := time.Now().UTC().Unix()
-	_ = s.store.UpdateNodeHeartbeat(ctx, model.DefaultCenterNodeID, model.NodeStatusOnline, "center", "", s.opts.LocalCapabilities, nil, nowUnix)
+	_ = s.store.UpdateNodeHeartbeat(ctx, model.DefaultCenterNodeID, model.NodeStatusOnline, "center", s.CenterPublicIP(), s.opts.LocalCapabilities, nil, nowUnix)
 
 	targets, err := s.store.ListServersForProbe(ctx, model.DefaultCenterNodeID)
 	if err != nil {
@@ -355,6 +423,23 @@ func (s *Scheduler) staleNodeLoop(ctx context.Context) {
 				log.Printf("[scheduler] stale node scan error: %v", err)
 			}
 			cancel()
+		}
+	}
+}
+
+func (s *Scheduler) publicIPLoop(ctx context.Context) {
+	// Async/non-blocking initial detection at startup.
+	s.RefreshCenterPublicIP(ctx)
+
+	ticker := time.NewTicker(s.opts.PublicIPRefreshInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.RefreshCenterPublicIP(ctx)
 		}
 	}
 }

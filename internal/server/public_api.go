@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"owncore.ping/internal/geo"
 	"owncore.ping/internal/model"
+	"owncore.ping/internal/network"
 	"owncore.ping/internal/store"
 )
 
@@ -67,6 +69,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.enrichMonitorNodesGeo(probes)
 	if privacyEnforced {
 		probes = maskMonitorNodes(probes)
 	}
@@ -78,6 +81,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			st.GeoDir = ""
 			st.CountryPath = ""
 			st.ASNPath = ""
+			st.QQWryPath = ""
 		}
 		geoStatus = &st
 	}
@@ -132,6 +136,9 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "加载服务器总览失败")
 		return
 	}
+
+	s.enrichMonitorNodesGeo(probes)
+	s.enrichServerViewsGeo(servers)
 
 	probeName := "全部汇聚视图"
 	onlineProbes := 0
@@ -251,6 +258,9 @@ func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "加载服务器详情失败")
 		return
 	}
+	s.enrichServerViewGeo(&detail.Summary)
+	detail.PerProbe = detail.Summary.PerProbe
+	s.enrichMonitorNodeGeo(detail.BoundAgent)
 	if isPrivacyEnforced(ctx) {
 		detail = maskServerDetailView(detail)
 	} else {
@@ -287,6 +297,7 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "查询实时服务器列表失败")
 		return
 	}
+	s.enrichServerViewsGeo(servers)
 	alerts, err := s.store.ListAlertEvents(ctx, 60, serverID, fromUnix)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询近期告警事件失败")
@@ -396,6 +407,7 @@ func (s *Server) handleDashboardAgents(w http.ResponseWriter, r *http.Request) {
 			online++
 		}
 	}
+	s.enrichMonitorNodesGeo(agents)
 	if privacy {
 		agents = maskMonitorNodes(agents)
 	}
@@ -442,6 +454,7 @@ func (s *Server) handleDashboardAgentHistory(w http.ResponseWriter, r *http.Requ
 
 	privacy := isPrivacyEnforced(ctx)
 	nodeOut := *node
+	s.enrichMonitorNodeGeo(&nodeOut)
 	if privacy {
 		nodeOut = maskMonitorNode(nodeOut)
 	}
@@ -464,6 +477,7 @@ func (s *Server) handleDashboardReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "生成稳定性汇报失败")
 		return
 	}
+	s.enrichStabilityReportGeo(ctx, report)
 	if isPrivacyEnforced(ctx) {
 		report = maskStabilitySummary(report)
 	} else {
@@ -486,6 +500,7 @@ func (s *Server) handleDashboardReportExport(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "导出稳定性汇报失败")
 		return
 	}
+	s.enrichStabilityReportGeo(ctx, report)
 	if isPrivacyEnforced(ctx) {
 		report = maskStabilitySummary(report)
 	} else {
@@ -641,6 +656,13 @@ func renderStabilityMarkdown(r *model.StabilitySummary) string {
 		if region == "" {
 			region = "-"
 		}
+		if st.EntryCity != "" && st.EntryCity != region {
+			if region == "-" {
+				region = st.EntryCity
+			} else {
+				region += " · " + st.EntryCity
+			}
+		}
 		if st.PrimaryCarrier != "" {
 			region += " / " + st.PrimaryCarrier
 		}
@@ -699,4 +721,246 @@ func round1(v float64) float64 {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// --- Live GeoIP / QQWry Enrichment Helpers ---
+
+func (s *Server) enrichMonitorNodeGeo(n *model.MonitorNode) {
+	if s.geo == nil || n == nil {
+		return
+	}
+	ip := strings.TrimSpace(n.PublicIP)
+	if ip == "" || !network.IsPublicIP(ip) {
+		return
+	}
+	info := s.geo.LookupIP(ip)
+	if !info.IsPrivate {
+		n.PublicIPGeo = &info
+	}
+}
+
+func (s *Server) enrichMonitorNodesGeo(nodes []model.MonitorNode) {
+	if s.geo == nil {
+		return
+	}
+	for i := range nodes {
+		s.enrichMonitorNodeGeo(&nodes[i])
+	}
+}
+
+func (s *Server) enrichTracerouteSnapshotLive(tr *model.TracerouteSnapshot, fallbackPublicIP string) {
+	if s.geo == nil || tr == nil {
+		return
+	}
+	entryIP := ""
+	switch {
+	case network.IsPublicIP(tr.ResolvedIP):
+		entryIP = strings.TrimSpace(tr.ResolvedIP)
+	case network.IsPublicIP(fallbackPublicIP):
+		entryIP = strings.TrimSpace(fallbackPublicIP)
+	}
+	if entryIP != "" {
+		info := s.geo.LookupIP(entryIP)
+		if !info.IsPrivate {
+			if tr.EntryCountryName == "内网/保留" {
+				tr.EntryCountryName = ""
+			}
+			if info.CountryCode != "" {
+				tr.EntryCountry = info.CountryCode
+			}
+			if info.CountryName != "" {
+				tr.EntryCountryName = info.CountryName
+			}
+			if info.City != "" {
+				tr.EntryCity = info.City
+			}
+			if info.ASN != 0 {
+				tr.EntryASN = info.ASN
+			}
+			if info.Org != "" {
+				tr.EntryOrg = info.Org
+			}
+			if tr.PrimaryCarrier == "" && info.CarrierTag != "" {
+				tr.PrimaryCarrier = info.CarrierTag
+			}
+		}
+	}
+
+	for i := range tr.Hops {
+		h := &tr.Hops[i]
+		if h.Timeout || h.IP == "" || h.IsPrivate || !network.IsPublicIP(h.IP) {
+			continue
+		}
+		hInfo := s.geo.LookupIP(h.IP)
+		if hInfo.IsPrivate {
+			continue
+		}
+		if hInfo.CountryCode != "" {
+			h.CountryCode = hInfo.CountryCode
+		}
+		if hInfo.CountryName != "" {
+			h.CountryName = hInfo.CountryName
+		}
+		if hInfo.City != "" {
+			h.City = hInfo.City
+		}
+		if hInfo.ASN != 0 {
+			h.ASN = hInfo.ASN
+		}
+		if hInfo.Org != "" {
+			h.Org = hInfo.Org
+		}
+		if hInfo.CarrierTag != "" {
+			h.CarrierTag = hInfo.CarrierTag
+		}
+	}
+}
+
+func (s *Server) enrichServerViewGeo(v *model.AggregatedServerView) {
+	if s.geo == nil || v == nil {
+		return
+	}
+
+	var boundAgentPublicIP string
+	if v.BoundAgent != nil {
+		s.enrichMonitorNodeGeo(v.BoundAgent)
+		if network.IsPublicIP(v.BoundAgent.PublicIP) {
+			boundAgentPublicIP = strings.TrimSpace(v.BoundAgent.PublicIP)
+		}
+	}
+
+	lookupIP := ""
+	switch {
+	case network.IsPublicIP(v.ResolvedIP):
+		lookupIP = strings.TrimSpace(v.ResolvedIP)
+	case boundAgentPublicIP != "":
+		// Fallback for internal/LAN servers bound to an Agent with a real public egress IP.
+		lookupIP = boundAgentPublicIP
+	case network.IsPublicIP(v.Server.Host):
+		lookupIP = strings.TrimSpace(v.Server.Host)
+	}
+
+	if lookupIP != "" {
+		info := s.geo.LookupIP(lookupIP)
+		if !info.IsPrivate {
+			if v.EntryCountryName == "内网/保留" {
+				v.EntryCountryName = ""
+			}
+			if info.CountryCode != "" {
+				v.EntryCountry = info.CountryCode
+			}
+			if info.CountryName != "" {
+				v.EntryCountryName = info.CountryName
+			}
+			if info.City != "" {
+				v.EntryCity = info.City
+			}
+			if info.ASN != 0 {
+				v.EntryASN = info.ASN
+			}
+			if info.Org != "" {
+				v.EntryOrg = info.Org
+			}
+			if v.PrimaryCarrier == "" && info.CarrierTag != "" {
+				v.PrimaryCarrier = info.CarrierTag
+			}
+		}
+	}
+
+	for i := range v.PerProbe {
+		if v.PerProbe[i].LatestTrace != nil {
+			s.enrichTracerouteSnapshotLive(v.PerProbe[i].LatestTrace, boundAgentPublicIP)
+		}
+	}
+}
+
+func (s *Server) enrichServerViewsGeo(views []model.AggregatedServerView) {
+	if s.geo == nil {
+		return
+	}
+	for i := range views {
+		s.enrichServerViewGeo(&views[i])
+	}
+}
+
+func (s *Server) enrichStabilityReportGeo(ctx context.Context, report *model.StabilitySummary) {
+	if s.geo == nil || report == nil {
+		return
+	}
+
+	var boundAgentIPByServer map[string]string
+	loadBoundAgentIPs := func() map[string]string {
+		if boundAgentIPByServer != nil {
+			return boundAgentIPByServer
+		}
+		boundAgentIPByServer = make(map[string]string)
+		if s.store == nil {
+			return boundAgentIPByServer
+		}
+		srvs, err := s.store.ListServers(ctx, true)
+		if err != nil {
+			return boundAgentIPByServer
+		}
+		agents, err := s.store.ListNodes(ctx, "agents")
+		if err != nil {
+			return boundAgentIPByServer
+		}
+		agentIPs := make(map[string]string, len(agents))
+		for _, a := range agents {
+			if network.IsPublicIP(a.PublicIP) {
+				agentIPs[a.ID] = strings.TrimSpace(a.PublicIP)
+			}
+		}
+		for _, srv := range srvs {
+			if srv.BoundAgentID != "" {
+				if ip, ok := agentIPs[srv.BoundAgentID]; ok {
+					boundAgentIPByServer[srv.ID] = ip
+				}
+			}
+		}
+		return boundAgentIPByServer
+	}
+
+	for i := range report.Servers {
+		st := &report.Servers[i]
+		lookupIP := ""
+		switch {
+		case network.IsPublicIP(st.ResolvedIP):
+			lookupIP = strings.TrimSpace(st.ResolvedIP)
+		case network.IsPublicIP(st.Host):
+			lookupIP = strings.TrimSpace(st.Host)
+		default:
+			if ip := loadBoundAgentIPs()[st.ServerID]; network.IsPublicIP(ip) {
+				lookupIP = ip
+			}
+		}
+		if lookupIP == "" {
+			continue
+		}
+		info := s.geo.LookupIP(lookupIP)
+		if info.IsPrivate {
+			continue
+		}
+		if st.EntryCountryName == "内网/保留" {
+			st.EntryCountryName = ""
+		}
+		if info.CountryCode != "" {
+			st.EntryCountry = info.CountryCode
+		}
+		if info.CountryName != "" {
+			st.EntryCountryName = info.CountryName
+		}
+		if info.City != "" {
+			st.EntryCity = info.City
+		}
+		if info.ASN != 0 {
+			st.EntryASN = info.ASN
+		}
+		if info.Org != "" {
+			st.EntryOrg = info.Org
+		}
+		if st.PrimaryCarrier == "" && info.CarrierTag != "" {
+			st.PrimaryCarrier = info.CarrierTag
+		}
+	}
 }

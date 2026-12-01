@@ -52,10 +52,16 @@ export function AdminSystemPage({
   const [changingPwd, setChangingPwd] = useState(false)
 
   // GeoDB operations
-  const [downloadingGeo, setDownloadingGeo] = useState(false)
-  const [uploadingKind, setUploadingKind] = useState<'country' | 'asn' | null>(null)
+  const [downloadingTarget, setDownloadingTarget] = useState<
+    'all' | 'country' | 'asn' | 'qqwry' | null
+  >(null)
+  const [uploadingKind, setUploadingKind] = useState<
+    'country' | 'asn' | 'qqwry' | null
+  >(null)
   const countryFileRef = useRef<HTMLInputElement | null>(null)
   const asnFileRef = useRef<HTMLInputElement | null>(null)
+  const qqwryFileRef = useRef<HTMLInputElement | null>(null)
+  const downloadingGeo = downloadingTarget !== null
 
   useEffect(() => {
     let cancelled = false
@@ -121,33 +127,49 @@ export function AdminSystemPage({
     }
   }
 
-  const handleDownloadGeo = async (target: 'all' | 'country' | 'asn' = 'all') => {
-    setDownloadingGeo(true)
+  const handleDownloadGeo = async (
+    target: 'all' | 'country' | 'asn' | 'qqwry' = 'all',
+  ) => {
+    setDownloadingTarget(target)
     try {
       const status = await api.downloadGeoDBs(target)
       setGeoStatus(status)
       onGeoStatusChanged(status)
-      onNotify('success', '离线 GeoIP / ASN 数据库更新完成', status.message)
+      const label =
+        target === 'qqwry'
+          ? '纯真国内 IP 库更新完成'
+          : target === 'country'
+            ? 'Country 地理库更新完成'
+            : target === 'asn'
+              ? 'ASN 运营商库更新完成'
+              : '离线 GeoIP / ASN 与纯真国内 IP 库更新完成'
+      onNotify('success', label, status.message)
     } catch (err) {
-      onNotify('error', '在线下载 GeoDB 失败', extractErrorMessage(err))
+      onNotify('error', '在线下载离线 IP 库失败', extractErrorMessage(err))
     } finally {
-      setDownloadingGeo(false)
+      setDownloadingTarget(null)
     }
   }
 
-  const handleUploadGeo = async (kind: 'country' | 'asn', file?: File | null) => {
+  const handleUploadGeo = async (
+    kind: 'country' | 'asn' | 'qqwry',
+    file?: File | null,
+  ) => {
     if (!file) return
     setUploadingKind(kind)
     try {
       const status = await api.uploadGeoDB(kind, file)
       setGeoStatus(status)
       onGeoStatusChanged(status)
-      onNotify(
-        'success',
-        `已成功导入 ${kind === 'country' ? 'Country' : 'ASN'} MMDB 数据库`,
-      )
+      const label =
+        kind === 'country'
+          ? 'Country MMDB 数据库'
+          : kind === 'asn'
+            ? 'ASN MMDB 数据库'
+            : '纯真国内 IP 库 (qqwry.dat)'
+      onNotify('success', `已成功导入 ${label}`)
     } catch (err) {
-      onNotify('error', '上传 MMDB 文件失败', extractErrorMessage(err))
+      onNotify('error', '上传离线 IP 数据库文件失败', extractErrorMessage(err))
     } finally {
       setUploadingKind(null)
     }
@@ -166,7 +188,7 @@ export function AdminSystemPage({
       <PageHeader
         step="05"
         title="安全访问控制与离线 GeoIP 数据库"
-        description="控制全站公开/私有访问边界、游客隐私脱敏策略、管理员凭证以及 MaxMind 离线 MMDB 库"
+        description="控制全站公开/私有访问边界、游客隐私脱敏策略、管理员凭证以及 MaxMind MMDB 与纯真国内离线 IP 库"
         actions={
           <Button
             variant="accent"
@@ -275,55 +297,76 @@ export function AdminSystemPage({
         </div>
       </SurfaceCard>
 
-      {/* Offline GeoIP / ASN MMDB Management */}
+      {/* Offline GeoIP / ASN MMDB + QQWry Management */}
       <SurfaceCard padding="md" className="space-y-4">
         <SectionHeader
           icon={<Database className="h-3.5 w-3.5" />}
-          title="离线 GeoIP2 / ASN 数据库（MMDB）"
-          subtitle="用于离线精准识别每跳路由的国家、城市、ASN 与 CN2 GIA / 9929 / CMIN2 骨干网标签，支持热重载"
+          title="离线 GeoIP2 / ASN 与纯真国内 IP 库"
+          subtitle="用于离线精准识别每跳路由与节点的国家、国内省市区运营商、ASN 与 CN2 GIA / 9929 / CMIN2 骨干网标签，支持热重载"
           right={
             <Button
               variant="accent"
               size="xs"
-              loading={downloadingGeo}
+              loading={downloadingTarget === 'all'}
+              disabled={downloadingGeo && downloadingTarget !== 'all'}
               onClick={() => void handleDownloadGeo('all')}
             >
-              {!downloadingGeo && <Download className="h-3.5 w-3.5" />}
-              <span>{downloadingGeo ? '正在多镜像下载...' : '一键在线更新全部'}</span>
+              {downloadingTarget !== 'all' && <Download className="h-3.5 w-3.5" />}
+              <span>
+                {downloadingTarget === 'all' ? '正在多镜像下载...' : '一键在线更新全部'}
+              </span>
             </Button>
           }
         />
 
         {geoStatus && (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             {/* Country MMDB */}
-            <SurfaceCard padding="sm" tone="subtle" className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+            <SurfaceCard
+              padding="sm"
+              tone="subtle"
+              className="flex flex-col justify-between gap-2.5"
+            >
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
                     Country 地理库 (country.mmdb)
                   </span>
+                  <Badge
+                    tone={geoStatus.countryLoaded ? 'emerald' : 'amber'}
+                    dot
+                    size="xs"
+                  >
+                    {geoStatus.countryLoaded ? '已加载' : '未就绪'}
+                  </Badge>
                 </div>
-                <Badge
-                  tone={geoStatus.countryLoaded ? 'emerald' : 'amber'}
-                  dot
-                  size="xs"
-                >
-                  {geoStatus.countryLoaded ? '已加载' : '未就绪'}
-                </Badge>
+                <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <div>
+                    体积：
+                    {geoStatus.countrySize > 0
+                      ? formatBytes(geoStatus.countrySize)
+                      : '—'}
+                  </div>
+                  <div>
+                    更新：
+                    {geoStatus.countryUpdatedAt
+                      ? formatDateTime(geoStatus.countryUpdatedAt)
+                      : '—'}
+                  </div>
+                </div>
+                <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                  负责全球 IPv4 / IPv6 国家与地区代码归属判定，支持地图汇聚与绕路识别。
+                </p>
               </div>
-              <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
-                <div>体积：{geoStatus.countrySize > 0 ? formatBytes(geoStatus.countrySize) : '—'}</div>
-                <div>更新：{geoStatus.countryUpdatedAt ? formatDateTime(geoStatus.countryUpdatedAt) : '—'}</div>
-              </div>
-              <div className="flex items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button
                   variant="secondary"
                   size="xs"
-                  loading={downloadingGeo}
+                  loading={downloadingTarget === 'country'}
+                  disabled={downloadingGeo && downloadingTarget !== 'country'}
                   onClick={() => void handleDownloadGeo('country')}
                 >
-                  <Download className="h-3 w-3" />
+                  {downloadingTarget !== 'country' && <Download className="h-3 w-3" />}
                   <span>在线下载</span>
                 </Button>
                 <input
@@ -349,33 +392,49 @@ export function AdminSystemPage({
             </SurfaceCard>
 
             {/* ASN MMDB */}
-            <SurfaceCard padding="sm" tone="subtle" className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+            <SurfaceCard
+              padding="sm"
+              tone="subtle"
+              className="flex flex-col justify-between gap-2.5"
+            >
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
                     ASN 运营商库 (GeoLite2-ASN.mmdb)
                   </span>
+                  <Badge
+                    tone={geoStatus.asnLoaded ? 'emerald' : 'amber'}
+                    dot
+                    size="xs"
+                  >
+                    {geoStatus.asnLoaded ? '已加载' : '未就绪'}
+                  </Badge>
                 </div>
-                <Badge
-                  tone={geoStatus.asnLoaded ? 'emerald' : 'amber'}
-                  dot
-                  size="xs"
-                >
-                  {geoStatus.asnLoaded ? '已加载' : '未就绪'}
-                </Badge>
+                <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <div>
+                    体积：
+                    {geoStatus.asnSize > 0 ? formatBytes(geoStatus.asnSize) : '—'}
+                  </div>
+                  <div>
+                    更新：
+                    {geoStatus.asnUpdatedAt
+                      ? formatDateTime(geoStatus.asnUpdatedAt)
+                      : '—'}
+                  </div>
+                </div>
+                <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                  提供自治系统编号（ASN）与机构名称，用于识别 CN2 GIA / 9929 / CMIN2 骨干网。
+                </p>
               </div>
-              <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
-                <div>体积：{geoStatus.asnSize > 0 ? formatBytes(geoStatus.asnSize) : '—'}</div>
-                <div>更新：{geoStatus.asnUpdatedAt ? formatDateTime(geoStatus.asnUpdatedAt) : '—'}</div>
-              </div>
-              <div className="flex items-center gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button
                   variant="secondary"
                   size="xs"
-                  loading={downloadingGeo}
+                  loading={downloadingTarget === 'asn'}
+                  disabled={downloadingGeo && downloadingTarget !== 'asn'}
                   onClick={() => void handleDownloadGeo('asn')}
                 >
-                  <Download className="h-3 w-3" />
+                  {downloadingTarget !== 'asn' && <Download className="h-3 w-3" />}
                   <span>在线下载</span>
                 </Button>
                 <input
@@ -396,6 +455,85 @@ export function AdminSystemPage({
                 >
                   <Upload className="h-3 w-3" />
                   <span>本地上传 .mmdb</span>
+                </Button>
+              </div>
+            </SurfaceCard>
+
+            {/* QQWry Domestic China IP DB */}
+            <SurfaceCard
+              padding="sm"
+              tone="subtle"
+              className="flex flex-col justify-between gap-2.5"
+            >
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                    纯真国内 IP 库 (qqwry.dat)
+                  </span>
+                  <Badge
+                    tone={geoStatus.qqwryLoaded ? 'emerald' : 'amber'}
+                    dot
+                    size="xs"
+                  >
+                    {geoStatus.qqwryLoaded ? '已加载' : '未就绪'}
+                  </Badge>
+                </div>
+                <div className="num-tabular space-y-0.5 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <div>
+                    体积：
+                    {geoStatus.qqwrySize && geoStatus.qqwrySize > 0
+                      ? formatBytes(geoStatus.qqwrySize)
+                      : '—'}
+                  </div>
+                  <div className="truncate" title={geoStatus.qqwryVersion || ''}>
+                    版本：{geoStatus.qqwryVersion || '—'}
+                  </div>
+                  <div>
+                    记录数：
+                    {geoStatus.qqwryRecordCount
+                      ? geoStatus.qqwryRecordCount.toLocaleString()
+                      : '—'}
+                  </div>
+                  <div>
+                    更新：
+                    {geoStatus.qqwryUpdatedAt
+                      ? formatDateTime(geoStatus.qqwryUpdatedAt)
+                      : '—'}
+                  </div>
+                </div>
+                <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                  针对国内 IPv4 自动补充省/市/区及运营商详情，数据源兼容 out0fmemory/qqwry.dat
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={downloadingTarget === 'qqwry'}
+                  disabled={downloadingGeo && downloadingTarget !== 'qqwry'}
+                  onClick={() => void handleDownloadGeo('qqwry')}
+                >
+                  {downloadingTarget !== 'qqwry' && <Download className="h-3 w-3" />}
+                  <span>在线下载</span>
+                </Button>
+                <input
+                  ref={qqwryFileRef}
+                  type="file"
+                  accept=".dat"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleUploadGeo('qqwry', e.target.files?.[0])
+                    e.target.value = ''
+                  }}
+                />
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={uploadingKind === 'qqwry'}
+                  onClick={() => qqwryFileRef.current?.click()}
+                >
+                  <Upload className="h-3 w-3" />
+                  <span>本地上传 .dat</span>
                 </Button>
               </div>
             </SurfaceCard>

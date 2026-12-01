@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -293,8 +294,12 @@ func (s *Store) UpdateNodeHeartbeat(
 	if strings.TrimSpace(version) != "" {
 		curVersion = strings.TrimSpace(version)
 	}
-	if strings.TrimSpace(publicIP) != "" {
-		curIP = strings.TrimSpace(publicIP)
+	if incomingIP := strings.TrimSpace(publicIP); incomingIP != "" {
+		// Always prefer a public IP over a private/loopback IP:
+		// accept any incoming public IP, and never overwrite an existing public IP with a non-public one.
+		if isPublicIPString(incomingIP) || !isPublicIPString(curIP) {
+			curIP = incomingIP
+		}
 	}
 	if caps != nil {
 		curCaps = marshalJSONOrDefault(caps, "{}")
@@ -400,4 +405,42 @@ func scanMonitorNode(sc rowScanner) (model.MonitorNode, error) {
 		}
 	}
 	return n, nil
+}
+
+var storeNonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("100::/64"),
+}
+
+func isPublicIPString(ipStr string) bool {
+	clean := strings.TrimSpace(ipStr)
+	if strings.HasPrefix(clean, "[") && strings.HasSuffix(clean, "]") {
+		clean = clean[1 : len(clean)-1]
+	}
+	if clean == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(clean)
+	if err != nil || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	for _, p := range storeNonPublicPrefixes {
+		if p.Contains(addr) {
+			return false
+		}
+	}
+	return true
 }

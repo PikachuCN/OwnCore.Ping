@@ -270,11 +270,17 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowUnix := time.Now().UTC().Unix()
-	_ = h.store.UpdateNodeHeartbeat(connCtx, node.ID, model.NodeStatusOnline, node.Version, remoteIP, nil, nil, nowUnix)
+	ipForConnect := ""
+	if remoteIP != "" {
+		if network.IsPublicIP(remoteIP) || !network.IsPublicIP(nc.node.PublicIP) {
+			ipForConnect = remoteIP
+		}
+	}
+	_ = h.store.UpdateNodeHeartbeat(connCtx, node.ID, model.NodeStatusOnline, node.Version, ipForConnect, nil, nil, nowUnix)
 	nc.node.Status = model.NodeStatusOnline
 	nc.node.LastSeenUnix = nowUnix
-	if remoteIP != "" && nc.node.PublicIP == "" {
-		nc.node.PublicIP = remoteIP
+	if ipForConnect != "" {
+		nc.node.PublicIP = ipForConnect
 	}
 
 	if eng := h.getAlertEngine(); eng != nil {
@@ -399,9 +405,19 @@ func (h *Hub) handleHello(ctx context.Context, nc *nodeConn, env protocol.Envelo
 		return
 	}
 
-	pubIP := strings.TrimSpace(hello.PublicIP)
-	if pubIP == "" {
+	helloIP := strings.TrimSpace(hello.PublicIP)
+	var pubIP string
+	switch {
+	case network.IsPublicIP(helloIP):
+		pubIP = helloIP
+	case network.IsPublicIP(nc.remoteIP):
 		pubIP = nc.remoteIP
+	case !network.IsPublicIP(nc.node.PublicIP):
+		if helloIP != "" {
+			pubIP = helloIP
+		} else if nc.remoteIP != "" {
+			pubIP = nc.remoteIP
+		}
 	}
 	nowUnix := time.Now().UTC().Unix()
 	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, hello.Version, pubIP, &hello.Capabilities, hello.HostMeta, nowUnix)
@@ -452,7 +468,16 @@ func (h *Hub) handleHeartbeat(ctx context.Context, nc *nodeConn, env protocol.En
 	nc.node.LastSeenUnix = nowUnix
 	nc.node.Status = model.NodeStatusOnline
 
-	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", "", &caps, nil, nowUnix)
+	hbIP := strings.TrimSpace(hb.PublicIP)
+	var ipUpdate string
+	if hbIP != "" {
+		if network.IsPublicIP(hbIP) || !network.IsPublicIP(nc.node.PublicIP) {
+			ipUpdate = hbIP
+			nc.node.PublicIP = hbIP
+		}
+	}
+
+	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", ipUpdate, &caps, nil, nowUnix)
 	if env.RequestID != "" {
 		h.sendEnvelope(nc, protocol.MsgPong, env.RequestID, map[string]int64{"serverTime": nowUnix})
 	}
