@@ -38,11 +38,9 @@ var defaultASNMirrors = []string{
 }
 
 var defaultQQWryMirrors = []string{
-	"https://raw.githubusercontent.com/out0fmemory/qqwry.dat/master/qqwry_lastest.dat",
-	"https://cdn.jsdelivr.net/gh/out0fmemory/qqwry.dat@master/qqwry_lastest.dat",
-	"https://fastly.jsdelivr.net/gh/out0fmemory/qqwry.dat@master/qqwry_lastest.dat",
 	"https://github.com/metowolf/qqwry.dat/releases/latest/download/qqwry.dat",
-	"https://cdn.jsdelivr.net/gh/metowolf/qqwry.dat@latest/qqwry.dat",
+	"https://ghfast.top/https://github.com/metowolf/qqwry.dat/releases/latest/download/qqwry.dat",
+	"https://gh-proxy.com/https://github.com/metowolf/qqwry.dat/releases/latest/download/qqwry.dat",
 }
 
 // DownloadDatabases downloads open-source country.mmdb, GeoLite2-ASN.mmdb, and qqwry.dat atomically

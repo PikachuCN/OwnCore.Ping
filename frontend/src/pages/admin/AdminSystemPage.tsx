@@ -544,7 +544,7 @@ export function AdminSystemPage({
                   </div>
                 </div>
                 <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
-                  针对国内 IPv4 自动补充省/市/区及运营商详情，数据源兼容 out0fmemory/qqwry.dat
+                  针对国内 IPv4 自动补充省/市/区及运营商详情，数据源使用 metowolf/qqwry.dat
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 pt-1">

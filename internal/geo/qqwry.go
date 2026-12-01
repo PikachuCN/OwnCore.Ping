@@ -374,6 +374,31 @@ func trimLocationSeparators(s string) string {
 	return strings.TrimLeft(s, " \t-–—·•/|\\,:;")
 }
 
+// formatQQWrySubRegion normalizes metowolf/qqwry.dat en-dash/em-dash hierarchies
+// (e.g. "广东–广州–番禺区" -> "广东 广州 番禺区", "北京–北京" -> "北京",
+// "上海–上海–青浦区" -> "上海 青浦区") while leaving classic unseparated strings untouched.
+func formatQQWrySubRegion(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || !strings.ContainsAny(s, "–—") {
+		return s
+	}
+	rawParts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '–' || r == '—'
+	})
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if len(parts) > 0 && parts[len(parts)-1] == p {
+			continue
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, " ")
+}
+
 // parseQQWryLocation parses raw QQWry country and area fields into normalized country code,
 // Chinese country name, detailed city/province string, ISP/organization string, and whether
 // the entry represents China (CN, HK, MO, TW).
@@ -403,11 +428,11 @@ func parseQQWryLocation(countryRaw, areaRaw string) (countryCode, countryName, c
 	// Recognize all 31 mainland China provinces, municipalities, and autonomous regions.
 	for _, prov := range chinaMainlandProvinces {
 		if strings.HasPrefix(country, prov) {
-			return "CN", "中国", country, org, true
+			return "CN", "中国", formatQQWrySubRegion(country), org, true
 		}
 	}
 
-	// Recognize leading "中国" prefix (e.g. "中国广东省深圳市", "中国 浙江省 杭州市", "中国电信").
+	// Recognize leading "中国" prefix (e.g. "中国–广东–深圳", "中国广东省深圳市", "中国电信").
 	if strings.HasPrefix(country, "中国") {
 		rest := trimLocationSeparators(strings.TrimPrefix(country, "中国"))
 		if rest == "" {
@@ -432,14 +457,14 @@ func parseQQWryLocation(countryRaw, areaRaw string) (countryCode, countryName, c
 		if sub, matched := stripRegionPrefix(rest, "台湾"); matched {
 			return "TW", "台湾", formatTaiwanCity(sub), org, true
 		}
-		return "CN", "中国", rest, org, true
+		return "CN", "中国", formatQQWrySubRegion(rest), org, true
 	}
 
 	// Graceful foreign country matching against Chinese country names (longest prefix first).
 	for _, alias := range foreignCountryAliases {
 		if strings.HasPrefix(country, alias.name) {
 			rest := trimLocationSeparators(strings.TrimPrefix(country, alias.name))
-			return alias.code, alias.name, rest, org, false
+			return alias.code, alias.name, formatQQWrySubRegion(rest), org, false
 		}
 	}
 
@@ -458,9 +483,12 @@ func stripRegionPrefix(s string, prefixes ...string) (string, bool) {
 
 func formatSpecialRegionCity(base, rest string) string {
 	rest = strings.TrimPrefix(rest, "特别行政区")
-	rest = trimLocationSeparators(rest)
-	if rest == "" {
+	rest = formatQQWrySubRegion(trimLocationSeparators(rest))
+	if rest == "" || rest == base {
 		return base
+	}
+	if strings.Contains(rest, " ") {
+		return base + " " + rest
 	}
 	return base + rest
 }
@@ -468,9 +496,12 @@ func formatSpecialRegionCity(base, rest string) string {
 func formatTaiwanCity(rest string) string {
 	rest = strings.TrimPrefix(rest, "省")
 	rest = strings.TrimPrefix(rest, "地区")
-	rest = trimLocationSeparators(rest)
-	if rest == "" {
+	rest = formatQQWrySubRegion(trimLocationSeparators(rest))
+	if rest == "" || rest == "台湾" {
 		return "台湾"
+	}
+	if strings.Contains(rest, " ") {
+		return "台湾 " + rest
 	}
 	return "台湾" + rest
 }

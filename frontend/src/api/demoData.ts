@@ -130,10 +130,10 @@ export const DEMO_GEO_STATUS: GeoDBStatus = {
   asnUpdatedAt: ISO_NOW,
   qqwryLoaded: true,
   qqwryPath: './data/geo/qqwry.dat',
-  qqwrySize: 10_240_000,
+  qqwrySize: 27_579_273,
   qqwryUpdatedAt: ISO_NOW,
-  qqwryVersion: '2026年11月30日IP数据',
-  qqwryRecordCount: 562_410,
+  qqwryVersion: '纯真网络 2026年11月25日IP数据',
+  qqwryRecordCount: 1_593_681,
   usingFallback: false,
   message: '离线 Country、ASN 与纯真国内 IP 库均已加载',
 }

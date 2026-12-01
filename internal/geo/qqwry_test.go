@@ -376,6 +376,19 @@ func TestParseQQWryLocation(t *testing.T) {
 		{"澳门", "澳门电讯", "MO", "澳门", "澳门", "澳门电讯", true},
 		{"台湾省台北市", "中华电信", "TW", "台湾", "台湾台北市", "中华电信", true},
 		{"中国台湾", "中华电信", "TW", "台湾", "台湾", "中华电信", true},
+		// metowolf/qqwry.dat CZDB->DAT en-dash hierarchy formats
+		{"中国–江苏–南京", "南京信风网络科技有限公司GreatbitDNS服务器", "CN", "中国", "江苏 南京", "南京信风网络科技有限公司GreatbitDNS服务器", true},
+		{"中国–广东–广州–番禺区", "电信", "CN", "中国", "广东 广州 番禺区", "电信", true},
+		{"中国–北京–北京", "华为云", "CN", "中国", "北京", "华为云", true},
+		{"中国–上海–上海–青浦区", "电信", "CN", "中国", "上海 青浦区", "电信", true},
+		{"中国–天津–天津–滨海新区", "联通", "CN", "中国", "天津 滨海新区", "联通", true},
+		{"中国–重庆–重庆–永川区", "联通", "CN", "中国", "重庆 永川区", "联通", true},
+		{"中国–内蒙古–赤峰–巴林左旗", "联通", "CN", "中国", "内蒙古 赤峰 巴林左旗", "联通", true},
+		{"中国–香港", "UCloud", "HK", "香港", "香港", "UCloud", true},
+		{"中国–澳门", "澳门电讯", "MO", "澳门", "澳门", "澳门电讯", true},
+		{"中国–台湾–彰化县", "Google云计算数据中心", "TW", "台湾", "台湾彰化县", "Google云计算数据中心", true},
+		{"美国–加利福尼亚州–圣克拉拉–山景城", "谷歌公司DNS服务器", "US", "美国", "加利福尼亚州 圣克拉拉 山景城", "谷歌公司DNS服务器", false},
+		{"日本–东京都", "Amazon", "JP", "日本", "东京都", "Amazon", false},
 		{"美国 加利福尼亚州", "Cloudflare", "US", "美国", "加利福尼亚州", "Cloudflare", false},
 		{"日本 东京都", "NTT", "JP", "日本", "东京都", "NTT", false},
 		{"印度尼西亚 雅加达", "Telkom", "ID", "印度尼西亚", "雅加达", "Telkom", false},
@@ -407,6 +420,8 @@ func TestIdentifyCarrierChineseKeywords(t *testing.T) {
 		{"教育网", "教育网 CERNET"},
 		{"中国广电", "中国广电"},
 		{"阿里云", "Alibaba Cloud"},
+		{"阿里巴巴anycast公共DNS", "Alibaba Cloud"},
+		{"谷歌公司DNS服务器", "Google"},
 		{"腾讯云", "Tencent Cloud"},
 		{"华为云", "Huawei Cloud"},
 		{"中华电信", "HiNet"},
@@ -536,7 +551,7 @@ func TestResolverQQWryStandaloneAndAlternateFilename(t *testing.T) {
 		{startIP: [4]byte{255, 255, 255, 0}, endIP: [4]byte{255, 255, 255, 255}, country: "纯真网络", area: "2026年04月01日IP数据"},
 	})
 
-	// Drop qqwry_lastest.dat (out0fmemory/qqwry.dat convention) without any MMDB files.
+	// Drop qqwry_lastest.dat (legacy alternate filename) without any MMDB files.
 	altPath := filepath.Join(dir, "qqwry_lastest.dat")
 	if err := os.WriteFile(altPath, qqwryRaw, 0o644); err != nil {
 		t.Fatal(err)
@@ -656,4 +671,82 @@ func TestValidateQQWryFileAndConcurrentReload(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestDefaultQQWryMirrorsUseMetowolf(t *testing.T) {
+	if len(defaultQQWryMirrors) == 0 {
+		t.Fatal("defaultQQWryMirrors must not be empty")
+	}
+	const wantPrimary = "https://github.com/metowolf/qqwry.dat/releases/latest/download/qqwry.dat"
+	if defaultQQWryMirrors[0] != wantPrimary {
+		t.Fatalf("primary mirror = %q, want %q", defaultQQWryMirrors[0], wantPrimary)
+	}
+	for _, u := range defaultQQWryMirrors {
+		if !strings.Contains(u, "metowolf/qqwry.dat/releases/latest/download/qqwry.dat") {
+			t.Errorf("mirror %q does not target metowolf/qqwry.dat release asset", u)
+		}
+	}
+}
+
+func TestRealQQWryFileFromEnv(t *testing.T) {
+	datPath := strings.TrimSpace(os.Getenv("OWNCORE_TEST_QQWRY_FILE"))
+	if datPath == "" {
+		t.Skip("set OWNCORE_TEST_QQWRY_FILE to run real qqwry.dat verification")
+	}
+	db, size, _, err := OpenQQWry(datPath)
+	if err != nil {
+		t.Fatalf("OpenQQWry(%s): %v", datPath, err)
+	}
+	if size <= 0 || db.RecordCount() < 100000 {
+		t.Fatalf("unexpected real qqwry stats: size=%d records=%d", size, db.RecordCount())
+	}
+	if err := ValidateQQWryFile(datPath); err != nil {
+		t.Fatalf("ValidateQQWryFile: %v", err)
+	}
+
+	dir := t.TempDir()
+	raw, err := os.ReadFile(datPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, defaultQQWryFile), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := NewResolver(dir, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	checks := []struct {
+		ip       string
+		wantCode string
+		wantCity string
+		wantTag  string
+	}{
+		{"114.114.114.114", "CN", "江苏 南京", "电信 163"},
+		{"223.5.5.5", "CN", "浙江 杭州", "Alibaba Cloud"},
+		{"119.29.29.29", "CN", "广东 广州", "Tencent Cloud"},
+		{"180.76.76.76", "CN", "北京", "电信 163"},
+		{"117.131.0.1", "CN", "上海", "移动 CMNET"},
+		{"119.147.15.88", "CN", "广东 深圳", "Tencent Cloud"},
+		{"47.242.185.225", "HK", "香港", "Alibaba Cloud"},
+		{"104.199.160.203", "TW", "台湾彰化县", "Google"},
+		{"202.175.3.8", "MO", "澳门", ""},
+	}
+	for _, tc := range checks {
+		info := res.LookupIP(tc.ip)
+		t.Logf("%-15s -> cc=%q name=%q city=%q org=%q carrier=%q",
+			tc.ip, info.CountryCode, info.CountryName, info.City, info.Org, info.CarrierTag)
+		if info.CountryCode != tc.wantCode || info.City != tc.wantCity {
+			t.Errorf("LookupIP(%s) = cc=%q city=%q, want cc=%q city=%q",
+				tc.ip, info.CountryCode, info.City, tc.wantCode, tc.wantCity)
+		}
+		if tc.wantTag != "" && info.CarrierTag != tc.wantTag {
+			t.Errorf("LookupIP(%s) carrier = %q, want %q", tc.ip, info.CarrierTag, tc.wantTag)
+		}
+		if strings.ContainsAny(info.City, "–—") {
+			t.Errorf("LookupIP(%s) city still contains raw dash separator: %q", tc.ip, info.City)
+		}
+	}
 }
