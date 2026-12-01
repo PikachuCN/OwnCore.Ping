@@ -2066,12 +2066,14 @@ func buildAggregatedView(
 		view.BestProbeNodeID = bestProbe.ID
 		view.BestProbeName = bestProbe.Name
 		view.BestOriginCountry = bestProbe.RegionCode
+		view.BestOriginRegionName = bestProbe.RegionName
 		view.BestOriginLat = bestProbe.Latitude
 		view.BestOriginLng = bestProbe.Longitude
 	} else if len(assignedProbes) > 0 {
 		view.BestProbeNodeID = assignedProbes[0].ID
 		view.BestProbeName = assignedProbes[0].Name
 		view.BestOriginCountry = assignedProbes[0].RegionCode
+		view.BestOriginRegionName = assignedProbes[0].RegionName
 		view.BestOriginLat = assignedProbes[0].Latitude
 		view.BestOriginLng = assignedProbes[0].Longitude
 	}

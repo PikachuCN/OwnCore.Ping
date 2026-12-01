@@ -31,9 +31,12 @@ import {
   formatCountryPathZh,
   getCoordForLocation,
   getCountryNameZh,
+  isCoarseChinaCoord,
+  isCoarseChinaRegionName,
   localizeCountryCodesInText,
   normalizeCountryCode,
   NUMERIC_TO_ISO,
+  resolveChinaCityLocation,
 } from '../utils/geoCoords'
 import { usePrivacy } from '../utils/privacy'
 
@@ -72,15 +75,18 @@ export interface MapServerRoute {
   hops?: RouteHop[]
   originCode?: string
   originName?: string
+  originRegionName?: string
   originLat?: number
   originLng?: number
   extraOrigins?: Array<{
     probeId: string
     probeName: string
     originCode: string
+    originRegionName?: string
     originLat?: number
     originLng?: number
     countryPath?: string[]
+    hops?: RouteHop[]
     latencyMs: number
     reachable: boolean
     isDetour?: boolean
@@ -152,7 +158,7 @@ const precomputedCountries = inhabitedCollection.features.map((f, idx) => {
   }
 })
 
-type RegionPreset = 'auto' | 'world' | 'apac' | 'pacific' | 'eurasia'
+type RegionPreset = 'auto' | 'china' | 'world' | 'apac' | 'pacific' | 'eurasia'
 
 interface ViewTransform {
   scale: number
@@ -161,7 +167,7 @@ interface ViewTransform {
 }
 
 function clampTransform(t: ViewTransform): ViewTransform {
-  const scale = Math.max(1, Math.min(6, t.scale))
+  const scale = Math.max(1, Math.min(10, t.scale))
   if (scale <= 1.01) return { scale: 1, tx: 0, ty: 0 }
   return {
     scale,
@@ -172,6 +178,18 @@ function clampTransform(t: ViewTransform): ViewTransform {
 
 function fixedPresetTransform(preset: Exclude<RegionPreset, 'auto'>): ViewTransform {
   switch (preset) {
+    case 'china': {
+      const center = projection([106.8, 34.0])
+      const scale = 4.6
+      if (center) {
+        return clampTransform({
+          scale,
+          tx: MAP_W / 2 - center[0] * scale,
+          ty: MAP_H / 2 - center[1] * scale,
+        })
+      }
+      return clampTransform({ scale: 4.4, tx: -1280, ty: -420 })
+    }
     case 'apac':
       return clampTransform({ scale: 2.35, tx: -395, ty: -230 })
     case 'pacific':
@@ -196,13 +214,13 @@ function computeAutoFitTransform(points: Array<{ x: number; y: number }>): ViewT
     if (p.y < minY) minY = p.y
     if (p.y > maxY) maxY = p.y
   }
-  const spanX = Math.max(120, maxX - minX)
-  const spanY = Math.max(70, maxY - minY)
-  const padX = Math.max(95, spanX * 0.28)
-  const padY = Math.max(55, spanY * 0.34)
+  const spanX = Math.max(68, maxX - minX)
+  const spanY = Math.max(46, maxY - minY)
+  const padX = Math.max(48, spanX * 0.28)
+  const padY = Math.max(34, spanY * 0.34)
   const boxW = spanX + padX * 2
   const boxH = spanY + padY * 2
-  const scale = Math.max(1, Math.min(2.7, Math.min(MAP_W / boxW, MAP_H / boxH)))
+  const scale = Math.max(1, Math.min(4.8, Math.min(MAP_W / boxW, MAP_H / boxH)))
   if (scale < 1.15) return { scale: 1, tx: 0, ty: 0 }
   const cx = (minX + maxX) / 2
   const cy = (minY + maxY) / 2
@@ -218,10 +236,42 @@ const HUB_LABEL_OFFSET: Record<
   { dx: number; dy: number; anchor: 'start' | 'end' | 'middle' }
 > = {
   CN: { dx: -12, dy: -10, anchor: 'end' },
+  'CN:北京': { dx: -9, dy: -8, anchor: 'end' },
+  'CN:天津': { dx: 10, dy: -4, anchor: 'start' },
+  'CN:上海': { dx: 10, dy: -3, anchor: 'start' },
+  'CN:杭州': { dx: 10, dy: 9, anchor: 'start' },
+  'CN:南京': { dx: -9, dy: -7, anchor: 'end' },
+  'CN:苏州': { dx: -9, dy: 8, anchor: 'end' },
+  'CN:广州': { dx: -10, dy: -6, anchor: 'end' },
+  'CN:深圳': { dx: -10, dy: 8, anchor: 'end' },
+  'CN:东莞': { dx: 10, dy: -7, anchor: 'start' },
+  'CN:佛山': { dx: -10, dy: 10, anchor: 'end' },
+  'CN:成都': { dx: -10, dy: 3, anchor: 'end' },
+  'CN:重庆': { dx: 10, dy: 6, anchor: 'start' },
+  'CN:武汉': { dx: -9, dy: -6, anchor: 'end' },
+  'CN:西安': { dx: -10, dy: -4, anchor: 'end' },
+  'CN:郑州': { dx: -9, dy: -7, anchor: 'end' },
+  'CN:长沙': { dx: -9, dy: 8, anchor: 'end' },
+  'CN:合肥': { dx: -9, dy: 6, anchor: 'end' },
+  'CN:青岛': { dx: 10, dy: 3, anchor: 'start' },
+  'CN:济南': { dx: -9, dy: -5, anchor: 'end' },
+  'CN:厦门': { dx: 10, dy: 6, anchor: 'start' },
+  'CN:福州': { dx: 10, dy: -4, anchor: 'start' },
+  'CN:沈阳': { dx: 10, dy: -3, anchor: 'start' },
+  'CN:大连': { dx: 10, dy: 7, anchor: 'start' },
+  'CN:哈尔滨': { dx: 10, dy: -4, anchor: 'start' },
+  'CN:昆明': { dx: -10, dy: 6, anchor: 'end' },
+  'CN:贵阳': { dx: -10, dy: 8, anchor: 'end' },
+  'CN:南宁': { dx: -10, dy: 9, anchor: 'end' },
+  'CN:海口': { dx: 10, dy: 9, anchor: 'start' },
+  'CN:乌鲁木齐': { dx: 0, dy: -10, anchor: 'middle' },
+  'CN:拉萨': { dx: 0, dy: 12, anchor: 'middle' },
+  'CN:呼和浩特': { dx: -9, dy: -8, anchor: 'end' },
+  'CN:兰州': { dx: -10, dy: -4, anchor: 'end' },
   KR: { dx: 0, dy: -12, anchor: 'middle' },
   JP: { dx: 12, dy: 4, anchor: 'start' },
-  HK: { dx: -11, dy: -2, anchor: 'end' },
-  MO: { dx: -11, dy: 12, anchor: 'end' },
+  HK: { dx: 10, dy: 8, anchor: 'start' },
+  MO: { dx: -10, dy: 13, anchor: 'end' },
   TW: { dx: 11, dy: 4, anchor: 'start' },
   TH: { dx: -11, dy: 4, anchor: 'end' },
   VN: { dx: -10, dy: 10, anchor: 'end' },
@@ -254,8 +304,11 @@ function routeStrokeColor(route: { tested?: boolean; reachable: boolean; isDetou
 }
 
 interface ProjectedPoint {
-  code: string
+  id: string
+  countryCode: string
   name: string
+  fullName: string
+  isCityLevel?: boolean
   lon: number
   lat: number
   x: number
@@ -277,8 +330,11 @@ interface RenderedRoute {
 }
 
 interface HubNode {
-  code: string
+  id: string
+  countryCode: string
   name: string
+  fullName: string
+  isCityLevel?: boolean
   x: number
   y: number
   isOrigin: boolean
@@ -349,21 +405,96 @@ export function WorldRouteMap({
       secondaryPaths: ProjectedPoint[][]
     }> = []
 
-    const toProjected = (
-      code: string,
-      customLonLat?: [number, number],
-    ): ProjectedPoint | null => {
-      const cc = normalizeCountryCode(code)
-      const coord =
-        customLonLat && (customLonLat[0] !== 0 || customLonLat[1] !== 0)
-          ? customLonLat
-          : getCoordForLocation(cc)
+    const resolveProjectedPoint = (opts: {
+      code?: string
+      cityOrRegion?: string
+      fallbackCountryName?: string
+      customLat?: number
+      customLng?: number
+    }): ProjectedPoint | null => {
+      let cc = normalizeCountryCode(opts.code)
+      const cityText = (opts.cityOrRegion ?? '').trim()
+      const hasCustomCoord =
+        opts.customLat !== undefined &&
+        opts.customLng !== undefined &&
+        (Math.abs(opts.customLat) > 0.001 || Math.abs(opts.customLng) > 0.001)
+
+      // China mainland city-level hub resolution so domestic routes render city-to-city arcs.
+      if (cc === 'CN' || (!cc && cityText)) {
+        const cnCity = resolveChinaCityLocation(cityText)
+        if (cnCity) {
+          const useCustom =
+            hasCustomCoord && !isCoarseChinaCoord(opts.customLat, opts.customLng)
+          const coord: [number, number] = useCustom
+            ? [opts.customLng!, opts.customLat!]
+            : [cnCity.lon, cnCity.lat]
+          const xy = projection(coord)
+          if (!xy) return null
+          return {
+            id: cnCity.key,
+            countryCode: 'CN',
+            name: cnCity.shortName,
+            fullName: cnCity.fullName,
+            isCityLevel: true,
+            lon: coord[0],
+            lat: coord[1],
+            x: xy[0],
+            y: xy[1],
+          }
+        }
+        if (
+          cc === 'CN' &&
+          hasCustomCoord &&
+          !isCoarseChinaCoord(opts.customLat, opts.customLng)
+        ) {
+          const coord: [number, number] = [opts.customLng!, opts.customLat!]
+          const xy = projection(coord)
+          if (!xy) return null
+          const label = !isCoarseChinaRegionName(cityText)
+            ? cityText.split(/\s+/)[0]
+            : '中国节点'
+          return {
+            id: `CN:${label}`,
+            countryCode: 'CN',
+            name: label,
+            fullName: cityText || label,
+            isCityLevel: true,
+            lon: coord[0],
+            lat: coord[1],
+            x: xy[0],
+            y: xy[1],
+          }
+        }
+      }
+
+      if (!cc) {
+        const inferredName = getCountryNameZh('', opts.fallbackCountryName || cityText)
+        if (inferredName === '香港') cc = 'HK'
+        else if (inferredName === '澳门') cc = 'MO'
+        else if (inferredName === '台湾') cc = 'TW'
+      }
+
+      const coord = hasCustomCoord
+        ? ([opts.customLng!, opts.customLat!] as [number, number])
+        : getCoordForLocation(cc, cityText)
       if (!coord) return null
       const xy = projection(coord)
       if (!xy) return null
+      const countryZh = getCountryNameZh(cc, opts.fallbackCountryName)
       return {
-        code: cc || 'ORG',
-        name: getCountryNameZh(cc),
+        id: cc || 'ORG',
+        countryCode: cc || 'ORG',
+        name: countryZh,
+        fullName:
+          cityText &&
+          cityText !== countryZh &&
+          !isCoarseChinaRegionName(cityText) &&
+          cc !== 'HK' &&
+          cc !== 'MO' &&
+          cc !== 'SG'
+            ? `${countryZh} · ${cityText}`
+            : countryZh,
+        isCityLevel: false,
         lon: coord[0],
         lat: coord[1],
         x: xy[0],
@@ -371,104 +502,149 @@ export function WorldRouteMap({
       }
     }
 
-    const originHubCodes = new Map<string, string[]>()
-    const registerOrigin = (cc: string, label: string) => {
-      const norm = normalizeCountryCode(cc) || 'CN'
-      const list = originHubCodes.get(norm) ?? []
-      if (label && !list.includes(label)) list.push(label)
-      originHubCodes.set(norm, list)
+    const pushSmartPoint = (list: ProjectedPoint[], pt: ProjectedPoint | null) => {
+      if (!pt) return
+      if (list.length === 0) {
+        list.push(pt)
+        return
+      }
+      const prev = list[list.length - 1]
+      if (prev.id === pt.id) return
+      // Avoid boomerang hops to generic CN center when an adjacent China city hub is already known.
+      if (pt.id === 'CN' && prev.countryCode === 'CN' && prev.isCityLevel) {
+        return
+      }
+      if (prev.id === 'CN' && pt.countryCode === 'CN' && pt.isCityLevel) {
+        list[list.length - 1] = pt
+        return
+      }
+      list.push(pt)
     }
 
+    const originHubMap = new Map<string, { pt: ProjectedPoint; labels: string[] }>()
+    const registerOrigin = (pt: ProjectedPoint | null, label: string) => {
+      if (!pt) return
+      const existing = originHubMap.get(pt.id)
+      if (existing) {
+        if (label && !existing.labels.includes(label)) existing.labels.push(label)
+      } else {
+        originHubMap.set(pt.id, { pt, labels: label ? [label] : [] })
+      }
+    }
+
+    const resolveProbePoint = (p: MonitorNode): ProjectedPoint | null =>
+      resolveProjectedPoint({
+        code: p.regionCode || p.publicIpGeo?.countryCode || 'CN',
+        cityOrRegion:
+          (!isCoarseChinaRegionName(p.regionName) ? p.regionName : '') ||
+          p.publicIpGeo?.city ||
+          p.regionName,
+        fallbackCountryName: p.publicIpGeo?.countryName || p.regionName,
+        customLat: p.latitude || p.publicIpGeo?.latitude,
+        customLng: p.longitude || p.publicIpGeo?.longitude,
+      })
+
     if (activeProbeNode) {
-      registerOrigin(
-        activeProbeNode.regionCode || 'CN',
-        activeProbeNode.name,
-      )
+      registerOrigin(resolveProbePoint(activeProbeNode), activeProbeNode.name)
     } else {
       for (const p of probes) {
         if (p.role !== 'agent') {
-          registerOrigin(p.regionCode || 'CN', p.name)
+          registerOrigin(resolveProbePoint(p), p.name)
         }
       }
     }
 
-    const defaultOriginCode = normalizeCountryCode(
-      activeProbeNode?.regionCode || probes[0]?.regionCode || 'CN',
-    ) || 'CN'
+    const defaultOriginProbe = activeProbeNode ?? probes.find((p) => p.role !== 'agent') ?? probes[0]
+    const defaultOriginCode =
+      normalizeCountryCode(defaultOriginProbe?.regionCode || defaultOriginProbe?.publicIpGeo?.countryCode || 'CN') || 'CN'
+    const defaultOriginRegion =
+      (!isCoarseChinaRegionName(defaultOriginProbe?.regionName)
+        ? defaultOriginProbe?.regionName
+        : '') ||
+      defaultOriginProbe?.publicIpGeo?.city ||
+      defaultOriginProbe?.regionName
 
     for (const route of routes) {
       const originCC =
         normalizeCountryCode(route.originCode) || defaultOriginCode
-      if (route.originName) {
-        registerOrigin(originCC, route.originName)
+      const originRegion =
+        (!isCoarseChinaRegionName(route.originRegionName)
+          ? route.originRegionName
+          : '') ||
+        (originCC === defaultOriginCode ? defaultOriginRegion : route.originRegionName)
+
+      const originPt = resolveProjectedPoint({
+        code: originCC,
+        cityOrRegion: originRegion,
+        customLat: route.originLat,
+        customLng: route.originLng,
+      })
+      if (originPt && route.originName) {
+        registerOrigin(originPt, route.originName)
       }
 
-      const codes: string[] = []
+      const points: ProjectedPoint[] = []
+      pushSmartPoint(points, originPt)
+
       if (route.hops && route.hops.length > 0) {
         for (const h of route.hops) {
-          if (h.timeout || h.isPrivate || !h.countryCode) continue
+          if (h.timeout || h.isPrivate) continue
           const cc = normalizeCountryCode(h.countryCode)
           if (!cc || cc === 'ZZ' || cc === 'XX') continue
-          if (codes.length === 0 || codes[codes.length - 1] !== cc) {
-            codes.push(cc)
-          }
+          const hopPt = resolveProjectedPoint({
+            code: cc,
+            cityOrRegion: h.city,
+            fallbackCountryName: h.countryName,
+          })
+          pushSmartPoint(points, hopPt)
         }
       } else if (route.countryPath.length > 0) {
         for (const c of route.countryPath) {
           const cc = normalizeCountryCode(c)
-          if (!cc) continue
-          if (codes.length === 0 || codes[codes.length - 1] !== cc) {
-            codes.push(cc)
+          if (!cc || cc === 'ZZ' || cc === 'XX') continue
+          // Skip redundant generic CN country hop when we already have a specific CN city origin.
+          if (cc === 'CN' && points.length > 0 && points[points.length - 1].countryCode === 'CN') {
+            continue
           }
+          const pathPt = resolveProjectedPoint({ code: cc })
+          pushSmartPoint(points, pathPt)
         }
-      }
-
-      if (codes.length === 0) {
-        codes.push(originCC)
-      } else if (codes[0] !== originCC) {
-        codes.unshift(originCC)
       }
 
       const destCC = normalizeCountryCode(route.countryCode)
-      if (destCC && codes[codes.length - 1] !== destCC) {
-        codes.push(destCC)
-      }
+      const destPt =
+        destCC || route.entryCity
+          ? resolveProjectedPoint({
+              code: destCC,
+              cityOrRegion: route.entryCity,
+              fallbackCountryName: route.countryName,
+            })
+          : null
+      pushSmartPoint(points, destPt)
 
-      const points: ProjectedPoint[] = []
-      for (let idx = 0; idx < codes.length; idx++) {
-        const cc = codes[idx]
-        const pt = toProjected(cc)
-        if (
-          pt &&
-          (points.length === 0 || points[points.length - 1].code !== pt.code)
-        ) {
-          points.push(pt)
-        }
-      }
-
-      // Multi-origin secondary paths in aggregated mode
+      // Multi-origin secondary paths in aggregated mode (supports multiple domestic China probes too!)
       const secondaryPaths: ProjectedPoint[][] = []
-      if (activeProbeId === 'all' && route.extraOrigins && route.extraOrigins.length > 0 && destCC) {
-        const destPt = toProjected(destCC)
-        if (destPt) {
-          for (const eo of route.extraOrigins) {
-            const eoCC = normalizeCountryCode(eo.originCode)
-            if (!eoCC || eoCC === originCC || eoCC === destCC) continue
-            registerOrigin(eoCC, eo.probeName)
-            const startPt = toProjected(eoCC)
-            if (startPt) {
-              secondaryPaths.push([startPt, destPt])
-              const pk = `${startPt.code}->${destPt.code}`
-              pairTotals.set(pk, (pairTotals.get(pk) ?? 0) + 1)
-            }
-          }
+      if (activeProbeId === 'all' && route.extraOrigins && route.extraOrigins.length > 0 && destPt) {
+        for (const eo of route.extraOrigins) {
+          const eoPt = resolveProjectedPoint({
+            code: eo.originCode,
+            cityOrRegion: eo.originRegionName,
+            customLat: eo.originLat,
+            customLng: eo.originLng,
+          })
+          if (!eoPt) continue
+          registerOrigin(eoPt, eo.probeName)
+          if ((originPt && eoPt.id === originPt.id) || eoPt.id === destPt.id) continue
+          secondaryPaths.push([eoPt, destPt])
+          const pk = `${eoPt.id}->${destPt.id}`
+          pairTotals.set(pk, (pairTotals.get(pk) ?? 0) + 1)
         }
       }
 
       if (points.length >= 1) {
         rawPaths.push({ route, points, secondaryPaths })
         for (let i = 0; i < points.length - 1; i++) {
-          const pk = `${points[i].code}->${points[i + 1].code}`
+          const pk = `${points[i].id}->${points[i + 1].id}`
           pairTotals.set(pk, (pairTotals.get(pk) ?? 0) + 1)
         }
       }
@@ -481,12 +657,16 @@ export function WorldRouteMap({
     let mapped = 0
 
     const ensureHub = (pt: ProjectedPoint): HubNode => {
-      let hub = hubMap.get(pt.code)
+      let hub = hubMap.get(pt.id)
       if (!hub) {
-        const oLabels = originHubCodes.get(pt.code) ?? []
+        const originEntry = originHubMap.get(pt.id)
+        const oLabels = originEntry?.labels ?? []
         hub = {
-          code: pt.code,
+          id: pt.id,
+          countryCode: pt.countryCode,
           name: pt.name,
+          fullName: pt.fullName,
+          isCityLevel: pt.isCityLevel,
           x: pt.x,
           y: pt.y,
           isOrigin: oLabels.length > 0,
@@ -496,22 +676,19 @@ export function WorldRouteMap({
           bestLatencyMs: 0,
           servers: [],
         }
-        hubMap.set(pt.code, hub)
+        hubMap.set(pt.id, hub)
       }
       return hub
     }
 
     // Ensure all active origin hubs appear even if no routes are populated yet
-    for (const [cc] of originHubCodes.entries()) {
-      const pt = toProjected(cc)
-      if (pt) {
-        countrySet.add(pt.code)
-        ensureHub(pt)
-      }
+    for (const entry of originHubMap.values()) {
+      countrySet.add(entry.pt.countryCode)
+      ensureHub(entry.pt)
     }
 
     const buildArc = (from: ProjectedPoint, to: ProjectedPoint): string => {
-      const pk = `${from.code}->${to.code}`
+      const pk = `${from.id}->${to.id}`
       const total = pairTotals.get(pk) ?? 1
       const idx = pairCursor.get(pk) ?? 0
       pairCursor.set(pk, idx + 1)
@@ -531,17 +708,20 @@ export function WorldRouteMap({
           }) ?? ''
         )
       }
-      if (dist <= 1) return ''
+      if (dist <= 0.8) return ''
       const mx = (from.x + to.x) / 2
       const my = (from.y + to.y) / 2
       const nx = -dy / dist
       const ny = dx / dist
       const northSign = ny < 0 ? 1 : -1
-      const baseCurve = Math.max(14, Math.min(58, dist * 0.19)) * northSign
+      const baseCurve =
+        Math.min(58, Math.max(Math.min(12, dist * 0.28), dist * 0.19)) *
+        northSign
+      const maxSpread = Math.min(36, Math.max(6, dist * 0.34))
       const spread =
         total > 1
           ? ((idx - (total - 1) / 2) / Math.max(1, total - 1)) *
-            Math.min(36, total * 8.5)
+            Math.min(maxSpread, total * 7.5)
           : 0
       const offset = baseCurve + spread
       const cx = mx + nx * offset
@@ -554,7 +734,7 @@ export function WorldRouteMap({
 
       for (let i = 0; i < points.length; i++) {
         const pt = points[i]
-        countrySet.add(pt.code)
+        countrySet.add(pt.countryCode)
         const hub = ensureHub(pt)
         if (i === points.length - 1 && points.length >= 2) {
           hub.destCount++
@@ -590,7 +770,7 @@ export function WorldRouteMap({
       for (let sIdx = 0; sIdx < secondaryPaths.length; sIdx++) {
         const sp = secondaryPaths[sIdx]
         if (sp.length === 2) {
-          countrySet.add(sp[0].code)
+          countrySet.add(sp[0].countryCode)
           ensureHub(sp[0])
           const d = buildArc(sp[0], sp[1])
           if (d) {
@@ -643,20 +823,38 @@ export function WorldRouteMap({
     ? activeRenderedRoute.route.key
     : null
 
-  const activeDestCode = useMemo(() => {
+  const activeDestHubId = useMemo(() => {
     if (!activeRenderedRoute || activeRenderedRoute.points.length === 0) {
       return ''
     }
-    return activeRenderedRoute.points[activeRenderedRoute.points.length - 1].code
+    return activeRenderedRoute.points[activeRenderedRoute.points.length - 1].id
+  }, [activeRenderedRoute])
+
+  const activeDestCountryCode = useMemo(() => {
+    if (!activeRenderedRoute || activeRenderedRoute.points.length === 0) {
+      return ''
+    }
+    return activeRenderedRoute.points[activeRenderedRoute.points.length - 1].countryCode
+  }, [activeRenderedRoute])
+
+  const activeRouteHubIds = useMemo(() => {
+    const set = new Set<string>()
+    if (!activeRenderedRoute) return set
+    for (const p of activeRenderedRoute.points) set.add(p.id)
+    for (const s of activeRenderedRoute.segments) {
+      set.add(s.from.id)
+      set.add(s.to.id)
+    }
+    return set
   }, [activeRenderedRoute])
 
   const activeRouteCountries = useMemo(() => {
     const set = new Set<string>()
     if (!activeRenderedRoute) return set
-    for (const p of activeRenderedRoute.points) set.add(p.code)
+    for (const p of activeRenderedRoute.points) set.add(p.countryCode)
     for (const s of activeRenderedRoute.segments) {
-      set.add(s.from.code)
-      set.add(s.to.code)
+      set.add(s.from.countryCode)
+      set.add(s.to.countryCode)
     }
     return set
   }, [activeRenderedRoute])
@@ -666,25 +864,25 @@ export function WorldRouteMap({
     const others: HubNode[] = []
     const active: HubNode[] = []
     for (const h of hubs) {
-      if (activeRouteCountries.has(h.code)) active.push(h)
+      if (activeRouteHubIds.has(h.id)) active.push(h)
       else others.push(h)
     }
     return [...others, ...active]
-  }, [hubs, activeRouteKey, activeRouteCountries])
+  }, [hubs, activeRouteKey, activeRouteHubIds])
 
-  const hoveredRoute = useMemo(
+  const hoveredRenderedRoute = useMemo(
     () =>
       hoveredRouteKey
-        ? renderedRoutes.find((r) => r.route.key === hoveredRouteKey)?.route ??
-          null
+        ? renderedRoutes.find((r) => r.route.key === hoveredRouteKey) ?? null
         : null,
     [hoveredRouteKey, renderedRoutes],
   )
+  const hoveredRoute = hoveredRenderedRoute?.route ?? null
 
   const hoveredHub = useMemo(
     () =>
       hoveredHubCode
-        ? hubs.find((h) => h.code === hoveredHubCode) ?? null
+        ? hubs.find((h) => h.id === hoveredHubCode) ?? null
         : null,
     [hoveredHubCode, hubs],
   )
@@ -700,7 +898,7 @@ export function WorldRouteMap({
 
   const zoomBy = (factor: number, centerX = MAP_W / 2, centerY = MAP_H / 2) => {
     setTransform((prev) => {
-      const nextScale = Math.max(1, Math.min(6, prev.scale * factor))
+      const nextScale = Math.max(1, Math.min(10, prev.scale * factor))
       if (nextScale <= 1.01) return { scale: 1, tx: 0, ty: 0 }
       const ratio = nextScale / prev.scale
       const tx = centerX - (centerX - prev.tx) * ratio
@@ -798,7 +996,10 @@ export function WorldRouteMap({
           )}
 
           <span className="num-tabular text-[11px] text-zinc-500 dark:text-zinc-400">
-            {mappedCount}/{routes.length} 链路 · {traversedCountries.size} 地区
+            {mappedCount}/{routes.length} 链路 ·{' '}
+            {hubs.length > traversedCountries.size
+              ? `${traversedCountries.size} 地区 / ${hubs.length} 枢纽`
+              : `${traversedCountries.size} 地区`}
             {activeProbeNode ? ` · 视角：${activeProbeNode.name}` : ' · 多源汇聚'}
           </span>
 
@@ -837,6 +1038,7 @@ export function WorldRouteMap({
             {(
               [
                 { id: 'auto', label: '自适应', icon: Crosshair },
+                { id: 'china', label: '中国', icon: null },
                 { id: 'world', label: '全球', icon: null },
                 { id: 'apac', label: '亚太', icon: null },
                 { id: 'pacific', label: '跨太', icon: null },
@@ -970,7 +1172,7 @@ export function WorldRouteMap({
             {/* Countries */}
             <g>
               {precomputedCountries.map((c) => {
-                const isDestActive = c.iso !== '' && c.iso === activeDestCode
+                const isDestActive = c.iso !== '' && c.iso === activeDestCountryCode
                 const isInActive = c.iso !== '' && activeRouteCountries.has(c.iso)
                 const isTraversed = c.iso !== '' && traversedCountries.has(c.iso)
                 const fill = isDestActive
@@ -1125,40 +1327,44 @@ export function WorldRouteMap({
             {/* Hub Markers */}
             <g>
               {orderedHubs.map((hub) => {
-                const isInActiveRoute = activeRouteCountries.has(hub.code)
+                const isInActiveRoute = activeRouteHubIds.has(hub.id)
                 const isActiveDest =
-                  Boolean(activeRouteKey) && hub.code === activeDestCode
+                  Boolean(activeRouteKey) && hub.id === activeDestHubId
                 const isActiveHub =
-                  hoveredHubCode === hub.code || isInActiveRoute
+                  hoveredHubCode === hub.id || isInActiveRoute
                 const isDimmedHub = Boolean(activeRouteKey) && !isActiveHub
                 const radius =
                   (hub.isOrigin
-                    ? 5.5
+                    ? 5.2
                     : Math.min(
-                        7.5,
-                        3.8 + Math.sqrt(hub.destCount + hub.transitCount) * 1.25,
+                        7.2,
+                        3.6 + Math.sqrt(hub.destCount + hub.transitCount) * 1.2,
                       )) * invScale
                 const dotColor =
                   isActiveDest && activeRenderedRoute
                     ? activeRenderedRoute.color
                     : hub.isOrigin
                       ? '#38bdf8'
-                      : hub.bestLatencyMs > 0 && hub.bestLatencyMs <= 60
-                        ? '#10b981'
-                        : hub.bestLatencyMs > 0 && hub.bestLatencyMs <= 130
-                          ? '#0ea5e9'
-                          : hub.bestLatencyMs > 0 && hub.bestLatencyMs <= 220
-                            ? '#f59e0b'
-                            : '#f43f5e'
-                const placement = HUB_LABEL_OFFSET[hub.code] ?? {
-                  dx: 8,
-                  dy: 3,
-                  anchor: 'start' as const,
-                }
+                      : hub.destCount === 0 && hub.transitCount > 0
+                        ? '#60a5fa'
+                        : hub.bestLatencyMs > 0 && hub.bestLatencyMs <= 60
+                          ? '#10b981'
+                          : hub.bestLatencyMs > 0 && hub.bestLatencyMs <= 130
+                            ? '#0ea5e9'
+                            : hub.bestLatencyMs > 0 && hub.bestLatencyMs <= 220
+                              ? '#f59e0b'
+                              : '#f43f5e'
+                const placement =
+                  HUB_LABEL_OFFSET[hub.id] ??
+                  HUB_LABEL_OFFSET[hub.countryCode] ?? {
+                    dx: 8,
+                    dy: 3,
+                    anchor: 'start' as const,
+                  }
 
                 return (
                   <g
-                    key={hub.code}
+                    key={hub.id}
                     transform={`translate(${hub.x.toFixed(1)}, ${hub.y.toFixed(1)})`}
                     opacity={isDimmedHub ? (isDark ? 0.22 : 0.26) : 1}
                     onMouseEnter={(e) => {
@@ -1167,7 +1373,7 @@ export function WorldRouteMap({
                         setHoveredRouteKey(null)
                         onHoverServer?.(null)
                       }
-                      setHoveredHubCode(hub.code)
+                      setHoveredHubCode(hub.id)
                     }}
                     onMouseLeave={() => setHoveredHubCode(null)}
                     onClick={(e) => {
@@ -1175,7 +1381,7 @@ export function WorldRouteMap({
                       if (hub.servers.length === 1) {
                         onSelectServer(hub.servers[0].key)
                       } else if (onSelectCountry && hub.destCount > 0) {
-                        onSelectCountry(hub.code)
+                        onSelectCountry(hub.countryCode)
                       }
                     }}
                     className="cursor-pointer transition-opacity duration-150"
@@ -1264,26 +1470,20 @@ export function WorldRouteMap({
             <span className="h-3 w-px bg-zinc-200/90 dark:bg-white/[0.1]" />
 
             <span className="max-w-[260px] truncate font-medium text-zinc-700 dark:text-zinc-200">
-              {formatCountryPathZh(
-                activeRenderedRoute.route.countryPath.length > 0
-                  ? activeRenderedRoute.route.countryPath
-                  : [
-                      activeRenderedRoute.route.originCode || 'CN',
-                      activeRenderedRoute.route.countryCode,
-                    ].filter(Boolean),
-              ) ||
-                getCountryNameZh(
-                  activeRenderedRoute.route.countryCode,
-                  activeRenderedRoute.route.countryName,
-                )}
-              {activeRenderedRoute.route.entryCity &&
-              activeRenderedRoute.route.entryCity !==
-                getCountryNameZh(
-                  activeRenderedRoute.route.countryCode,
-                  activeRenderedRoute.route.countryName,
-                )
-                ? ` · ${activeRenderedRoute.route.entryCity}`
-                : ''}
+              {activeRenderedRoute.points.length >= 2
+                ? activeRenderedRoute.points.map((p) => p.name).join(' → ')
+                : formatCountryPathZh(
+                    activeRenderedRoute.route.countryPath.length > 0
+                      ? activeRenderedRoute.route.countryPath
+                      : [
+                          activeRenderedRoute.route.originCode || 'CN',
+                          activeRenderedRoute.route.countryCode,
+                        ].filter(Boolean),
+                  ) ||
+                  getCountryNameZh(
+                    activeRenderedRoute.route.countryCode,
+                    activeRenderedRoute.route.countryName,
+                  )}
             </span>
 
             <span className="num-tabular font-semibold text-blue-600 dark:text-blue-400">
@@ -1388,15 +1588,17 @@ export function WorldRouteMap({
             <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-zinc-200/75 pt-1.5 text-[10.5px] dark:border-white/[0.07]">
               <span className="text-zinc-400 dark:text-zinc-500">路径：</span>
               <span className="font-medium text-zinc-700 dark:text-zinc-200">
-                {formatCountryPathZh(
-                  hoveredRoute.countryPath.length > 0
-                    ? hoveredRoute.countryPath
-                    : [hoveredRoute.originCode || 'CN', hoveredRoute.countryCode].filter(Boolean),
-                ) ||
-                  getCountryNameZh(
-                    hoveredRoute.countryCode,
-                    hoveredRoute.countryName,
-                  )}
+                {hoveredRenderedRoute && hoveredRenderedRoute.points.length >= 2
+                  ? hoveredRenderedRoute.points.map((p) => p.name).join(' → ')
+                  : formatCountryPathZh(
+                      hoveredRoute.countryPath.length > 0
+                        ? hoveredRoute.countryPath
+                        : [hoveredRoute.originCode || 'CN', hoveredRoute.countryCode].filter(Boolean),
+                    ) ||
+                    getCountryNameZh(
+                      hoveredRoute.countryCode,
+                      hoveredRoute.countryName,
+                    )}
               </span>
             </div>
             {hoveredRoute.primaryCarrier && (
@@ -1436,14 +1638,14 @@ export function WorldRouteMap({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-zinc-900 dark:text-zinc-50">
-                {hoveredHub.name}
+                {hoveredHub.fullName || hoveredHub.name}
               </span>
               <span className="shrink-0 rounded-md border border-blue-500/25 bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:border-blue-400/25 dark:bg-blue-500/15 dark:text-blue-300">
                 {hoveredHub.isOrigin
                   ? '探测源枢纽'
                   : hoveredHub.destCount > 0
                     ? '目标机房'
-                    : '途经地区'}
+                    : '途经节点'}
               </span>
             </div>
             <div className="mt-1 space-y-0.5 text-[10.5px] text-zinc-600 dark:text-zinc-300">

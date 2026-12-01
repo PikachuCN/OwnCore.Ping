@@ -422,6 +422,12 @@ func (h *Hub) handleHello(ctx context.Context, nc *nodeConn, env protocol.Envelo
 	nowUnix := time.Now().UTC().Unix()
 	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, hello.Version, pubIP, &hello.Capabilities, hello.HostMeta, nowUnix)
 
+	effectiveIP := pubIP
+	if !network.IsPublicIP(effectiveIP) && network.IsPublicIP(nc.node.PublicIP) {
+		effectiveIP = nc.node.PublicIP
+	}
+	h.autoLocateNodeFromIP(ctx, nc.nodeID, effectiveIP)
+
 	if fresh, getErr := h.store.GetNode(ctx, nc.nodeID); getErr == nil && fresh != nil {
 		nc.node = *fresh
 	} else {
@@ -478,9 +484,47 @@ func (h *Hub) handleHeartbeat(ctx context.Context, nc *nodeConn, env protocol.En
 	}
 
 	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", ipUpdate, &caps, nil, nowUnix)
+	if network.IsPublicIP(ipUpdate) {
+		if h.autoLocateNodeFromIP(ctx, nc.nodeID, ipUpdate) {
+			if fresh, getErr := h.store.GetNode(ctx, nc.nodeID); getErr == nil && fresh != nil {
+				nc.node = *fresh
+				h.broadcastNodeStatus(nc.node, model.NodeStatusOnline, nowUnix)
+			}
+		}
+	}
 	if env.RequestID != "" {
 		h.sendEnvelope(nc, protocol.MsgPong, env.RequestID, map[string]int64{"serverTime": nowUnix})
 	}
+}
+
+// autoLocateNodeFromIP automatically fills a node's city-level region name and fuzzy coordinates
+// from its public IP when the node has unset or coarse country-level geography.
+func (h *Hub) autoLocateNodeFromIP(ctx context.Context, nodeID, publicIP string) bool {
+	if h == nil || h.geo == nil || h.store == nil || !network.IsPublicIP(publicIP) {
+		return false
+	}
+	info := h.geo.LookupIP(publicIP)
+	if info.IsPrivate {
+		return false
+	}
+	fc := geo.ResolveFuzzyCoord(info.CountryCode, info.CountryName, info.City)
+	if !fc.OK {
+		return false
+	}
+	updated, err := h.store.UpdateNodeAutoGeo(
+		ctx,
+		nodeID,
+		fc.RegionCode,
+		fc.RegionName,
+		fc.Latitude,
+		fc.Longitude,
+		false,
+		geo.IsCoarseOrDefaultNodeGeo,
+	)
+	if err != nil {
+		return false
+	}
+	return updated
 }
 
 func (h *Hub) handleProbeBatch(ctx context.Context, nc *nodeConn, env protocol.Envelope) {

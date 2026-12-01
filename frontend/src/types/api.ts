@@ -46,6 +46,8 @@ export interface GeoInfo {
   countryCode?: string
   countryName?: string
   city?: string
+  latitude?: number
+  longitude?: number
   asn?: number
   org?: string
   carrierTag?: string
@@ -303,6 +305,7 @@ export interface AggregatedServerView {
   bestProbeNodeId?: string
   bestProbeName?: string
   bestOriginCountry?: string
+  bestOriginRegionName?: string
   bestOriginLat?: number
   bestOriginLng?: number
   latestTestedAt?: string

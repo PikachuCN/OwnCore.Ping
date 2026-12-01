@@ -142,6 +142,7 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 
 	s.enrichMonitorNodesGeo(probes)
 	s.enrichServerViewsGeo(servers)
+	syncServerViewsProbeGeo(servers, probes)
 
 	probeName := "全部汇聚视图"
 	onlineProbes := 0
@@ -262,6 +263,10 @@ func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.enrichServerViewGeo(&detail.Summary)
+	if probes, pErr := s.store.ListNodes(ctx, "probers"); pErr == nil {
+		s.enrichMonitorNodesGeo(probes)
+		syncServerViewProbeGeo(&detail.Summary, probes)
+	}
 	detail.PerProbe = detail.Summary.PerProbe
 	s.enrichMonitorNodeGeo(detail.BoundAgent)
 	if isPrivacyEnforced(ctx) {
@@ -297,6 +302,10 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.enrichServerViewsGeo(servers)
+	if probes, pErr := s.store.ListNodes(ctx, "probers"); pErr == nil {
+		s.enrichMonitorNodesGeo(probes)
+		syncServerViewsProbeGeo(servers, probes)
+	}
 
 	var (
 		timeline   []model.TimelinePoint
@@ -814,25 +823,104 @@ func round2(v float64) float64 {
 // --- Live GeoIP / QQWry Enrichment Helpers ---
 
 func (s *Server) enrichMonitorNodeGeo(n *model.MonitorNode) {
-	if s.geo == nil || n == nil {
+	if n == nil {
 		return
 	}
 	ip := strings.TrimSpace(n.PublicIP)
-	if ip == "" || !network.IsPublicIP(ip) {
-		return
+	if s.geo != nil && ip != "" && network.IsPublicIP(ip) {
+		info := s.geo.LookupIP(ip)
+		if !info.IsPrivate {
+			n.PublicIPGeo = &info
+			if geo.IsCoarseOrDefaultNodeGeo(n.RegionCode, n.RegionName, n.Latitude, n.Longitude) {
+				if fc := geo.ResolveFuzzyCoord(info.CountryCode, info.CountryName, info.City); fc.OK {
+					n.RegionCode = fc.RegionCode
+					n.RegionName = fc.RegionName
+					n.Latitude = fc.Latitude
+					n.Longitude = fc.Longitude
+				}
+			}
+		}
 	}
-	info := s.geo.LookupIP(ip)
-	if !info.IsPrivate {
-		n.PublicIPGeo = &info
+
+	// Fallback: if coordinates are still unset (0,0) but regionName or regionCode is configured,
+	// resolve fuzzy coordinates offline so the node still renders accurately on the map.
+	if math.Abs(n.Latitude) < 0.0001 && math.Abs(n.Longitude) < 0.0001 &&
+		(strings.TrimSpace(n.RegionName) != "" || strings.TrimSpace(n.RegionCode) != "") {
+		if fc := geo.ResolveFuzzyCoord(n.RegionCode, "", n.RegionName); fc.OK {
+			if strings.TrimSpace(n.RegionCode) == "" {
+				n.RegionCode = fc.RegionCode
+			}
+			if strings.TrimSpace(n.RegionName) == "" {
+				n.RegionName = fc.RegionName
+			}
+			n.Latitude = fc.Latitude
+			n.Longitude = fc.Longitude
+		}
 	}
 }
 
 func (s *Server) enrichMonitorNodesGeo(nodes []model.MonitorNode) {
-	if s.geo == nil {
-		return
-	}
 	for i := range nodes {
 		s.enrichMonitorNodeGeo(&nodes[i])
+	}
+}
+
+func syncServerViewsProbeGeo(views []model.AggregatedServerView, probes []model.MonitorNode) {
+	if len(views) == 0 || len(probes) == 0 {
+		return
+	}
+	byID := make(map[string]model.MonitorNode, len(probes))
+	for _, p := range probes {
+		byID[p.ID] = p
+	}
+	for i := range views {
+		syncServerViewProbeGeoFromMap(&views[i], byID)
+	}
+}
+
+func syncServerViewProbeGeo(v *model.AggregatedServerView, probes []model.MonitorNode) {
+	if v == nil || len(probes) == 0 {
+		return
+	}
+	byID := make(map[string]model.MonitorNode, len(probes))
+	for _, p := range probes {
+		byID[p.ID] = p
+	}
+	syncServerViewProbeGeoFromMap(v, byID)
+}
+
+func syncServerViewProbeGeoFromMap(v *model.AggregatedServerView, byID map[string]model.MonitorNode) {
+	if v == nil {
+		return
+	}
+	if bp, ok := byID[v.BestProbeNodeID]; ok {
+		if bp.RegionCode != "" {
+			v.BestOriginCountry = bp.RegionCode
+		}
+		if bp.RegionName != "" {
+			v.BestOriginRegionName = bp.RegionName
+		}
+		if math.Abs(bp.Latitude) > 0.0001 || math.Abs(bp.Longitude) > 0.0001 {
+			v.BestOriginLat = bp.Latitude
+			v.BestOriginLng = bp.Longitude
+		}
+	}
+	for i := range v.PerProbe {
+		pp := &v.PerProbe[i]
+		p, ok := byID[pp.ProbeNodeID]
+		if !ok {
+			continue
+		}
+		if p.RegionCode != "" {
+			pp.ProbeRegionCode = p.RegionCode
+		}
+		if p.RegionName != "" {
+			pp.ProbeRegionName = p.RegionName
+		}
+		if math.Abs(p.Latitude) > 0.0001 || math.Abs(p.Longitude) > 0.0001 {
+			pp.OriginLatitude = p.Latitude
+			pp.OriginLongitude = p.Longitude
+		}
 	}
 }
 
@@ -854,6 +942,9 @@ func (s *Server) enrichTracerouteSnapshotLive(tr *model.TracerouteSnapshot, fall
 				tr.EntryCountryName = ""
 			}
 			if info.CountryCode != "" {
+				if tr.EntryCountry != "" && tr.EntryCountry != info.CountryCode && info.City == "" {
+					tr.EntryCity = ""
+				}
 				tr.EntryCountry = info.CountryCode
 			}
 			if info.CountryName != "" {
@@ -935,6 +1026,9 @@ func (s *Server) enrichServerViewGeo(v *model.AggregatedServerView) {
 				v.EntryCountryName = ""
 			}
 			if info.CountryCode != "" {
+				if v.EntryCountry != "" && v.EntryCountry != info.CountryCode && info.City == "" {
+					v.EntryCity = ""
+				}
 				v.EntryCountry = info.CountryCode
 			}
 			if info.CountryName != "" {

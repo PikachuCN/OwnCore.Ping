@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"owncore.ping/internal/geo"
 	"owncore.ping/internal/model"
 	"owncore.ping/internal/network"
 	"owncore.ping/internal/store"
@@ -434,6 +435,29 @@ func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 }
 
+func fillNodeFuzzyCoordFromLabel(n *model.MonitorNode) {
+	if n == nil {
+		return
+	}
+	// If coordinates are unset (0,0) and the admin specified a city/region label (not empty/auto),
+	// automatically resolve fuzzy coordinates offline.
+	if n.Latitude == 0 && n.Longitude == 0 && (strings.TrimSpace(n.RegionName) != "" || strings.TrimSpace(n.RegionCode) != "") {
+		name := strings.TrimSpace(n.RegionName)
+		if name != "自动定位" {
+			if fc := geo.ResolveFuzzyCoord(n.RegionCode, "", name); fc.OK {
+				if strings.TrimSpace(n.RegionCode) == "" {
+					n.RegionCode = fc.RegionCode
+				}
+				if name == "" {
+					n.RegionName = fc.RegionName
+				}
+				n.Latitude = fc.Latitude
+				n.Longitude = fc.Longitude
+			}
+		}
+	}
+}
+
 func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req model.MonitorNode
@@ -441,6 +465,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "节点参数格式错误")
 		return
 	}
+	fillNodeFuzzyCoordFromLabel(&req)
 	node, plainToken, err := s.store.CreateNode(ctx, req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -461,6 +486,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.ID = id
+	fillNodeFuzzyCoordFromLabel(&req)
 	updated, err := s.store.UpdateNode(ctx, req)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "未找到监控节点")
@@ -470,6 +496,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.enrichMonitorNodeGeo(&updated)
 	s.notifyConfigUpdated(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"node": updated})
 }
@@ -930,10 +957,28 @@ func (s *Server) handleAdminRefreshGeo(w http.ResponseWriter, r *http.Request) {
 	nodeRegionByID := make(map[string]string, len(nodes))
 	publicNodeCount := 0
 	for _, n := range nodes {
-		nodeRegionByID[n.ID] = n.RegionCode
+		regionCode := n.RegionCode
 		if network.IsPublicIP(n.PublicIP) {
 			publicNodeCount++
+			info := s.geo.LookupIP(n.PublicIP)
+			if !info.IsPrivate {
+				if fc := geo.ResolveFuzzyCoord(info.CountryCode, info.CountryName, info.City); fc.OK {
+					if updated, uErr := s.store.UpdateNodeAutoGeo(
+						ctx,
+						n.ID,
+						fc.RegionCode,
+						fc.RegionName,
+						fc.Latitude,
+						fc.Longitude,
+						false,
+						geo.IsCoarseOrDefaultNodeGeo,
+					); uErr == nil && updated {
+						regionCode = fc.RegionCode
+					}
+				}
+			}
 		}
+		nodeRegionByID[n.ID] = regionCode
 	}
 
 	updatedTraces, err := s.store.ReenrichTracerouteSnapshots(ctx, s.geo, nodeRegionByID)

@@ -64,14 +64,16 @@ const DefaultCenterNodeID = "center"
 
 // GeoInfo describes offline GeoIP/ASN lookup metadata for an IP address.
 type GeoInfo struct {
-	IP          string `json:"ip,omitempty"`
-	CountryCode string `json:"countryCode,omitempty"`
-	CountryName string `json:"countryName,omitempty"`
-	City        string `json:"city,omitempty"`
-	ASN         uint   `json:"asn,omitempty"`
-	Org         string `json:"org,omitempty"`
-	CarrierTag  string `json:"carrierTag,omitempty"`
-	IsPrivate   bool   `json:"isPrivate,omitempty"`
+	IP          string  `json:"ip,omitempty"`
+	CountryCode string  `json:"countryCode,omitempty"`
+	CountryName string  `json:"countryName,omitempty"`
+	City        string  `json:"city,omitempty"`
+	Latitude    float64 `json:"latitude,omitempty"`
+	Longitude   float64 `json:"longitude,omitempty"`
+	ASN         uint    `json:"asn,omitempty"`
+	Org         string  `json:"org,omitempty"`
+	CarrierTag  string  `json:"carrierTag,omitempty"`
+	IsPrivate   bool    `json:"isPrivate,omitempty"`
 }
 
 // GeoDBStatus describes the load status of local offline GeoIP2, ASN MMDB, and QQWry databases.
@@ -481,11 +483,12 @@ type AggregatedServerView struct {
 	StabilityScore    float64              `json:"stabilityScore"`
 	StabilityGrade    string               `json:"stabilityGrade"`
 	Rank              int                  `json:"rank"`
-	BestProbeNodeID   string               `json:"bestProbeNodeId,omitempty"`
-	BestProbeName     string               `json:"bestProbeName,omitempty"`
-	BestOriginCountry string               `json:"bestOriginCountry,omitempty"`
-	BestOriginLat     float64              `json:"bestOriginLat,omitempty"`
-	BestOriginLng     float64              `json:"bestOriginLng,omitempty"`
+	BestProbeNodeID      string               `json:"bestProbeNodeId,omitempty"`
+	BestProbeName        string               `json:"bestProbeName,omitempty"`
+	BestOriginCountry    string               `json:"bestOriginCountry,omitempty"`
+	BestOriginRegionName string               `json:"bestOriginRegionName,omitempty"`
+	BestOriginLat        float64              `json:"bestOriginLat,omitempty"`
+	BestOriginLng        float64              `json:"bestOriginLng,omitempty"`
 	LatestTestedAt    string               `json:"latestTestedAt,omitempty"`
 	LatestTestedUnix  int64                `json:"latestTestedUnix,omitempty"`
 	LatestError       string               `json:"latestError,omitempty"`

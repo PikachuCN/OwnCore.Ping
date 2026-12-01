@@ -325,6 +325,109 @@ WHERE id = ?`,
 	return nil
 }
 
+// UpdateNodeAutoGeo updates a node's region code, city-level region name, and fuzzy coordinates
+// derived from its public IP when shouldUpdate returns true (or when force is true).
+// For the built-in center node, it also keeps global SystemSettings center geo fields in sync
+// when they are still coarse/default so unrelated settings saves do not revert auto-detected city coords.
+func (s *Store) UpdateNodeAutoGeo(
+	ctx context.Context,
+	nodeID, regionCode, regionName string,
+	lat, lon float64,
+	force bool,
+	shouldUpdate func(curCode, curName string, curLat, curLon float64) bool,
+) (bool, error) {
+	regionCode = strings.ToUpper(strings.TrimSpace(regionCode))
+	regionName = strings.TrimSpace(regionName)
+	if regionCode == "" && regionName == "" {
+		return false, nil
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var curCode, curName string
+	var curLat, curLon float64
+	err := s.writeDB.QueryRowContext(ctx,
+		`SELECT region_code, region_name, latitude, longitude FROM monitor_nodes WHERE id = ?`,
+		nodeID,
+	).Scan(&curCode, &curName, &curLat, &curLon)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("load node %s for auto geo: %w", nodeID, err)
+	}
+
+	if !force {
+		if shouldUpdate != nil && !shouldUpdate(curCode, curName, curLat, curLon) {
+			return false, nil
+		}
+	}
+
+	if regionCode == "" {
+		regionCode = curCode
+	}
+	if regionName == "" {
+		regionName = curName
+	}
+
+	// Skip no-op writes if values are already identical.
+	if curCode == regionCode && curName == regionName &&
+		nearlyEqualFloat(curLat, lat, 0.0005) && nearlyEqualFloat(curLon, lon, 0.0005) {
+		return false, nil
+	}
+
+	nowStr := nowRFC3339()
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE monitor_nodes
+SET region_code = ?, region_name = ?, latitude = ?, longitude = ?, updated_at = ?
+WHERE id = ?`,
+		regionCode, regionName, lat, lon, nowStr, nodeID,
+	); err != nil {
+		return false, fmt.Errorf("update node auto geo %s: %w", nodeID, err)
+	}
+
+	// Keep settings.centerRegion* aligned when auto-locating the built-in Center node.
+	if nodeID == model.DefaultCenterNodeID {
+		var raw string
+		if scanErr := tx.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, settingsKeySystem).Scan(&raw); scanErr == nil && raw != "" {
+			if cfg, parseErr := unmarshalSystemSettings(raw); parseErr == nil {
+				if force || shouldUpdate == nil || shouldUpdate(cfg.CenterRegionCode, cfg.CenterRegionName, cfg.CenterLatitude, cfg.CenterLongitude) {
+					cfg.CenterRegionCode = regionCode
+					cfg.CenterRegionName = regionName
+					cfg.CenterLatitude = lat
+					cfg.CenterLongitude = lon
+					if payload, mErr := json.Marshal(cfg.Normalize()); mErr == nil {
+						_, _ = tx.ExecContext(ctx,
+							`UPDATE settings SET value_json = ?, updated_at = ? WHERE key = ?`,
+							string(payload), nowStr, settingsKeySystem,
+						)
+					}
+				}
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func nearlyEqualFloat(a, b, eps float64) bool {
+	diff := a - b
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff < eps
+}
+
 // MarkStaleNodesOffline transitions non-center online nodes whose last_seen_unix < olderThanUnix
 // to offline and returns the nodes that changed state so alerts can be emitted.
 func (s *Store) MarkStaleNodesOffline(ctx context.Context, olderThanUnix int64) ([]model.MonitorNode, error) {

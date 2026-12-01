@@ -391,6 +391,10 @@ func (r *Resolver) LookupIP(ip string) model.GeoInfo {
 	if info.CarrierTag == "" && qqwryOrgHint != "" {
 		info.CarrierTag = IdentifyCarrier(info.IP, 0, qqwryOrgHint)
 	}
+	if fc := ResolveFuzzyCoord(info.CountryCode, info.CountryName, info.City); fc.OK {
+		info.Latitude = fc.Latitude
+		info.Longitude = fc.Longitude
+	}
 	return info
 }
 

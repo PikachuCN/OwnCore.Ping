@@ -54,7 +54,11 @@ import {
   getUsageBarClass,
   getUsageTextClass,
 } from '../../utils/format'
-import { getCountryNameZh, isPrivateIPv4OrV6 } from '../../utils/geoCoords'
+import {
+  getCountryNameZh,
+  isCoarseChinaRegionName,
+  isPrivateIPv4OrV6,
+} from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
 
 function isAgentPrivateIp(agent: MonitorNode): boolean {
@@ -78,16 +82,34 @@ function formatAgentGeoParts(agent: MonitorNode): {
   full: string
   subRegion: string
   carrierTag: string
+  coordsText: string
 } {
   const geo = agent.publicIpGeo
+  const effLat = agent.latitude || geo?.latitude || 0
+  const effLon = agent.longitude || geo?.longitude || 0
+  const coordsText =
+    Math.abs(effLat) > 0.001 || Math.abs(effLon) > 0.001
+      ? `${effLat.toFixed(2)}, ${effLon.toFixed(2)}`
+      : ''
+
   if (!geo || geo.isPrivate) {
-    return { full: '', subRegion: '', carrierTag: '' }
+    const fallbackRegion = !isCoarseChinaRegionName(agent.regionName)
+      ? (agent.regionName ?? '').trim()
+      : ''
+    return {
+      full: fallbackRegion,
+      subRegion: fallbackRegion,
+      carrierTag: '',
+      coordsText,
+    }
   }
   const country =
     geo.countryCode || geo.countryName
       ? getCountryNameZh(geo.countryCode, geo.countryName)
       : ''
-  const city = (geo.city ?? '').trim()
+  const city =
+    (geo.city ?? '').trim() ||
+    (!isCoarseChinaRegionName(agent.regionName) ? (agent.regionName ?? '').trim() : '')
   const subRegion =
     city && city !== country && city !== `中国${country}` ? city : ''
   const parts: string[] = []
@@ -97,6 +119,7 @@ function formatAgentGeoParts(agent: MonitorNode): {
     full: parts.join(' · '),
     subRegion,
     carrierTag: (geo.carrierTag ?? '').trim(),
+    coordsText,
   }
 }
 
@@ -487,6 +510,18 @@ export function AgentsView({
                           labelMode="zh"
                           size="xs"
                         />
+                        {geoParts.subRegion && (
+                          <span
+                            title={
+                              geoParts.coordsText
+                                ? `${geoParts.full || geoParts.subRegion} (${geoParts.coordsText})`
+                                : geoParts.full || geoParts.subRegion
+                            }
+                            className="max-w-[110px] truncate text-[11px] font-medium text-zinc-600 dark:text-zinc-300"
+                          >
+                            {geoParts.subRegion}
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span>
@@ -837,6 +872,11 @@ export function AgentsView({
                             {geoParts.full && (
                               <span className="text-zinc-600 dark:text-zinc-300">
                                 出口：{geoParts.full}
+                              </span>
+                            )}
+                            {geoParts.coordsText && (
+                              <span className="num-tabular font-mono-code text-[10.5px] text-zinc-400">
+                                ({geoParts.coordsText})
                               </span>
                             )}
                             {geoParts.carrierTag && (

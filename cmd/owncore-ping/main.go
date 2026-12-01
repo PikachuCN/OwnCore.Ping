@@ -160,6 +160,7 @@ func main() {
 
 	prober := network.NewProber(geoResolver)
 	sched := scheduler.New(st, nodeHub, &networkProberAdapter{prober: prober}, scheduler.Options{
+		Geo:               geoResolver,
 		ReportNotifier:    alertEngine,
 		LocalCapabilities: &localCaps,
 	})

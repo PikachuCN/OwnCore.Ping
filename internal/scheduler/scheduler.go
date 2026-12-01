@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"owncore.ping/internal/geo"
 	"owncore.ping/internal/hub"
 	"owncore.ping/internal/model"
 	"owncore.ping/internal/network"
@@ -41,6 +42,7 @@ type Options struct {
 	WindowReportGracePeriod   time.Duration
 	PublicIPRefreshInterval   time.Duration
 	PublicIPDetector          func(ctx context.Context) (string, error)
+	Geo                       *geo.Resolver
 	ReportNotifier            WindowReportNotifier
 	NowFunc                   func() time.Time
 	LocalCapabilities         *model.NodeCapabilities
@@ -162,6 +164,25 @@ func (s *Scheduler) RefreshCenterPublicIP(ctx context.Context) string {
 			nil,
 			s.opts.NowFunc().UTC().Unix(),
 		)
+		if s.opts.Geo != nil {
+			info := s.opts.Geo.LookupIP(ip)
+			if !info.IsPrivate {
+				if fc := geo.ResolveFuzzyCoord(info.CountryCode, info.CountryName, info.City); fc.OK {
+					if updated, uErr := s.store.UpdateNodeAutoGeo(
+						pCtx,
+						model.DefaultCenterNodeID,
+						fc.RegionCode,
+						fc.RegionName,
+						fc.Latitude,
+						fc.Longitude,
+						false,
+						geo.IsCoarseOrDefaultNodeGeo,
+					); uErr == nil && updated {
+						log.Printf("[scheduler] auto-located center node to %s (%s, %.2f, %.2f)", fc.RegionName, fc.RegionCode, fc.Latitude, fc.Longitude)
+					}
+				}
+			}
+		}
 		pCancel()
 	}
 	return ip

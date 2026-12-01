@@ -33,7 +33,9 @@ import {
   getNodeRoleLabel,
 } from '../../utils/format'
 import {
+  findRegionPresetKey,
   getCountryNameZh,
+  isCoarseChinaRegionName,
   isPrivateIPv4OrV6,
   REGION_PRESET_OPTIONS,
 } from '../../utils/geoCoords'
@@ -108,10 +110,11 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
   const [editingNode, setEditingNode] = useState<MonitorNode | null>(null)
   const [name, setName] = useState('')
   const [role, setRole] = useState<'probe' | 'agent' | 'both'>('both')
-  const [regionCode, setRegionCode] = useState('HK')
-  const [regionName, setRegionName] = useState('香港')
-  const [latitude, setLatitude] = useState(22.32)
-  const [longitude, setLongitude] = useState(114.17)
+  const [presetKey, setPresetKey] = useState('AUTO')
+  const [regionCode, setRegionCode] = useState('')
+  const [regionName, setRegionName] = useState('')
+  const [latitude, setLatitude] = useState(0)
+  const [longitude, setLongitude] = useState(0)
   const [saving, setSaving] = useState(false)
 
   // Install Command Modal
@@ -144,10 +147,11 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
     setEditingNode(null)
     setName('')
     setRole('both')
-    setRegionCode('HK')
-    setRegionName('香港')
-    setLatitude(22.32)
-    setLongitude(114.17)
+    setPresetKey('AUTO')
+    setRegionCode('')
+    setRegionName('')
+    setLatitude(0)
+    setLongitude(0)
     setFormOpen(true)
   }
 
@@ -155,10 +159,15 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
     setEditingNode(n)
     setName(n.name)
     setRole(n.role === 'center' ? 'both' : n.role)
-    setRegionCode(n.regionCode || 'CN')
-    setRegionName(n.regionName || '')
-    setLatitude(n.latitude || 0)
-    setLongitude(n.longitude || 0)
+    const rc = n.regionCode || n.publicIpGeo?.countryCode || ''
+    const rn = n.regionName || n.publicIpGeo?.city || ''
+    const lat = n.latitude || n.publicIpGeo?.latitude || 0
+    const lon = n.longitude || n.publicIpGeo?.longitude || 0
+    setPresetKey(findRegionPresetKey(rc, rn, lat, lon))
+    setRegionCode(rc)
+    setRegionName(rn)
+    setLatitude(lat)
+    setLongitude(lon)
     setFormOpen(true)
   }
 
@@ -366,20 +375,57 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-1.5">
-                          <CountryBadge
-                            code={node.regionCode}
-                            fallbackName={node.regionName}
-                            labelMode="zh"
-                            size="xs"
-                          />
-                          <span className="text-zinc-600 dark:text-zinc-300">
-                            {node.regionName || '—'}
-                          </span>
-                        </div>
-                        <div className="num-tabular mt-0.5 font-mono-code text-[10px] text-zinc-400">
-                          {node.latitude.toFixed(2)}, {node.longitude.toFixed(2)}
-                        </div>
+                        {(() => {
+                          const effCode = node.regionCode || node.publicIpGeo?.countryCode || ''
+                          const cityFromGeo = !node.publicIpGeo?.isPrivate
+                            ? (node.publicIpGeo?.city ?? '').trim()
+                            : ''
+                          const effRegionName =
+                            (!isCoarseChinaRegionName(node.regionName) ? node.regionName : '') ||
+                            cityFromGeo ||
+                            node.regionName ||
+                            ''
+                          const effLat = node.latitude || node.publicIpGeo?.latitude || 0
+                          const effLon = node.longitude || node.publicIpGeo?.longitude || 0
+                          const hasCoord = Math.abs(effLat) > 0.001 || Math.abs(effLon) > 0.001
+                          const countryLabel = effCode ? getCountryNameZh(effCode, effRegionName) : ''
+                          const displayRegion =
+                            effRegionName && effRegionName !== countryLabel
+                              ? effRegionName
+                              : ''
+
+                          return (
+                            <>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {effCode || effRegionName ? (
+                                  <CountryBadge
+                                    code={effCode}
+                                    fallbackName={effRegionName}
+                                    labelMode="zh"
+                                    size="xs"
+                                  />
+                                ) : (
+                                  <Badge tone="neutral" size="xs">
+                                    自动定位
+                                  </Badge>
+                                )}
+                                {displayRegion && (
+                                  <span
+                                    title={displayRegion}
+                                    className="max-w-[140px] truncate font-medium text-zinc-700 dark:text-zinc-200"
+                                  >
+                                    {displayRegion}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="num-tabular mt-0.5 font-mono-code text-[10px] text-zinc-400">
+                                {hasCoord
+                                  ? `${effLat.toFixed(2)}, ${effLon.toFixed(2)}`
+                                  : '连接后按公网 IP 自动解析'}
+                              </div>
+                            </>
+                          )
+                        })()}
                       </td>
                       <td className="px-3 py-2.5">
                         <Badge tone={online ? 'emerald' : 'neutral'} dot size="xs">
@@ -565,26 +611,27 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <FieldSelect
               label="地区坐标预设"
-              value={regionCode}
-              onChange={(code) => {
-                setRegionCode(code)
-                const preset = REGION_PRESET_OPTIONS.find((r) => r.code === code)
+              value={presetKey}
+              onChange={(key) => {
+                setPresetKey(key)
+                const preset = REGION_PRESET_OPTIONS.find((r) => r.key === key)
                 if (preset) {
-                  setRegionName(preset.name)
+                  setRegionCode(preset.code)
+                  setRegionName(preset.key === 'AUTO' ? '' : preset.name)
                   setLatitude(preset.lat)
                   setLongitude(preset.lon)
                 }
               }}
               options={REGION_PRESET_OPTIONS.map((r) => ({
-                value: r.code,
-                label: `${r.name} (${r.code})`,
+                value: r.key,
+                label: r.code ? `${r.name} (${r.code})` : r.name,
               }))}
             />
             <FieldInput
-              label="地域名称"
+              label="城市 / 地域名称"
               value={regionName}
               onChange={(e) => setRegionName(e.target.value)}
-              placeholder="如：中国香港"
+              placeholder="留空则按公网 IP 自动解析，如：广东 深圳"
             />
             <NumberField
               label="纬度 Latitude"
@@ -593,6 +640,7 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
               max={90}
               value={latitude}
               onChange={setLatitude}
+              hint="设为 0 时自动根据公网 IP 或城市名解析模糊坐标"
             />
             <NumberField
               label="经度 Longitude"
@@ -601,6 +649,7 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
               max={180}
               value={longitude}
               onChange={setLongitude}
+              hint="支持国内省市城市级路由拓扑定位"
             />
           </div>
         </div>

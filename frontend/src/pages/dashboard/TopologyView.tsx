@@ -554,28 +554,72 @@ export function TopologyView({
   )
 
   const mapRoutes = useMemo<MapServerRoute[]>(() => {
+    const probeById = new Map<string, MonitorNode>()
+    for (const p of probes) {
+      probeById.set(p.id, p)
+    }
+
     return filteredRows.map((r) => {
+      const primaryProbe =
+        activeProbeNode ??
+        (r.item.bestProbeNodeId ? probeById.get(r.item.bestProbeNodeId) : undefined) ??
+        probes[0]
+
       const originCode =
         activeProbeNode?.regionCode ||
         r.item.bestOriginCountry ||
-        probes[0]?.regionCode ||
+        primaryProbe?.regionCode ||
+        primaryProbe?.publicIpGeo?.countryCode ||
         'CN'
-      const originName = activeProbeNode?.name || r.item.bestProbeName
+      const originName = activeProbeNode?.name || r.item.bestProbeName || primaryProbe?.name
+      const originRegionName =
+        activeProbeNode?.regionName ||
+        activeProbeNode?.publicIpGeo?.city ||
+        r.item.bestOriginRegionName ||
+        primaryProbe?.regionName ||
+        primaryProbe?.publicIpGeo?.city
+      const originLat =
+        activeProbeNode?.latitude ||
+        activeProbeNode?.publicIpGeo?.latitude ||
+        r.item.bestOriginLat ||
+        primaryProbe?.latitude ||
+        primaryProbe?.publicIpGeo?.latitude
+      const originLng =
+        activeProbeNode?.longitude ||
+        activeProbeNode?.publicIpGeo?.longitude ||
+        r.item.bestOriginLng ||
+        primaryProbe?.longitude ||
+        primaryProbe?.publicIpGeo?.longitude
+
+      const primaryPerProbe =
+        activeProbeId !== 'all'
+          ? r.item.perProbe?.find((p) => p.probeNodeId === activeProbeId)
+          : r.item.perProbe?.find((p) => p.probeNodeId === r.item.bestProbeNodeId) ??
+            r.item.perProbe?.find((p) => Boolean(p.latestTrace?.hops?.length))
+
       const extraOrigins =
         activeProbeId === 'all' && r.item.perProbe
           ? r.item.perProbe
-              .filter((p) => p.probeRegionCode && p.latestSample?.reachable)
-              .map((p) => ({
-                probeId: p.probeNodeId,
-                probeName: p.probeName,
-                originCode: p.probeRegionCode || 'CN',
-                originLat: p.originLatitude,
-                originLng: p.originLongitude,
-                countryPath: p.latestTrace?.countryPath,
-                latencyMs: p.latestSample?.effectiveMs ?? 0,
-                reachable: Boolean(p.latestSample?.reachable),
-                isDetour: p.latestTrace?.isDetour,
-              }))
+              .filter((p) => (p.probeRegionCode || p.probeRegionName) && p.latestSample?.reachable)
+              .map((p) => {
+                const nodeRef = probeById.get(p.probeNodeId)
+                return {
+                  probeId: p.probeNodeId,
+                  probeName: p.probeName,
+                  originCode: p.probeRegionCode || nodeRef?.regionCode || 'CN',
+                  originRegionName:
+                    p.probeRegionName ||
+                    nodeRef?.regionName ||
+                    nodeRef?.publicIpGeo?.city,
+                  originLat: p.originLatitude || nodeRef?.latitude || nodeRef?.publicIpGeo?.latitude,
+                  originLng: p.originLongitude || nodeRef?.longitude || nodeRef?.publicIpGeo?.longitude,
+                  countryPath: p.latestTrace?.countryPath,
+                  hops: p.latestTrace?.hops,
+                  latencyMs: p.latestSample?.effectiveMs ?? 0,
+                  reachable: Boolean(p.latestSample?.reachable),
+                  isDetour: p.latestTrace?.isDetour,
+                }
+              })
           : undefined
 
       return {
@@ -600,10 +644,12 @@ export function TopologyView({
         isDetour: r.item.isDetour,
         detourReason: r.item.detourReason,
         countryPath: r.effectivePath,
+        hops: primaryPerProbe?.latestTrace?.hops,
         originCode,
         originName,
-        originLat: activeProbeNode?.latitude ?? r.item.bestOriginLat,
-        originLng: activeProbeNode?.longitude ?? r.item.bestOriginLng,
+        originRegionName,
+        originLat,
+        originLng,
         extraOrigins,
       }
     })

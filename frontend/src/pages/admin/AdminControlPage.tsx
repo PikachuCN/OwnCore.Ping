@@ -30,7 +30,10 @@ import {
 } from '../../components/ui'
 import type { BackupRestoreResponse, DBStats, SystemSettings } from '../../types/api'
 import { extractErrorMessage, formatBytes } from '../../utils/format'
-import { REGION_PRESET_OPTIONS } from '../../utils/geoCoords'
+import {
+  findRegionPresetKey,
+  REGION_PRESET_OPTIONS,
+} from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
 import { BackupRestoreSection } from './BackupRestoreSection'
 
@@ -431,24 +434,27 @@ export function AdminControlPage({
           />
           <FieldSelect
             label="快捷地区坐标预设"
-            value={settings.centerRegionCode}
-            onChange={(code) => {
-              const found = REGION_PRESET_OPTIONS.find((r) => r.code === code)
+            value={findRegionPresetKey(
+              settings.centerRegionCode,
+              settings.centerRegionName,
+              settings.centerLatitude,
+              settings.centerLongitude,
+            )}
+            onChange={(key) => {
+              const found = REGION_PRESET_OPTIONS.find((r) => r.key === key)
               if (found) {
                 setSettings({
                   ...settings,
-                  centerRegionCode: found.code,
-                  centerRegionName: found.name,
+                  centerRegionCode: found.code || 'CN',
+                  centerRegionName: found.key === 'AUTO' ? '中国' : found.name,
                   centerLatitude: found.lat,
                   centerLongitude: found.lon,
                 })
-              } else {
-                setSettings({ ...settings, centerRegionCode: code })
               }
             }}
             options={REGION_PRESET_OPTIONS.map((r) => ({
-              value: r.code,
-              label: `${r.name} (${r.code})`,
+              value: r.key,
+              label: r.code ? `${r.name} (${r.code})` : r.name,
             }))}
           />
           <FieldInput

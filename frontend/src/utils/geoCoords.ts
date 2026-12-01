@@ -276,58 +276,501 @@ export function localizeCountryCodesInText(text?: string): string {
   )
 }
 
-const CITY_COORDS: Record<string, [number, number]> = {
-  beijing: [116.4, 39.9],
-  北京: [116.4, 39.9],
-  shanghai: [121.47, 31.23],
-  上海: [121.47, 31.23],
-  guangzhou: [113.26, 23.13],
-  广州: [113.26, 23.13],
-  shenzhen: [114.06, 22.54],
-  深圳: [114.06, 22.54],
-  hangzhou: [120.15, 30.27],
-  杭州: [120.15, 30.27],
-  nanjing: [118.8, 32.06],
-  南京: [118.8, 32.06],
-  chengdu: [104.07, 30.67],
-  成都: [104.07, 30.67],
-  'hong kong': [114.17, 22.32],
-  香港: [114.17, 22.32],
-  taipei: [121.56, 25.03],
-  台北: [121.56, 25.03],
-  tokyo: [139.69, 35.69],
-  东京: [139.69, 35.69],
-  osaka: [135.5, 34.69],
-  大阪: [135.5, 34.69],
-  seoul: [126.98, 37.57],
-  首尔: [126.98, 37.57],
-  singapore: [103.82, 1.35],
-  新加坡: [103.82, 1.35],
-  'los angeles': [-118.24, 34.05],
-  'san jose': [-121.89, 37.34],
-  seattle: [-122.33, 47.61],
-  dallas: [-96.8, 32.78],
-  'new york': [-74.01, 40.71],
-  ashburn: [-77.49, 39.04],
-  chicago: [-87.63, 41.88],
-  miami: [-80.19, 25.76],
-  london: [-0.13, 51.51],
-  frankfurt: [8.68, 50.11],
-  amsterdam: [4.9, 52.37],
-  paris: [2.35, 48.86],
-  sydney: [151.21, -33.87],
+export interface ChinaCityMatch {
+  key: string
+  shortName: string
+  fullName: string
+  province?: string
+  lon: number
+  lat: number
+}
+
+interface ChinaCityEntry {
+  name: string
+  province?: string
+  lat: number
+  lon: number
+  aliases?: string[]
+}
+
+interface ChinaProvinceEntry {
+  name: string
+  capital: string
+  lat: number
+  lon: number
+  aliases?: string[]
+}
+
+const CHINA_MUNICIPALITIES: ChinaCityEntry[] = [
+  { name: '北京', lat: 39.9, lon: 116.41, aliases: ['北京市', 'beijing', 'peking'] },
+  { name: '上海', lat: 31.23, lon: 121.47, aliases: ['上海市', 'shanghai'] },
+  { name: '天津', lat: 39.13, lon: 117.2, aliases: ['天津市', 'tianjin'] },
+  { name: '重庆', lat: 29.56, lon: 106.55, aliases: ['重庆市', 'chongqing'] },
+]
+
+const CHINA_PROVINCES: ChinaProvinceEntry[] = [
+  { name: '北京', capital: '北京', lat: 39.9, lon: 116.41, aliases: ['beijing'] },
+  { name: '上海', capital: '上海', lat: 31.23, lon: 121.47, aliases: ['shanghai'] },
+  { name: '天津', capital: '天津', lat: 39.13, lon: 117.2, aliases: ['tianjin'] },
+  { name: '重庆', capital: '重庆', lat: 29.56, lon: 106.55, aliases: ['chongqing'] },
+  { name: '广东', capital: '广州', lat: 23.13, lon: 113.26, aliases: ['guangdong'] },
+  { name: '浙江', capital: '杭州', lat: 30.27, lon: 120.15, aliases: ['zhejiang'] },
+  { name: '江苏', capital: '南京', lat: 32.06, lon: 118.8, aliases: ['jiangsu'] },
+  { name: '四川', capital: '成都', lat: 30.67, lon: 104.07, aliases: ['sichuan'] },
+  { name: '湖北', capital: '武汉', lat: 30.59, lon: 114.31, aliases: ['hubei'] },
+  { name: '陕西', capital: '西安', lat: 34.34, lon: 108.94, aliases: ['shaanxi'] },
+  { name: '山东', capital: '济南', lat: 36.65, lon: 117.12, aliases: ['shandong'] },
+  { name: '河南', capital: '郑州', lat: 34.75, lon: 113.62, aliases: ['henan'] },
+  { name: '湖南', capital: '长沙', lat: 28.23, lon: 112.94, aliases: ['hunan'] },
+  { name: '安徽', capital: '合肥', lat: 31.82, lon: 117.23, aliases: ['anhui'] },
+  { name: '福建', capital: '福州', lat: 26.07, lon: 119.3, aliases: ['fujian'] },
+  { name: '江西', capital: '南昌', lat: 28.68, lon: 115.86, aliases: ['jiangxi'] },
+  { name: '河北', capital: '石家庄', lat: 38.04, lon: 114.51, aliases: ['hebei'] },
+  { name: '山西', capital: '太原', lat: 37.87, lon: 112.55, aliases: ['shanxi'] },
+  { name: '辽宁', capital: '沈阳', lat: 41.8, lon: 123.43, aliases: ['liaoning'] },
+  { name: '吉林', capital: '长春', lat: 43.82, lon: 125.32, aliases: ['jilin'] },
+  { name: '黑龙江', capital: '哈尔滨', lat: 45.8, lon: 126.53, aliases: ['heilongjiang'] },
+  { name: '内蒙古', capital: '呼和浩特', lat: 40.84, lon: 111.75, aliases: ['inner mongolia', 'neimenggu'] },
+  { name: '广西', capital: '南宁', lat: 22.82, lon: 108.37, aliases: ['guangxi'] },
+  { name: '海南', capital: '海口', lat: 20.04, lon: 110.2, aliases: ['hainan'] },
+  { name: '云南', capital: '昆明', lat: 25.04, lon: 102.71, aliases: ['yunnan'] },
+  { name: '贵州', capital: '贵阳', lat: 26.65, lon: 106.63, aliases: ['guizhou'] },
+  { name: '甘肃', capital: '兰州', lat: 36.06, lon: 103.83, aliases: ['gansu'] },
+  { name: '青海', capital: '西宁', lat: 36.62, lon: 101.78, aliases: ['qinghai'] },
+  { name: '宁夏', capital: '银川', lat: 38.49, lon: 106.23, aliases: ['ningxia'] },
+  { name: '新疆', capital: '乌鲁木齐', lat: 43.83, lon: 87.62, aliases: ['xinjiang'] },
+  { name: '西藏', capital: '拉萨', lat: 29.65, lon: 91.17, aliases: ['tibet', 'xizang'] },
+]
+
+const CHINA_CITIES: ChinaCityEntry[] = [
+  // Guangdong
+  { name: '广州', province: '广东', lat: 23.13, lon: 113.26, aliases: ['guangzhou', 'canton'] },
+  { name: '深圳', province: '广东', lat: 22.54, lon: 114.06, aliases: ['shenzhen'] },
+  { name: '东莞', province: '广东', lat: 23.02, lon: 113.75, aliases: ['dongguan'] },
+  { name: '佛山', province: '广东', lat: 23.02, lon: 113.12, aliases: ['foshan'] },
+  { name: '珠海', province: '广东', lat: 22.27, lon: 113.58, aliases: ['zhuhai'] },
+  { name: '中山', province: '广东', lat: 22.52, lon: 113.39, aliases: ['zhongshan'] },
+  { name: '惠州', province: '广东', lat: 23.11, lon: 114.42, aliases: ['huizhou'] },
+  { name: '汕头', province: '广东', lat: 23.35, lon: 116.68, aliases: ['shantou'] },
+  { name: '江门', province: '广东', lat: 22.58, lon: 113.08, aliases: ['jiangmen'] },
+  { name: '湛江', province: '广东', lat: 21.27, lon: 110.36, aliases: ['zhanjiang'] },
+  { name: '茂名', province: '广东', lat: 21.66, lon: 110.93, aliases: ['maoming'] },
+  { name: '肇庆', province: '广东', lat: 23.05, lon: 112.47, aliases: ['zhaoqing'] },
+  { name: '清远', province: '广东', lat: 23.68, lon: 113.06, aliases: ['qingyuan'] },
+  { name: '揭阳', province: '广东', lat: 23.55, lon: 116.37, aliases: ['jieyang'] },
+  { name: '潮州', province: '广东', lat: 23.66, lon: 116.62, aliases: ['chaozhou'] },
+  { name: '梅州', province: '广东', lat: 24.29, lon: 116.12, aliases: ['meizhou'] },
+  { name: '韶关', province: '广东', lat: 24.81, lon: 113.6, aliases: ['shaoguan'] },
+  { name: '河源', province: '广东', lat: 23.74, lon: 114.7, aliases: ['heyuan'] },
+  { name: '阳江', province: '广东', lat: 21.86, lon: 111.98, aliases: ['yangjiang'] },
+  { name: '汕尾', province: '广东', lat: 22.79, lon: 115.38, aliases: ['shanwei'] },
+  { name: '云浮', province: '广东', lat: 22.92, lon: 112.04, aliases: ['yunfu'] },
+
+  // Zhejiang
+  { name: '杭州', province: '浙江', lat: 30.27, lon: 120.15, aliases: ['hangzhou'] },
+  { name: '宁波', province: '浙江', lat: 29.87, lon: 121.54, aliases: ['ningbo'] },
+  { name: '温州', province: '浙江', lat: 28.0, lon: 120.7, aliases: ['wenzhou'] },
+  { name: '嘉兴', province: '浙江', lat: 30.75, lon: 120.76, aliases: ['jiaxing'] },
+  { name: '湖州', province: '浙江', lat: 30.89, lon: 120.09, aliases: ['huzhou'] },
+  { name: '绍兴', province: '浙江', lat: 30.03, lon: 120.58, aliases: ['shaoxing'] },
+  { name: '金华', province: '浙江', lat: 29.08, lon: 119.65, aliases: ['jinhua', '义乌'] },
+  { name: '衢州', province: '浙江', lat: 28.97, lon: 118.86, aliases: ['quzhou'] },
+  { name: '舟山', province: '浙江', lat: 30.02, lon: 122.21, aliases: ['zhoushan'] },
+  { name: '台州', province: '浙江', lat: 28.66, lon: 121.42, aliases: ['taizhou'] },
+  { name: '丽水', province: '浙江', lat: 28.47, lon: 119.92, aliases: ['lishui'] },
+
+  // Jiangsu
+  { name: '南京', province: '江苏', lat: 32.06, lon: 118.8, aliases: ['nanjing'] },
+  { name: '苏州', province: '江苏', lat: 31.3, lon: 120.58, aliases: ['suzhou', '昆山'] },
+  { name: '无锡', province: '江苏', lat: 31.49, lon: 120.31, aliases: ['wuxi', '江阴'] },
+  { name: '常州', province: '江苏', lat: 31.81, lon: 119.97, aliases: ['changzhou'] },
+  { name: '南通', province: '江苏', lat: 31.98, lon: 120.89, aliases: ['nantong'] },
+  { name: '徐州', province: '江苏', lat: 34.21, lon: 117.28, aliases: ['xuzhou'] },
+  { name: '扬州', province: '江苏', lat: 32.39, lon: 119.41, aliases: ['yangzhou'] },
+  { name: '镇江', province: '江苏', lat: 32.19, lon: 119.43, aliases: ['zhenjiang'] },
+  { name: '盐城', province: '江苏', lat: 33.35, lon: 120.16, aliases: ['yancheng'] },
+  { name: '淮安', province: '江苏', lat: 33.61, lon: 119.02, aliases: ['huaian'] },
+  { name: '连云港', province: '江苏', lat: 34.6, lon: 119.22, aliases: ['lianyungang'] },
+  { name: '泰州', province: '江苏', lat: 32.46, lon: 119.92 },
+  { name: '宿迁', province: '江苏', lat: 33.96, lon: 118.28, aliases: ['suqian'] },
+
+  // Sichuan
+  { name: '成都', province: '四川', lat: 30.67, lon: 104.07, aliases: ['chengdu'] },
+  { name: '绵阳', province: '四川', lat: 31.47, lon: 104.68, aliases: ['mianyang'] },
+  { name: '德阳', province: '四川', lat: 31.13, lon: 104.4, aliases: ['deyang'] },
+  { name: '宜宾', province: '四川', lat: 28.75, lon: 104.64, aliases: ['yibin'] },
+  { name: '泸州', province: '四川', lat: 28.87, lon: 105.44, aliases: ['luzhou'] },
+  { name: '南充', province: '四川', lat: 30.84, lon: 106.11, aliases: ['nanchong'] },
+  { name: '乐山', province: '四川', lat: 29.55, lon: 103.77, aliases: ['leshan'] },
+  { name: '达州', province: '四川', lat: 31.21, lon: 107.47, aliases: ['dazhou'] },
+  { name: '眉山', province: '四川', lat: 30.08, lon: 103.85, aliases: ['meishan'] },
+  { name: '自贡', province: '四川', lat: 29.34, lon: 104.78, aliases: ['zigong'] },
+  { name: '内江', province: '四川', lat: 29.58, lon: 105.06, aliases: ['neijiang'] },
+  { name: '攀枝花', province: '四川', lat: 26.58, lon: 101.72, aliases: ['panzhihua'] },
+
+  // Hubei
+  { name: '武汉', province: '湖北', lat: 30.59, lon: 114.31, aliases: ['wuhan'] },
+  { name: '宜昌', province: '湖北', lat: 30.69, lon: 111.29, aliases: ['yichang'] },
+  { name: '襄阳', province: '湖北', lat: 32.01, lon: 112.12, aliases: ['xiangyang'] },
+  { name: '荆州', province: '湖北', lat: 30.34, lon: 112.24, aliases: ['jingzhou'] },
+  { name: '十堰', province: '湖北', lat: 32.63, lon: 110.8, aliases: ['shiyan'] },
+  { name: '黄石', province: '湖北', lat: 30.2, lon: 115.04, aliases: ['huangshi'] },
+  { name: '孝感', province: '湖北', lat: 30.92, lon: 113.92, aliases: ['xiaogan'] },
+  { name: '黄冈', province: '湖北', lat: 30.45, lon: 114.87, aliases: ['huanggang'] },
+  { name: '咸宁', province: '湖北', lat: 29.84, lon: 114.32, aliases: ['xianning'] },
+  { name: '荆门', province: '湖北', lat: 31.04, lon: 112.2, aliases: ['jingmen'] },
+  { name: '鄂州', province: '湖北', lat: 30.39, lon: 114.89, aliases: ['ezhou'] },
+  { name: '恩施', province: '湖北', lat: 30.27, lon: 109.49, aliases: ['enshi'] },
+
+  // Shaanxi
+  { name: '西安', province: '陕西', lat: 34.34, lon: 108.94, aliases: ['xian', "xi'an"] },
+  { name: '咸阳', province: '陕西', lat: 34.33, lon: 108.71, aliases: ['xianyang'] },
+  { name: '宝鸡', province: '陕西', lat: 34.36, lon: 107.24, aliases: ['baoji'] },
+  { name: '渭南', province: '陕西', lat: 34.5, lon: 109.51, aliases: ['weinan'] },
+  { name: '榆林', province: '陕西', lat: 38.29, lon: 109.73, aliases: ['yulin'] },
+  { name: '延安', province: '陕西', lat: 36.59, lon: 109.49, aliases: ['yanan'] },
+  { name: '汉中', province: '陕西', lat: 33.07, lon: 107.02, aliases: ['hanzhong'] },
+  { name: '安康', province: '陕西', lat: 32.68, lon: 109.03, aliases: ['ankang'] },
+
+  // Shandong
+  { name: '济南', province: '山东', lat: 36.65, lon: 117.12, aliases: ['jinan'] },
+  { name: '青岛', province: '山东', lat: 36.07, lon: 120.38, aliases: ['qingdao'] },
+  { name: '烟台', province: '山东', lat: 37.46, lon: 121.45, aliases: ['yantai'] },
+  { name: '潍坊', province: '山东', lat: 36.71, lon: 119.16, aliases: ['weifang'] },
+  { name: '临沂', province: '山东', lat: 35.1, lon: 118.36, aliases: ['linyi'] },
+  { name: '淄博', province: '山东', lat: 36.81, lon: 118.05, aliases: ['zibo'] },
+  { name: '济宁', province: '山东', lat: 35.41, lon: 116.59, aliases: ['jining'] },
+  { name: '威海', province: '山东', lat: 37.51, lon: 122.12, aliases: ['weihai'] },
+  { name: '泰安', province: '山东', lat: 36.2, lon: 117.09, aliases: ['taian'] },
+  { name: '日照', province: '山东', lat: 35.42, lon: 119.53, aliases: ['rizhao'] },
+  { name: '东营', province: '山东', lat: 37.43, lon: 118.67, aliases: ['dongying'] },
+  { name: '德州', province: '山东', lat: 37.43, lon: 116.36, aliases: ['dezhou'] },
+  { name: '聊城', province: '山东', lat: 36.46, lon: 115.99, aliases: ['liaocheng'] },
+  { name: '滨州', province: '山东', lat: 37.38, lon: 117.97, aliases: ['binzhou'] },
+  { name: '菏泽', province: '山东', lat: 35.23, lon: 115.48, aliases: ['heze'] },
+  { name: '枣庄', province: '山东', lat: 34.81, lon: 117.32, aliases: ['zaozhuang'] },
+
+  // Henan
+  { name: '郑州', province: '河南', lat: 34.75, lon: 113.62, aliases: ['zhengzhou'] },
+  { name: '洛阳', province: '河南', lat: 34.62, lon: 112.45, aliases: ['luoyang'] },
+  { name: '开封', province: '河南', lat: 34.8, lon: 114.31, aliases: ['kaifeng'] },
+  { name: '南阳', province: '河南', lat: 32.99, lon: 112.53, aliases: ['nanyang'] },
+  { name: '新乡', province: '河南', lat: 35.3, lon: 113.93, aliases: ['xinxiang'] },
+  { name: '安阳', province: '河南', lat: 36.1, lon: 114.39, aliases: ['anyang'] },
+  { name: '许昌', province: '河南', lat: 34.04, lon: 113.85, aliases: ['xuchang'] },
+  { name: '焦作', province: '河南', lat: 35.22, lon: 113.24, aliases: ['jiaozuo'] },
+  { name: '平顶山', province: '河南', lat: 33.77, lon: 113.19, aliases: ['pingdingshan'] },
+  { name: '商丘', province: '河南', lat: 34.41, lon: 115.66, aliases: ['shangqiu'] },
+  { name: '信阳', province: '河南', lat: 32.15, lon: 114.09, aliases: ['xinyang'] },
+  { name: '周口', province: '河南', lat: 33.63, lon: 114.7, aliases: ['zhoukou'] },
+  { name: '驻马店', province: '河南', lat: 33.01, lon: 114.02, aliases: ['zhumadian'] },
+
+  // Hunan
+  { name: '长沙', province: '湖南', lat: 28.23, lon: 112.94, aliases: ['changsha'] },
+  { name: '株洲', province: '湖南', lat: 27.83, lon: 113.13, aliases: ['zhuzhou'] },
+  { name: '湘潭', province: '湖南', lat: 27.83, lon: 112.94, aliases: ['xiangtan'] },
+  { name: '衡阳', province: '湖南', lat: 26.89, lon: 112.57, aliases: ['hengyang'] },
+  { name: '岳阳', province: '湖南', lat: 29.36, lon: 113.13, aliases: ['yueyang'] },
+  { name: '常德', province: '湖南', lat: 29.03, lon: 111.7, aliases: ['changde'] },
+  { name: '郴州', province: '湖南', lat: 25.77, lon: 113.01, aliases: ['chenzhou'] },
+  { name: '邵阳', province: '湖南', lat: 27.24, lon: 111.47, aliases: ['shaoyang'] },
+  { name: '益阳', province: '湖南', lat: 28.55, lon: 112.36, aliases: ['yiyang'] },
+  { name: '永州', province: '湖南', lat: 26.42, lon: 111.61, aliases: ['yongzhou'] },
+  { name: '怀化', province: '湖南', lat: 27.57, lon: 110.0, aliases: ['huaihua'] },
+  { name: '张家界', province: '湖南', lat: 29.12, lon: 110.48, aliases: ['zhangjiajie'] },
+  { name: '娄底', province: '湖南', lat: 27.7, lon: 112.0, aliases: ['loudi'] },
+
+  // Anhui
+  { name: '合肥', province: '安徽', lat: 31.82, lon: 117.23, aliases: ['hefei'] },
+  { name: '芜湖', province: '安徽', lat: 31.35, lon: 118.43, aliases: ['wuhu'] },
+  { name: '蚌埠', province: '安徽', lat: 32.92, lon: 117.39, aliases: ['bengbu'] },
+  { name: '马鞍山', province: '安徽', lat: 31.67, lon: 118.51, aliases: ['maanshan'] },
+  { name: '安庆', province: '安徽', lat: 30.54, lon: 117.06, aliases: ['anqing'] },
+  { name: '滁州', province: '安徽', lat: 32.3, lon: 118.32, aliases: ['chuzhou'] },
+  { name: '阜阳', province: '安徽', lat: 32.89, lon: 115.81, aliases: ['fuyang'] },
+  { name: '宿州', province: '安徽', lat: 33.65, lon: 116.96 },
+  { name: '六安', province: '安徽', lat: 31.74, lon: 116.52, aliases: ['luan'] },
+  { name: '黄山', province: '安徽', lat: 29.71, lon: 118.34, aliases: ['huangshan'] },
+  { name: '淮南', province: '安徽', lat: 32.63, lon: 117.0, aliases: ['huainan'] },
+  { name: '淮北', province: '安徽', lat: 33.96, lon: 116.8, aliases: ['huaibei'] },
+  { name: '铜陵', province: '安徽', lat: 30.95, lon: 117.81, aliases: ['tongling'] },
+  { name: '亳州', province: '安徽', lat: 33.84, lon: 115.78, aliases: ['bozhou'] },
+  { name: '宣城', province: '安徽', lat: 30.94, lon: 118.76, aliases: ['xuancheng'] },
+
+  // Fujian
+  { name: '福州', province: '福建', lat: 26.07, lon: 119.3, aliases: ['fuzhou'] },
+  { name: '厦门', province: '福建', lat: 24.48, lon: 118.09, aliases: ['xiamen', 'amoy'] },
+  { name: '泉州', province: '福建', lat: 24.87, lon: 118.68, aliases: ['quanzhou', '晋江'] },
+  { name: '漳州', province: '福建', lat: 24.51, lon: 117.65, aliases: ['zhangzhou'] },
+  { name: '莆田', province: '福建', lat: 25.45, lon: 119.01, aliases: ['putian'] },
+  { name: '龙岩', province: '福建', lat: 25.08, lon: 117.02, aliases: ['longyan'] },
+  { name: '三明', province: '福建', lat: 26.26, lon: 117.64, aliases: ['sanming'] },
+  { name: '南平', province: '福建', lat: 26.64, lon: 118.18, aliases: ['nanping'] },
+  { name: '宁德', province: '福建', lat: 26.67, lon: 119.55, aliases: ['ningde'] },
+
+  // Jiangxi
+  { name: '南昌', province: '江西', lat: 28.68, lon: 115.86, aliases: ['nanchang'] },
+  { name: '赣州', province: '江西', lat: 25.83, lon: 114.93, aliases: ['ganzhou'] },
+  { name: '九江', province: '江西', lat: 29.71, lon: 116.0, aliases: ['jiujiang'] },
+  { name: '上饶', province: '江西', lat: 28.45, lon: 117.94, aliases: ['shangrao'] },
+  { name: '宜春', province: '江西', lat: 27.81, lon: 114.42, aliases: ['yichun'] },
+  { name: '吉安', province: '江西', lat: 27.11, lon: 114.99, aliases: ['jian'] },
+  { name: '抚州', province: '江西', lat: 27.95, lon: 116.36 },
+  { name: '景德镇', province: '江西', lat: 29.27, lon: 117.18, aliases: ['jingdezhen'] },
+  { name: '萍乡', province: '江西', lat: 27.62, lon: 113.85, aliases: ['pingxiang'] },
+  { name: '新余', province: '江西', lat: 27.82, lon: 114.92, aliases: ['xinyu'] },
+  { name: '鹰潭', province: '江西', lat: 28.26, lon: 117.07, aliases: ['yingtan'] },
+
+  // Hebei
+  { name: '石家庄', province: '河北', lat: 38.04, lon: 114.51, aliases: ['shijiazhuang'] },
+  { name: '唐山', province: '河北', lat: 39.63, lon: 118.18, aliases: ['tangshan'] },
+  { name: '廊坊', province: '河北', lat: 39.54, lon: 116.68, aliases: ['langfang', '固安', '三河', '燕郊'] },
+  { name: '保定', province: '河北', lat: 38.87, lon: 115.46, aliases: ['baoding'] },
+  { name: '张家口', province: '河北', lat: 40.77, lon: 114.88, aliases: ['zhangjiakou', '张北', '怀来'] },
+  { name: '秦皇岛', province: '河北', lat: 39.94, lon: 119.6, aliases: ['qinhuangdao'] },
+  { name: '邯郸', province: '河北', lat: 36.63, lon: 114.54, aliases: ['handan'] },
+  { name: '沧州', province: '河北', lat: 38.3, lon: 116.84, aliases: ['cangzhou'] },
+  { name: '邢台', province: '河北', lat: 37.07, lon: 114.5, aliases: ['xingtai'] },
+  { name: '承德', province: '河北', lat: 40.95, lon: 117.96, aliases: ['chengde'] },
+  { name: '衡水', province: '河北', lat: 37.74, lon: 115.67, aliases: ['hengshui'] },
+
+  // Shanxi
+  { name: '太原', province: '山西', lat: 37.87, lon: 112.55, aliases: ['taiyuan'] },
+  { name: '大同', province: '山西', lat: 40.08, lon: 113.3, aliases: ['datong'] },
+  { name: '运城', province: '山西', lat: 35.03, lon: 111.01, aliases: ['yuncheng'] },
+  { name: '长治', province: '山西', lat: 36.2, lon: 113.12, aliases: ['changzhi'] },
+  { name: '晋中', province: '山西', lat: 37.69, lon: 112.75, aliases: ['jinzhong'] },
+  { name: '临汾', province: '山西', lat: 36.09, lon: 111.52, aliases: ['linfen'] },
+  { name: '晋城', province: '山西', lat: 35.49, lon: 112.85, aliases: ['jincheng'] },
+  { name: '阳泉', province: '山西', lat: 37.86, lon: 113.58, aliases: ['yangquan'] },
+  { name: '朔州', province: '山西', lat: 39.33, lon: 112.43, aliases: ['shuozhou'] },
+  { name: '忻州', province: '山西', lat: 38.42, lon: 112.73, aliases: ['xinzhou'] },
+  { name: '吕梁', province: '山西', lat: 37.52, lon: 111.14, aliases: ['lvliang'] },
+
+  // Northeast
+  { name: '沈阳', province: '辽宁', lat: 41.8, lon: 123.43, aliases: ['shenyang'] },
+  { name: '大连', province: '辽宁', lat: 38.91, lon: 121.61, aliases: ['dalian'] },
+  { name: '鞍山', province: '辽宁', lat: 41.11, lon: 122.99, aliases: ['anshan'] },
+  { name: '锦州', province: '辽宁', lat: 41.11, lon: 121.13, aliases: ['jinzhou'] },
+  { name: '丹东', province: '辽宁', lat: 40.0, lon: 124.35, aliases: ['dandong'] },
+  { name: '营口', province: '辽宁', lat: 40.67, lon: 122.24, aliases: ['yingkou'] },
+  { name: '抚顺', province: '辽宁', lat: 41.88, lon: 123.96, aliases: ['fushun'] },
+  { name: '盘锦', province: '辽宁', lat: 41.12, lon: 122.07, aliases: ['panjin'] },
+  { name: '葫芦岛', province: '辽宁', lat: 40.71, lon: 120.84, aliases: ['huludao'] },
+  { name: '长春', province: '吉林', lat: 43.82, lon: 125.32, aliases: ['changchun'] },
+  { name: '吉林', province: '吉林', lat: 43.84, lon: 126.55, aliases: ['吉林市', 'jilin city'] },
+  { name: '延边', province: '吉林', lat: 42.89, lon: 129.51, aliases: ['yanbian', '延吉'] },
+  { name: '四平', province: '吉林', lat: 43.17, lon: 124.35, aliases: ['siping'] },
+  { name: '通化', province: '吉林', lat: 41.73, lon: 125.94, aliases: ['tonghua'] },
+  { name: '松原', province: '吉林', lat: 45.14, lon: 124.83, aliases: ['songyuan'] },
+  { name: '哈尔滨', province: '黑龙江', lat: 45.8, lon: 126.53, aliases: ['harbin'] },
+  { name: '大庆', province: '黑龙江', lat: 46.59, lon: 125.1, aliases: ['daqing'] },
+  { name: '齐齐哈尔', province: '黑龙江', lat: 47.35, lon: 123.92, aliases: ['qiqihar'] },
+  { name: '牡丹江', province: '黑龙江', lat: 44.55, lon: 129.63, aliases: ['mudanjiang'] },
+  { name: '佳木斯', province: '黑龙江', lat: 46.8, lon: 130.32, aliases: ['jiamusi'] },
+  { name: '绥化', province: '黑龙江', lat: 46.65, lon: 126.97, aliases: ['suihua'] },
+
+  // Inner Mongolia
+  { name: '呼和浩特', province: '内蒙古', lat: 40.84, lon: 111.75, aliases: ['hohhot', 'huhehaote'] },
+  { name: '包头', province: '内蒙古', lat: 40.66, lon: 109.84, aliases: ['baotou'] },
+  { name: '乌兰察布', province: '内蒙古', lat: 40.99, lon: 113.13, aliases: ['ulanqab', 'wulanchabu'] },
+  { name: '赤峰', province: '内蒙古', lat: 42.26, lon: 118.89, aliases: ['chifeng'] },
+  { name: '鄂尔多斯', province: '内蒙古', lat: 39.61, lon: 109.78, aliases: ['ordos', 'eerduosi'] },
+  { name: '通辽', province: '内蒙古', lat: 43.65, lon: 122.24, aliases: ['tongliao'] },
+  { name: '呼伦贝尔', province: '内蒙古', lat: 49.21, lon: 119.77, aliases: ['hulunbuir'] },
+  { name: '巴彦淖尔', province: '内蒙古', lat: 40.74, lon: 107.39, aliases: ['bayannur'] },
+
+  // South / Southwest / Northwest
+  { name: '南宁', province: '广西', lat: 22.82, lon: 108.37, aliases: ['nanning'] },
+  { name: '柳州', province: '广西', lat: 24.33, lon: 109.43, aliases: ['liuzhou'] },
+  { name: '桂林', province: '广西', lat: 25.27, lon: 110.29, aliases: ['guilin'] },
+  { name: '北海', province: '广西', lat: 21.48, lon: 109.12, aliases: ['beihai'] },
+  { name: '玉林', province: '广西', lat: 22.65, lon: 110.18 },
+  { name: '梧州', province: '广西', lat: 23.48, lon: 111.28, aliases: ['wuzhou'] },
+  { name: '海口', province: '海南', lat: 20.04, lon: 110.2, aliases: ['haikou'] },
+  { name: '三亚', province: '海南', lat: 18.25, lon: 109.51, aliases: ['sanya'] },
+  { name: '儋州', province: '海南', lat: 19.52, lon: 109.58, aliases: ['danzhou'] },
+  { name: '昆明', province: '云南', lat: 25.04, lon: 102.71, aliases: ['kunming'] },
+  { name: '大理', province: '云南', lat: 25.61, lon: 100.27, aliases: ['dali'] },
+  { name: '丽江', province: '云南', lat: 26.86, lon: 100.23, aliases: ['lijiang'] },
+  { name: '曲靖', province: '云南', lat: 25.49, lon: 103.8, aliases: ['qujing'] },
+  { name: '贵阳', province: '贵州', lat: 26.65, lon: 106.63, aliases: ['guiyang', '贵安'] },
+  { name: '遵义', province: '贵州', lat: 27.73, lon: 106.93, aliases: ['zunyi'] },
+  { name: '六盘水', province: '贵州', lat: 26.59, lon: 104.83, aliases: ['liupanshui'] },
+  { name: '安顺', province: '贵州', lat: 26.25, lon: 105.95, aliases: ['anshun'] },
+  { name: '兰州', province: '甘肃', lat: 36.06, lon: 103.83, aliases: ['lanzhou'] },
+  { name: '天水', province: '甘肃', lat: 34.58, lon: 105.72, aliases: ['tianshui'] },
+  { name: '酒泉', province: '甘肃', lat: 39.73, lon: 98.49, aliases: ['jiuquan'] },
+  { name: '西宁', province: '青海', lat: 36.62, lon: 101.78, aliases: ['xining'] },
+  { name: '银川', province: '宁夏', lat: 38.49, lon: 106.23, aliases: ['yinchuan'] },
+  { name: '中卫', province: '宁夏', lat: 37.5, lon: 105.2, aliases: ['zhongwei'] },
+  { name: '乌鲁木齐', province: '新疆', lat: 43.83, lon: 87.62, aliases: ['urumqi', 'wulumuqi'] },
+  { name: '克拉玛依', province: '新疆', lat: 45.58, lon: 84.89, aliases: ['karamay'] },
+  { name: '伊犁', province: '新疆', lat: 43.92, lon: 81.32, aliases: ['yili', '伊宁'] },
+  { name: '喀什', province: '新疆', lat: 39.47, lon: 75.99, aliases: ['kashgar'] },
+  { name: '库尔勒', province: '新疆', lat: 41.73, lon: 86.17, aliases: ['korla'] },
+  { name: '拉萨', province: '西藏', lat: 29.65, lon: 91.17, aliases: ['lhasa'] },
+  { name: '林芝', province: '西藏', lat: 29.65, lon: 94.36, aliases: ['nyingchi'] },
+]
+
+function containsAliasToken(text: string, lower: string, name: string, aliases?: string[]): boolean {
+  if (name && text.includes(name)) return true
+  if (!aliases) return false
+  for (const a of aliases) {
+    if (!a) continue
+    const al = a.toLowerCase()
+    if (/^[\x00-\x7F]+$/.test(al)) {
+      const re = new RegExp(`(?:^|[^a-z])${al.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z])`)
+      if (re.test(lower)) return true
+    } else if (text.includes(a)) {
+      return true
+    }
+  }
+  return false
+}
+
+function matchChinaProvince(text: string): ChinaProvinceEntry | null {
+  const lower = text.toLowerCase()
+  for (const p of CHINA_PROVINCES) {
+    if (text.includes(p.name)) return p
+    if (p.aliases?.some((a) => lower.includes(a.toLowerCase()))) return p
+  }
+  return null
+}
+
+export function resolveChinaCityLocation(rawText?: string): ChinaCityMatch | null {
+  const text = (rawText ?? '').trim()
+  if (!text || text === '中国' || text === '中国大陆' || text.toLowerCase() === 'china') {
+    return null
+  }
+  const lower = text.toLowerCase()
+  const prov = matchChinaProvince(text)
+
+  for (const m of CHINA_MUNICIPALITIES) {
+    if (containsAliasToken(text, lower, m.name, m.aliases)) {
+      return {
+        key: `CN:${m.name}`,
+        shortName: m.name,
+        fullName: m.name,
+        lon: m.lon,
+        lat: m.lat,
+      }
+    }
+  }
+
+  let best: ChinaCityEntry | null = null
+  let bestScore = 0
+  for (const c of CHINA_CITIES) {
+    if (c.name === '吉林' && prov?.name === '吉林') {
+      if (!text.includes('吉林市') && !text.endsWith('吉林 吉林') && text !== '吉林') {
+        continue
+      }
+    }
+    if (!containsAliasToken(text, lower, c.name, c.aliases)) continue
+    let score = c.name.length * 10
+    if (prov && c.province === prov.name) score += 100
+    if (score > bestScore) {
+      bestScore = score
+      best = c
+    }
+  }
+
+  if (best) {
+    return {
+      key: `CN:${best.name}`,
+      shortName: best.name,
+      fullName: best.province ? `${best.province} ${best.name}` : best.name,
+      province: best.province,
+      lon: best.lon,
+      lat: best.lat,
+    }
+  }
+
+  if (prov) {
+    return {
+      key: `CN:${prov.capital}`,
+      shortName: prov.capital,
+      fullName: text.replace(/^中国\s*/, '').trim() || prov.name,
+      province: prov.name,
+      lon: prov.lon,
+      lat: prov.lat,
+    }
+  }
+
+  return null
+}
+
+export function isCoarseChinaRegionName(name?: string): boolean {
+  const clean = (name ?? '').trim()
+  return (
+    !clean ||
+    clean === '中国' ||
+    clean === '中国大陆' ||
+    clean.toLowerCase() === 'china' ||
+    clean === 'CN' ||
+    clean === '自动定位' ||
+    clean === '未识别'
+  )
+}
+
+export function isCoarseChinaCoord(lat?: number, lon?: number): boolean {
+  const la = lat ?? 0
+  const lo = lon ?? 0
+  if (Math.abs(la) < 0.001 && Math.abs(lo) < 0.001) return true
+  if (Math.abs(la - 35.8) < 0.05 && (Math.abs(lo - 116.4) < 0.05 || Math.abs(lo - 104.19) < 0.05)) {
+    return true
+  }
+  return false
+}
+
+const OVERSEAS_CITY_COORDS: Record<string, { code: string; coord: [number, number] }> = {
+  'hong kong': { code: 'HK', coord: [114.17, 22.32] },
+  香港: { code: 'HK', coord: [114.17, 22.32] },
+  macau: { code: 'MO', coord: [113.54, 22.2] },
+  macao: { code: 'MO', coord: [113.54, 22.2] },
+  澳门: { code: 'MO', coord: [113.54, 22.2] },
+  taipei: { code: 'TW', coord: [121.56, 25.03] },
+  台北: { code: 'TW', coord: [121.56, 25.03] },
+  tokyo: { code: 'JP', coord: [139.69, 35.69] },
+  东京: { code: 'JP', coord: [139.69, 35.69] },
+  osaka: { code: 'JP', coord: [135.5, 34.69] },
+  大阪: { code: 'JP', coord: [135.5, 34.69] },
+  seoul: { code: 'KR', coord: [126.98, 37.57] },
+  首尔: { code: 'KR', coord: [126.98, 37.57] },
+  singapore: { code: 'SG', coord: [103.82, 1.35] },
+  新加坡: { code: 'SG', coord: [103.82, 1.35] },
+  'los angeles': { code: 'US', coord: [-118.24, 34.05] },
+  'san jose': { code: 'US', coord: [-121.89, 37.34] },
+  seattle: { code: 'US', coord: [-122.33, 47.61] },
+  dallas: { code: 'US', coord: [-96.8, 32.78] },
+  'new york': { code: 'US', coord: [-74.01, 40.71] },
+  ashburn: { code: 'US', coord: [-77.49, 39.04] },
+  chicago: { code: 'US', coord: [-87.63, 41.88] },
+  miami: { code: 'US', coord: [-80.19, 25.76] },
+  london: { code: 'GB', coord: [-0.13, 51.51] },
+  frankfurt: { code: 'DE', coord: [8.68, 50.11] },
+  amsterdam: { code: 'NL', coord: [4.9, 52.37] },
+  paris: { code: 'FR', coord: [2.35, 48.86] },
+  sydney: { code: 'AU', coord: [151.21, -33.87] },
 }
 
 export function getCoordForLocation(
   countryCode?: string,
   city?: string,
 ): [number, number] | null {
-  if (city) {
-    const key = city.trim().toLowerCase()
-    if (CITY_COORDS[key]) return CITY_COORDS[key]
-    if (CITY_COORDS[city.trim()]) return CITY_COORDS[city.trim()]
-  }
   const cc = normalizeCountryCode(countryCode)
+  if (city) {
+    const trimmed = city.trim()
+    if (cc === 'CN' || !cc) {
+      const cnHit = resolveChinaCityLocation(trimmed)
+      if (cnHit) return [cnHit.lon, cnHit.lat]
+    }
+    const key = trimmed.toLowerCase()
+    const overseas = OVERSEAS_CITY_COORDS[key] ?? OVERSEAS_CITY_COORDS[trimmed]
+    if (overseas && (!cc || overseas.code === cc)) {
+      return overseas.coord
+    }
+  }
   const hit = COUNTRY_COORDS[cc]
   if (!hit) return null
   return [hit.lon, hit.lat]
@@ -386,16 +829,77 @@ export function inferCountryCode(host?: string, name?: string): string {
   return ''
 }
 
-export const REGION_PRESET_OPTIONS = [
-  { code: 'CN', name: '中国大陆', lat: 35.8, lon: 116.4 },
-  { code: 'HK', name: '香港', lat: 22.32, lon: 114.17 },
-  { code: 'TW', name: '台湾', lat: 25.03, lon: 121.56 },
-  { code: 'JP', name: '日本', lat: 35.69, lon: 139.69 },
-  { code: 'SG', name: '新加坡', lat: 1.35, lon: 103.82 },
-  { code: 'KR', name: '韩国', lat: 37.57, lon: 126.98 },
-  { code: 'US', name: '美国西岸', lat: 34.05, lon: -118.24 },
-  { code: 'DE', name: '德国法兰克福', lat: 50.11, lon: 8.68 },
-  { code: 'GB', name: '英国伦敦', lat: 51.51, lon: -0.13 },
-  { code: 'NL', name: '荷兰阿姆斯特丹', lat: 52.37, lon: 4.9 },
-  { code: 'AU', name: '澳大利亚悉尼', lat: -33.87, lon: 151.21 },
+export interface RegionPresetOption {
+  key: string
+  code: string
+  name: string
+  lat: number
+  lon: number
+}
+
+export const REGION_PRESET_OPTIONS: RegionPresetOption[] = [
+  { key: 'AUTO', code: '', name: '自动定位（按公网 IP 解析）', lat: 0, lon: 0 },
+  { key: 'CN-BJ', code: 'CN', name: '北京', lat: 39.9, lon: 116.41 },
+  { key: 'CN-SH', code: 'CN', name: '上海', lat: 31.23, lon: 121.47 },
+  { key: 'CN-GZ', code: 'CN', name: '广东 广州', lat: 23.13, lon: 113.26 },
+  { key: 'CN-SZ', code: 'CN', name: '广东 深圳', lat: 22.54, lon: 114.06 },
+  { key: 'CN-HZ', code: 'CN', name: '浙江 杭州', lat: 30.27, lon: 120.15 },
+  { key: 'CN-NJ', code: 'CN', name: '江苏 南京', lat: 32.06, lon: 118.8 },
+  { key: 'CN-CD', code: 'CN', name: '四川 成都', lat: 30.67, lon: 104.07 },
+  { key: 'CN-CQ', code: 'CN', name: '重庆', lat: 29.56, lon: 106.55 },
+  { key: 'CN-WH', code: 'CN', name: '湖北 武汉', lat: 30.59, lon: 114.31 },
+  { key: 'CN-XA', code: 'CN', name: '陕西 西安', lat: 34.34, lon: 108.94 },
+  { key: 'CN-TJ', code: 'CN', name: '天津', lat: 39.13, lon: 117.2 },
+  { key: 'CN-QD', code: 'CN', name: '山东 青岛', lat: 36.07, lon: 120.38 },
+  { key: 'CN-ZZ', code: 'CN', name: '河南 郑州', lat: 34.75, lon: 113.62 },
+  { key: 'CN-CS', code: 'CN', name: '湖南 长沙', lat: 28.23, lon: 112.94 },
+  { key: 'CN-XM', code: 'CN', name: '福建 厦门', lat: 24.48, lon: 118.09 },
+  { key: 'CN-SY', code: 'CN', name: '辽宁 沈阳', lat: 41.8, lon: 123.43 },
+  { key: 'CN-UR', code: 'CN', name: '新疆 乌鲁木齐', lat: 43.83, lon: 87.62 },
+  { key: 'HK', code: 'HK', name: '香港', lat: 22.32, lon: 114.17 },
+  { key: 'MO', code: 'MO', name: '澳门', lat: 22.2, lon: 113.54 },
+  { key: 'TW', code: 'TW', name: '台湾', lat: 25.03, lon: 121.56 },
+  { key: 'JP', code: 'JP', name: '日本 东京', lat: 35.69, lon: 139.69 },
+  { key: 'SG', code: 'SG', name: '新加坡', lat: 1.35, lon: 103.82 },
+  { key: 'KR', code: 'KR', name: '韩国 首尔', lat: 37.57, lon: 126.98 },
+  { key: 'US-LAX', code: 'US', name: '美国 洛杉矶', lat: 34.05, lon: -118.24 },
+  { key: 'US-SJC', code: 'US', name: '美国 圣何塞', lat: 37.34, lon: -121.89 },
+  { key: 'DE', code: 'DE', name: '德国 法兰克福', lat: 50.11, lon: 8.68 },
+  { key: 'GB', code: 'GB', name: '英国 伦敦', lat: 51.51, lon: -0.13 },
+  { key: 'NL', code: 'NL', name: '荷兰 阿姆斯特丹', lat: 52.37, lon: 4.9 },
+  { key: 'AU', code: 'AU', name: '澳大利亚 悉尼', lat: -33.87, lon: 151.21 },
 ]
+
+export function findRegionPresetKey(
+  code?: string,
+  name?: string,
+  lat?: number,
+  lon?: number,
+): string {
+  const cc = normalizeCountryCode(code)
+  const cleanName = (name ?? '').trim()
+  if ((!cc && !cleanName) || ((lat ?? 0) === 0 && (lon ?? 0) === 0 && !cleanName)) {
+    return 'AUTO'
+  }
+  if (cc === 'CN' && cleanName) {
+    const cnHit = resolveChinaCityLocation(cleanName)
+    if (cnHit) {
+      const byCity = REGION_PRESET_OPTIONS.find(
+        (r) => r.code === 'CN' && r.name.includes(cnHit.shortName),
+      )
+      if (byCity) return byCity.key
+    }
+  }
+  if (lat !== undefined && lon !== undefined && (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001)) {
+    const near = REGION_PRESET_OPTIONS.find(
+      (r) =>
+        r.key !== 'AUTO' &&
+        (!cc || r.code === cc) &&
+        Math.abs(r.lat - lat) < 0.2 &&
+        Math.abs(r.lon - lon) < 0.2,
+    )
+    if (near) return near.key
+  }
+  const byCode = REGION_PRESET_OPTIONS.find((r) => r.key !== 'AUTO' && r.code === cc)
+  return byCode?.key ?? 'AUTO'
+}
