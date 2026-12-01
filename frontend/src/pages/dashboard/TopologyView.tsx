@@ -1694,33 +1694,41 @@ export function TopologyView({
                             </div>
                           </div>
 
-                          {/* Card Footer: Route Pills + Sparkline */}
-                          <div className="mt-auto flex items-end justify-between gap-2 border-t border-zinc-200/70 pt-2 dark:border-white/[0.06]">
-                            <div className="min-w-0 flex-1">
-                              {row.effectivePath.length > 0 || row.allCarriers.length > 0 ? (
-                                <RoutePathPills
-                                  countryPath={row.effectivePath}
-                                  carrierTags={s.carrierTags}
-                                  primaryCarrier={s.primaryCarrier}
-                                  isDetour={s.isDetour}
-                                  detourReason={s.detourReason}
-                                  compact
-                                />
-                              ) : (
+                          {/* Card Footer: 2-Line Route Pills + Sparkline */}
+                          <div className="mt-auto border-t border-zinc-200/70 pt-2 dark:border-white/[0.06]">
+                            {row.effectivePath.length > 0 ||
+                            row.allCarriers.length > 0 ||
+                            s.isDetour ? (
+                              <RoutePathPills
+                                countryPath={row.effectivePath}
+                                carrierTags={s.carrierTags}
+                                primaryCarrier={s.primaryCarrier}
+                                isDetour={s.isDetour}
+                                detourReason={s.detourReason}
+                                compact
+                                rightSlot={
+                                  <StabilitySparkline
+                                    points={row.sparkPoints}
+                                    grade={s.stabilityGrade}
+                                    width={76}
+                                    height={20}
+                                  />
+                                }
+                              />
+                            ) : (
+                              <div className="flex h-[20px] items-center justify-between gap-2">
                                 <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 dark:text-zinc-500">
                                   <Route className="h-3 w-3" />
                                   <span>等待追踪</span>
                                 </span>
-                              )}
-                            </div>
-                            <div className="shrink-0">
-                              <StabilitySparkline
-                                points={row.sparkPoints}
-                                grade={s.stabilityGrade}
-                                width={78}
-                                height={22}
-                              />
-                            </div>
+                                <StabilitySparkline
+                                  points={row.sparkPoints}
+                                  grade={s.stabilityGrade}
+                                  width={76}
+                                  height={20}
+                                />
+                              </div>
+                            )}
                           </div>
                         </div>
                       )

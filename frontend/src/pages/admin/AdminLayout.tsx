@@ -17,6 +17,7 @@ import type { AdminTab, GeoDBStatus, ThemeMode } from '../../types/api'
 
 interface AdminLayoutProps {
   siteName: string
+  version?: string
   adminUser: string
   activeTab: AdminTab
   onSelectTab: (tab: AdminTab) => void
@@ -34,6 +35,7 @@ interface AdminLayoutProps {
 
 export function AdminLayout({
   siteName,
+  version,
   adminUser,
   activeTab,
   onSelectTab,
@@ -52,6 +54,12 @@ export function AdminLayout({
   const geoAllReady = geoStatus.countryLoaded && geoStatus.asnLoaded && qqwryLoaded
   const geoReady = geoStatus.countryLoaded && geoStatus.asnLoaded
   const geoPartial = geoStatus.countryLoaded || geoStatus.asnLoaded || qqwryLoaded
+  const trimmedVersion = (version ?? '').trim()
+  const versionLabel = trimmedVersion
+    ? trimmedVersion.startsWith('v')
+      ? trimmedVersion
+      : `v${trimmedVersion}`
+    : ''
 
   const navItems: Array<{
     id: AdminTab
@@ -116,9 +124,19 @@ export function AdminLayout({
         <div className="flex items-center gap-2.5 px-3.5 pb-3 pt-4">
           <BrandLogo className="h-8 w-8" />
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[14px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-zinc-50">
-              {siteName || 'OwnCore.Ping'}
-            </h1>
+            <div className="flex items-center gap-1.5">
+              <h1 className="truncate text-[14px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-zinc-50">
+                {siteName || 'OwnCore.Ping'}
+              </h1>
+              {versionLabel && (
+                <span
+                  title={`当前版本 ${versionLabel}`}
+                  className="num-tabular shrink-0 rounded-md border border-zinc-200/90 bg-zinc-100/85 px-1.5 py-0.5 font-mono-code text-[9.5px] font-medium leading-none text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-400"
+                >
+                  {versionLabel}
+                </span>
+              )}
+            </div>
             <p className="mt-0.5 truncate text-[10.5px] text-zinc-500 dark:text-zinc-400">
               管理控制台 · {adminUser || 'admin'}
             </p>

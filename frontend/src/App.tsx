@@ -399,6 +399,7 @@ export function App() {
       >
         <AdminLayout
           siteName={siteName}
+          version={bootstrap?.version}
           adminUser={bootstrap?.adminUser || 'admin'}
           activeTab={route.adminTab}
           onSelectTab={(tab) =>
@@ -471,6 +472,7 @@ export function App() {
       <div className="flex h-full w-full flex-col overflow-hidden bg-[#FBFBFD] text-zinc-900 dark:bg-[#09090B] dark:text-zinc-100">
         <TopNavBar
           siteName={siteName}
+          version={bootstrap?.version}
           monitoringEnabled={Boolean(bootstrap?.monitoringEnabled)}
           sseConnected={sseConnected}
           isDemo={isDemoMode()}

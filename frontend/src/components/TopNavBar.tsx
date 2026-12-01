@@ -21,6 +21,7 @@ import { BrandLogo, SegmentedControl, cn } from './ui'
 
 interface TopNavBarProps {
   siteName: string
+  version?: string
   monitoringEnabled: boolean
   sseConnected: boolean
   isDemo: boolean
@@ -42,6 +43,7 @@ interface TopNavBarProps {
 
 export function TopNavBar({
   siteName,
+  version,
   monitoringEnabled,
   sseConnected,
   isDemo,
@@ -80,11 +82,17 @@ export function TopNavBar({
     activeProbeId !== 'all'
       ? probes.find((p) => p.id === activeProbeId) ?? null
       : null
+  const trimmedVersion = (version ?? '').trim()
+  const versionLabel = trimmedVersion
+    ? trimmedVersion.startsWith('v')
+      ? trimmedVersion
+      : `v${trimmedVersion}`
+    : ''
 
   return (
-    <header className="flex h-13 shrink-0 items-center justify-between gap-1.5 border-b border-zinc-200/90 bg-white/95 px-2.5 backdrop-blur-md sm:gap-3 sm:px-4 dark:border-white/[0.08] dark:bg-[#0C0C0F]/95">
-      {/* Left: Brand + Live Status Pill + Vantage Point Switcher */}
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5 lg:flex-none">
+    <header className="flex h-13 shrink-0 items-center justify-between gap-1.5 border-b border-zinc-200/90 bg-white/95 px-2.5 backdrop-blur-md sm:gap-2 sm:px-3 xl:gap-3 xl:px-4 dark:border-white/[0.08] dark:bg-[#0C0C0F]/95">
+      {/* Left: Brand + Version + Live Status Pill + Vantage Point Switcher */}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2 xl:gap-2.5 lg:flex-none">
         <button
           type="button"
           onClick={() => onSelectTab('topology')}
@@ -94,6 +102,14 @@ export function TopNavBar({
           <span className="text-[13px] font-semibold tracking-[-0.02em] text-zinc-950 sm:text-[14px] dark:text-zinc-50">
             {siteName || 'OwnCore.Ping'}
           </span>
+          {versionLabel && (
+            <span
+              title={`当前版本 ${versionLabel}`}
+              className="num-tabular shrink-0 rounded-md border border-zinc-200/90 bg-zinc-100/85 px-1.5 py-0.5 font-mono-code text-[10px] font-medium leading-none text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-zinc-400"
+            >
+              {versionLabel}
+            </span>
+          )}
         </button>
 
         {/* Live Status Pill */}
@@ -123,7 +139,9 @@ export function TopNavBar({
               )}
             />
           </span>
-          <span>{monitoringEnabled ? '持续监测中' : '已暂停'}</span>
+          <span className="lg:hidden xl:inline">
+            {monitoringEnabled ? '持续监测中' : '已暂停'}
+          </span>
         </span>
 
         {isDemo && (
@@ -140,7 +158,7 @@ export function TopNavBar({
             type="button"
             onClick={() => setProbeMenuOpen((v) => !v)}
             className={cn(
-              'flex h-8 w-full max-w-[104px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-medium transition sm:max-w-[175px] sm:gap-2 sm:px-2.5 sm:text-[12px] md:max-w-[200px] xl:max-w-[235px]',
+              'flex h-8 w-full max-w-[104px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-medium transition sm:max-w-[175px] sm:gap-2 sm:px-2.5 sm:text-[12px] md:max-w-[190px] lg:max-w-[120px] xl:max-w-[235px]',
               probeMenuOpen
                 ? 'border-blue-500/50 bg-blue-500/[0.06] text-zinc-950 dark:border-blue-400/45 dark:bg-blue-500/[0.1] dark:text-zinc-50'
                 : 'border-zinc-200/90 bg-[#FBFBFD] text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-200 dark:hover:border-white/[0.16] dark:hover:bg-[#18181D]',
@@ -171,7 +189,7 @@ export function TopNavBar({
               <>
                 <Globe2 className="h-3.5 w-3.5 shrink-0 text-blue-500" strokeWidth={1.75} />
                 <span className="truncate">全部汇聚视图</span>
-                <span className="num-tabular hidden shrink-0 rounded bg-zinc-200/80 px-1 py-px text-[10px] text-zinc-600 sm:inline dark:bg-white/[0.08] dark:text-zinc-300">
+                <span className="num-tabular hidden shrink-0 rounded bg-zinc-200/80 px-1 py-px text-[10px] text-zinc-600 sm:inline lg:hidden xl:inline dark:bg-white/[0.08] dark:text-zinc-300">
                   {onlineProbes}/{probes.length}
                 </span>
               </>
@@ -316,11 +334,11 @@ export function TopNavBar({
           type="button"
           onClick={onOpenCommandPalette}
           title="快捷检索服务器、探针与主机 (Ctrl+K)"
-          className="flex h-8 w-8 cursor-pointer items-center justify-center gap-2 rounded-lg border border-zinc-200/90 bg-[#FBFBFD] text-[12px] text-zinc-500 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:w-auto sm:px-2.5 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-400 dark:hover:border-white/[0.16] dark:hover:text-zinc-100"
+          className="flex h-8 w-8 cursor-pointer items-center justify-center gap-2 rounded-lg border border-zinc-200/90 bg-[#FBFBFD] text-[12px] text-zinc-500 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:w-auto sm:px-2.5 lg:w-8 lg:px-0 xl:w-auto xl:px-2.5 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-400 dark:hover:border-white/[0.16] dark:hover:text-zinc-100"
         >
           <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
           <span className="hidden xl:inline">检索</span>
-          <kbd className="hidden rounded border border-zinc-200/90 bg-white px-1 py-px font-mono-code text-[10px] text-zinc-400 sm:inline dark:border-white/[0.08] dark:bg-white/[0.05]">
+          <kbd className="hidden rounded border border-zinc-200/90 bg-white px-1 py-px font-mono-code text-[10px] text-zinc-400 sm:inline lg:hidden xl:inline dark:border-white/[0.08] dark:bg-white/[0.05]">
             Ctrl K
           </kbd>
         </button>
@@ -338,7 +356,7 @@ export function TopNavBar({
                 : '开启隐私模式：部分隐藏服务器域名与 IP，便于截图分享'
           }
           className={cn(
-            'flex h-8 w-8 items-center justify-center gap-1.5 rounded-lg border text-[12px] font-medium transition md:w-auto md:px-2.5',
+            'flex h-8 w-8 items-center justify-center gap-1.5 rounded-lg border text-[12px] font-medium transition md:w-auto md:px-2.5 lg:w-8 lg:px-0 xl:w-auto xl:px-2.5',
             enforced ? 'cursor-default' : 'cursor-pointer',
             privacyMode
               ? 'border-violet-500/35 bg-violet-500/10 text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/15 dark:text-violet-300'
@@ -352,7 +370,7 @@ export function TopNavBar({
           ) : (
             <Eye className="h-3.5 w-3.5 shrink-0 text-zinc-400" strokeWidth={1.75} />
           )}
-          <span className="hidden md:inline">
+          <span className="hidden md:inline lg:hidden xl:inline">
             {enforced ? '强制脱敏' : privacyMode ? '已脱敏' : '隐私'}
           </span>
         </button>

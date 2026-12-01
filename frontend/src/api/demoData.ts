@@ -1352,7 +1352,7 @@ export function getDemoBootstrap(): BootstrapResponse {
   const agents = DEMO_NODES.filter((n) => n.role === 'agent' || n.role === 'both')
   return {
     siteName: DEMO_SETTINGS.siteName,
-    version: 'v1.0.0-demo',
+    version: 'v1.0.4-demo',
     monitoringEnabled: DEMO_SETTINGS.monitoringEnabled,
     centerProbeEnabled: DEMO_SETTINGS.centerProbeEnabled,
     probeIntervalSec: DEMO_SETTINGS.probeIntervalSec,
