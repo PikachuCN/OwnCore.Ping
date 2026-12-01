@@ -261,7 +261,7 @@ export function StabilityReportView({
     return () => {
       cancelled = true
     }
-  }, [probeId, range, onNotify])
+  }, [probeId, range, privacyMode, onNotify])
 
   const servers = report?.servers ?? []
 

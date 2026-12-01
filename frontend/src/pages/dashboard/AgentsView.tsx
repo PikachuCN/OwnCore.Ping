@@ -123,7 +123,7 @@ export function AgentsView({
   onOpenAdminNodes,
   onNotify,
 }: AgentsViewProps) {
-  const { maskIP, maskText } = usePrivacy()
+  const { maskIP, maskText, privacyMode } = usePrivacy()
   const [viewMode, setViewMode] = useState<AgentViewMode>('grid')
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
@@ -174,7 +174,7 @@ export function AgentsView({
     return () => {
       cancelled = true
     }
-  }, [selectedAgentId, historyRange, onNotify])
+  }, [selectedAgentId, historyRange, privacyMode, onNotify])
 
   const searchSuggestions = useMemo<SearchSuggestionItem[]>(() => {
     const items: SearchSuggestionItem[] = []

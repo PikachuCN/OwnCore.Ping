@@ -16,13 +16,18 @@ import (
 	"owncore.ping/internal/model"
 )
 
-const sessionCookieName = "owncore_session"
+const (
+	sessionCookieName = "owncore_session"
+	privacyCookieName = "owncore_privacy"
+	privacyHeaderName = "X-Privacy-Mode"
+)
 
 type contextKey int
 
 const (
 	ctxKeyAdminUser contextKey = iota
 	ctxKeyPrivacyEnforced
+	ctxKeyClientPrivacy
 )
 
 func withAdminUser(ctx context.Context, username string) context.Context {
@@ -41,6 +46,42 @@ func withPrivacyEnforced(ctx context.Context, enforced bool) context.Context {
 func isPrivacyEnforced(ctx context.Context) bool {
 	v, ok := ctx.Value(ctxKeyPrivacyEnforced).(bool)
 	return ok && v
+}
+
+func withClientPrivacy(ctx context.Context, requested bool) context.Context {
+	return context.WithValue(ctx, ctxKeyClientPrivacy, requested)
+}
+
+func isClientPrivacy(ctx context.Context) bool {
+	v, ok := ctx.Value(ctxKeyClientPrivacy).(bool)
+	return ok && v
+}
+
+func parseTruthyFlag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// clientRequestedPrivacy reports whether the caller explicitly enabled privacy mode
+// via X-Privacy-Mode header, ?privacy=1 query parameter, or owncore_privacy cookie.
+func clientRequestedPrivacy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if h := strings.TrimSpace(r.Header.Get(privacyHeaderName)); h != "" {
+		return parseTruthyFlag(h)
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("privacy")); q != "" {
+		return parseTruthyFlag(q)
+	}
+	if c, err := r.Cookie(privacyCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return parseTruthyFlag(c.Value)
+	}
+	return false
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (string, bool) {
@@ -83,7 +124,10 @@ func (s *Server) requireDashboardAccess(next http.HandlerFunc) http.HandlerFunc 
 		if authed {
 			ctx = withAdminUser(ctx, username)
 		}
-		ctx = withPrivacyEnforced(ctx, !authed && settings.GuestPrivacyMode)
+		clientPriv := clientRequestedPrivacy(r)
+		maskTransport := (!authed && settings.GuestPrivacyMode) || clientPriv
+		ctx = withClientPrivacy(ctx, clientPriv)
+		ctx = withPrivacyEnforced(ctx, maskTransport)
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -126,8 +170,33 @@ var (
 	ipv4InTextRe    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?::\d{1,5})?\b`)
 	ipv6CandidateRe = regexp.MustCompile(`(?i)\[?[0-9a-f:.]*:[0-9a-f:.]*:[0-9a-f:.]*(?:%[0-9a-zA-Z._-]+)?\]?(?:/\d{1,3})?`)
 	urlInTextRe     = regexp.MustCompile(`https?://[^\s"'<>）)]+`)
+	domainInTextRe  = regexp.MustCompile(`\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,16}(?::\d{1,5})?\b`)
 	dashDigitsRe    = regexp.MustCompile(`\d+-\d+`)
 )
+
+var commonDomainTLDs = map[string]struct{}{
+	// Common gTLDs & technical TLDs
+	"com": {}, "net": {}, "org": {}, "edu": {}, "gov": {}, "mil": {}, "int": {},
+	"info": {}, "biz": {}, "xyz": {}, "top": {}, "vip": {}, "app": {}, "dev": {},
+	"cloud": {}, "site": {}, "online": {}, "store": {}, "tech": {}, "pro": {},
+	"pub": {}, "icu": {}, "work": {}, "link": {}, "host": {}, "club": {}, "space": {},
+	"live": {}, "fun": {}, "asia": {}, "name": {}, "mobi": {}, "wang": {}, "xin": {},
+	"ren": {}, "red": {}, "ltd": {}, "shop": {}, "run": {}, "zone": {}, "network": {},
+	"systems": {}, "digital": {}, "services": {}, "local": {}, "internal": {},
+	"lan": {}, "home": {}, "arpa": {}, "corp": {}, "test": {}, "invalid": {},
+	// Common ccTLDs
+	"cn": {}, "hk": {}, "tw": {}, "mo": {}, "jp": {}, "kr": {}, "sg": {}, "us": {},
+	"uk": {}, "de": {}, "fr": {}, "nl": {}, "au": {}, "ca": {}, "ru": {}, "in": {},
+	"br": {}, "mx": {}, "it": {}, "es": {}, "ch": {}, "se": {}, "no": {}, "fi": {},
+	"dk": {}, "pl": {}, "cz": {}, "at": {}, "be": {}, "ie": {}, "pt": {}, "tr": {},
+	"ae": {}, "il": {}, "za": {}, "nz": {}, "vn": {}, "th": {}, "my": {}, "id": {},
+	"ph": {}, "ua": {}, "ro": {}, "hu": {}, "gr": {}, "bg": {}, "lt": {}, "lv": {},
+	"ee": {}, "sk": {}, "si": {}, "hr": {}, "lu": {}, "is": {}, "cl": {}, "ar": {},
+	"co": {}, "io": {}, "me": {}, "tv": {}, "cc": {}, "ai": {}, "gg": {}, "gs": {},
+	"sh": {}, "to": {}, "la": {}, "fm": {}, "ly": {}, "pw": {}, "ws": {}, "im": {},
+	"vc": {}, "bz": {}, "tk": {}, "ml": {}, "ga": {}, "cf": {}, "gq": {}, "cx": {},
+	"so": {}, "su": {}, "eu": {},
+}
 
 var twoPartTLDs = map[string]struct{}{
 	"co.jp": {}, "co.uk": {}, "co.kr": {},
@@ -406,7 +475,49 @@ func maskIPv6InText(text string) string {
 	return b.String()
 }
 
-// MaskText scrubs URLs, IPv6, and IPv4 literals embedded in diagnostic messages or alert details.
+func maskDomainsInText(text string) string {
+	return domainInTextRe.ReplaceAllStringFunc(text, func(m string) string {
+		hostPart := m
+		hasPort := false
+		if idx := strings.LastIndexByte(m, ':'); idx > 0 {
+			hostPart = m[:idx]
+			hasPort = true
+		}
+		lower := strings.ToLower(hostPart)
+		// Never mask product brand name or already-masked tokens.
+		if lower == "owncore.ping" || strings.Contains(hostPart, "*") {
+			return m
+		}
+		// Never mask purely numeric tokens or common file extensions (e.g. qqwry.dat, index.html).
+		dotIdx := strings.LastIndexByte(lower, '.')
+		if dotIdx <= 0 || dotIdx >= len(lower)-1 {
+			return m
+		}
+		tld := lower[dotIdx+1:]
+		if _, ok := commonDomainTLDs[tld]; !ok {
+			return m
+		}
+		// Require at least one letter in the pre-TLD host labels so numeric strings are skipped.
+		hasLetter := false
+		for i := 0; i < dotIdx; i++ {
+			c := lower[i]
+			if c >= 'a' && c <= 'z' {
+				hasLetter = true
+				break
+			}
+		}
+		if !hasLetter {
+			return m
+		}
+		masked := MaskHost(hostPart)
+		if hasPort {
+			return masked + ":***"
+		}
+		return masked
+	})
+}
+
+// MaskText scrubs URLs, IPv6, IPv4, and bare domain literals embedded in diagnostic messages or alert details.
 func MaskText(text string) string {
 	if strings.TrimSpace(text) == "" {
 		return text
@@ -419,6 +530,7 @@ func MaskText(text string) string {
 		}
 		return MaskIP(m)
 	})
+	out = maskDomainsInText(out)
 	return out
 }
 
@@ -434,6 +546,9 @@ func maskMonitorNode(n model.MonitorNode) model.MonitorNode {
 		cp := *n.PublicIPGeo
 		if cp.IP != "" {
 			cp.IP = MaskIP(cp.IP)
+		}
+		if cp.Org != "" {
+			cp.Org = MaskText(cp.Org)
 		}
 		n.PublicIPGeo = &cp
 	}
@@ -456,16 +571,32 @@ func maskMonitorNodes(nodes []model.MonitorNode) []model.MonitorNode {
 }
 
 func maskServerTarget(srv model.ServerTarget) model.ServerTarget {
-	rawHost := srv.Host
-	srv.Host = MaskHost(srv.Host)
+	rawHost := strings.TrimSpace(srv.Host)
+	maskedHost := MaskHost(srv.Host)
+	srv.Host = maskedHost
 	srv.TCPPort = 0
-	if strings.EqualFold(strings.TrimSpace(srv.Name), strings.TrimSpace(rawHost)) {
-		srv.Name = srv.Host
+	if strings.EqualFold(strings.TrimSpace(srv.Name), rawHost) {
+		srv.Name = maskedHost
 	} else {
-		srv.Name = MaskText(srv.Name)
+		name := MaskText(srv.Name)
+		if rawHost != "" && rawHost != maskedHost {
+			name = strings.ReplaceAll(name, rawHost, maskedHost)
+		}
+		srv.Name = name
 	}
 	if srv.HTTPURL != "" {
 		srv.HTTPURL = MaskURL(srv.HTTPURL)
+	}
+	if len(srv.Tags) > 0 {
+		tags := make([]string, len(srv.Tags))
+		for i, tag := range srv.Tags {
+			t := MaskText(tag)
+			if rawHost != "" && rawHost != maskedHost {
+				t = strings.ReplaceAll(t, rawHost, maskedHost)
+			}
+			tags[i] = t
+		}
+		srv.Tags = tags
 	}
 	return srv
 }
@@ -501,6 +632,9 @@ func maskTracerouteSnapshot(t *model.TracerouteSnapshot) *model.TracerouteSnapsh
 			if h.IP != "" {
 				h.IP = MaskIP(h.IP)
 			}
+			if h.Org != "" {
+				h.Org = MaskText(h.Org)
+			}
 			hops[i] = h
 		}
 		cp.Hops = hops
@@ -525,24 +659,41 @@ func maskProbeMetricSummaries(list []model.ProbeMetricSummary) []model.ProbeMetr
 }
 
 func maskAggregatedServerView(v model.AggregatedServerView) model.AggregatedServerView {
+	rawHost := strings.TrimSpace(v.Server.Host)
 	v.Server = maskServerTarget(v.Server)
+	maskedHost := v.Server.Host
+	scrubWithHost := func(s string) string {
+		out := MaskText(s)
+		if rawHost != "" && rawHost != maskedHost {
+			out = strings.ReplaceAll(out, rawHost, maskedHost)
+		}
+		return out
+	}
 	if v.ResolvedIP != "" {
 		v.ResolvedIP = MaskIP(v.ResolvedIP)
 	}
 	if v.DetourReason != "" {
-		v.DetourReason = MaskText(v.DetourReason)
+		v.DetourReason = scrubWithHost(v.DetourReason)
 	}
 	if v.BestProbeName != "" {
 		v.BestProbeName = MaskText(v.BestProbeName)
 	}
 	if v.LatestError != "" {
-		v.LatestError = MaskText(v.LatestError)
+		v.LatestError = scrubWithHost(v.LatestError)
 	}
 	if v.BoundAgent != nil {
 		masked := maskMonitorNode(*v.BoundAgent)
 		v.BoundAgent = &masked
 	}
 	v.PerProbe = maskProbeMetricSummaries(v.PerProbe)
+	for i := range v.PerProbe {
+		if v.PerProbe[i].LatestSample != nil && v.PerProbe[i].LatestSample.ErrorMsg != "" {
+			v.PerProbe[i].LatestSample.ErrorMsg = scrubWithHost(v.PerProbe[i].LatestSample.ErrorMsg)
+		}
+		if v.PerProbe[i].LatestTrace != nil && v.PerProbe[i].LatestTrace.DetourReason != "" {
+			v.PerProbe[i].LatestTrace.DetourReason = scrubWithHost(v.PerProbe[i].LatestTrace.DetourReason)
+		}
+	}
 	return v
 }
 

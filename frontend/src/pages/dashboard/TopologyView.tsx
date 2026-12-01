@@ -129,7 +129,7 @@ export function TopologyView({
   onOpenAdminServers,
   onNotify,
 }: TopologyViewProps) {
-  const { maskHost, maskAddress, maskIpPort, maskText } = usePrivacy()
+  const { maskHost, maskAddress, maskIpPort, maskText, privacyMode } = usePrivacy()
 
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (typeof window === 'undefined') return 'split'
@@ -241,7 +241,7 @@ export function TopologyView({
     return () => {
       cancelled = true
     }
-  }, [drawerOpen, selectedId, activeProbeId, onNotify])
+  }, [drawerOpen, selectedId, activeProbeId, privacyMode, onNotify])
 
   const normalizedRows = useMemo(() => {
     return servers.map((item) => {

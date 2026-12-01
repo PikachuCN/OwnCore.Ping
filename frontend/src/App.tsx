@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Cpu, FileBarChart2, Globe2, Radio } from 'lucide-react'
-import { ApiError, api, isDemoMode, subscribeLiveStream } from './api/client'
+import {
+  ApiError,
+  api,
+  isDemoMode,
+  setClientPrivacyTransport,
+  subscribeLiveStream,
+} from './api/client'
 import { CommandPalette } from './components/CommandPalette'
 import { ToastContainer } from './components/ToastContainer'
 import { TopNavBar } from './components/TopNavBar'
@@ -96,7 +102,9 @@ export function App() {
   })
   const [privacyMode, setPrivacyMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false
-    return window.localStorage.getItem('owncore-ping-privacy') === '1'
+    const enabled = window.localStorage.getItem('owncore-ping-privacy') === '1'
+    setClientPrivacyTransport(enabled)
+    return enabled
   })
 
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null)
@@ -155,8 +163,10 @@ export function App() {
   }, [theme])
 
   const handleChangePrivacy = useCallback((next: boolean) => {
+    setClientPrivacyTransport(next)
     setPrivacyMode(next)
     window.localStorage.setItem('owncore-ping-privacy', next ? '1' : '0')
+    setRefreshNonce((n) => n + 1)
   }, [])
 
   // Ctrl+K / Cmd+K global shortcut
@@ -227,11 +237,19 @@ export function App() {
 
   const isLockedPublic =
     Boolean(bootstrap?.requireLogin) && !Boolean(bootstrap?.authenticated)
+  const effectiveTransportPrivacy =
+    privacyMode || (!Boolean(bootstrap?.authenticated) && Boolean(bootstrap?.guestPrivacyMode))
 
   useEffect(() => {
     if (!bootstrap || isLockedPublic) return
     void loadDashboardData(activeProbeId, false)
-  }, [bootstrap?.authenticated, activeProbeId, isLockedPublic, loadDashboardData])
+  }, [
+    bootstrap?.authenticated,
+    activeProbeId,
+    isLockedPublic,
+    effectiveTransportPrivacy,
+    loadDashboardData,
+  ])
 
   // Graceful live SSE subscription with throttled overview refresh
   const pendingRefreshRef = useRef<number | null>(null)
@@ -288,6 +306,7 @@ export function App() {
         }
       },
       setSseConnected,
+      effectiveTransportPrivacy,
     )
 
     return () => {
@@ -297,7 +316,13 @@ export function App() {
         pendingRefreshRef.current = null
       }
     }
-  }, [bootstrap !== null, isLockedPublic, activeProbeId, loadDashboardData])
+  }, [
+    bootstrap !== null,
+    isLockedPublic,
+    activeProbeId,
+    effectiveTransportPrivacy,
+    loadDashboardData,
+  ])
 
   const handleLoginSuccess = async (username: string) => {
     notify('success', `欢迎回来，${username}`)

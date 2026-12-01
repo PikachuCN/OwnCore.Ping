@@ -418,7 +418,7 @@ export function WindowArchivesPanel({
     } finally {
       setLoadingList(false)
     }
-  }, [probeId, windowFilter, dateFrom, dateTo, onNotify])
+  }, [probeId, windowFilter, dateFrom, dateTo, privacyMode, onNotify])
 
   useEffect(() => {
     void fetchArchives()
@@ -447,7 +447,7 @@ export function WindowArchivesPanel({
     return () => {
       cancelled = true
     }
-  }, [selectedId, onNotify])
+  }, [selectedId, privacyMode, onNotify])
 
   const windowFilterOptions = useMemo(
     () => [

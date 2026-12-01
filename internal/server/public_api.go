@@ -27,6 +27,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 	username, authed := s.authenticateRequest(r)
 	privacyEnforced := !authed && settings.GuestPrivacyMode
+	privacyMasked := privacyEnforced || clientRequestedPrivacy(r)
 
 	if settings.RequireLogin && !authed {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -41,6 +42,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"requireLogin":       true,
 			"guestPrivacyMode":   settings.GuestPrivacyMode,
 			"privacyEnforced":    privacyEnforced,
+			"privacyMasked":      privacyMasked,
 			"authenticated":      false,
 			"adminUser":          "",
 			"probes":             []model.MonitorNode{},
@@ -70,14 +72,14 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.enrichMonitorNodesGeo(probes)
-	if privacyEnforced {
+	if privacyMasked {
 		probes = maskMonitorNodes(probes)
 	}
 
 	var geoStatus *model.GeoDBStatus
 	if s.geo != nil {
 		st := s.geo.Status()
-		if !authed {
+		if !authed || privacyMasked {
 			st.GeoDir = ""
 			st.CountryPath = ""
 			st.ASNPath = ""
@@ -98,6 +100,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"requireLogin":       settings.RequireLogin,
 		"guestPrivacyMode":   settings.GuestPrivacyMode,
 		"privacyEnforced":    privacyEnforced,
+		"privacyMasked":      privacyMasked,
 		"authenticated":      authed,
 		"adminUser":          username,
 		"probes":             probes,
@@ -617,7 +620,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, authed := s.authenticateRequest(r)
-	privacy := isPrivacyEnforced(r.Context())
+	clientPrivacy := isClientPrivacy(r.Context())
+	privacy := isPrivacyEnforced(r.Context()) || clientPrivacy
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -628,7 +632,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer s.hub.UnsubscribeSSE(sub)
 
 	writeSSEEvent(w, flusher, "connected", map[string]any{
-		"ts": time.Now().UTC().Unix(),
+		"ts":            time.Now().UTC().Unix(),
+		"privacyMasked": privacy,
 	})
 
 	keepalive := time.NewTicker(25 * time.Second)
@@ -646,7 +651,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if !authed && msg.Event == "settings_update" {
 				if m, ok := payload.(map[string]any); ok {
 					if gpm, ok := m["guestPrivacyMode"].(bool); ok {
-						privacy = gpm
+						privacy = clientPrivacy || gpm
 					}
 					if reqLogin, ok := m["requireLogin"].(bool); ok && reqLogin {
 						writeSSEEvent(w, flusher, msg.Event, payload)

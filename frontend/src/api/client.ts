@@ -61,6 +61,38 @@ export function isDemoMode(): boolean {
   return params.get('demo') === '1'
 }
 
+const PRIVACY_STORAGE_KEY = 'owncore-ping-privacy'
+const PRIVACY_COOKIE_NAME = 'owncore_privacy'
+
+let clientPrivacyTransport = (() => {
+  if (typeof window === 'undefined') return false
+  try {
+    return window.localStorage.getItem(PRIVACY_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+})()
+
+export function isClientPrivacyTransportEnabled(): boolean {
+  return clientPrivacyTransport
+}
+
+export function setClientPrivacyTransport(enabled: boolean): void {
+  clientPrivacyTransport = Boolean(enabled)
+  if (typeof document !== 'undefined') {
+    if (clientPrivacyTransport) {
+      document.cookie = `${PRIVACY_COOKIE_NAME}=1; path=/; max-age=31536000; SameSite=Lax`
+    } else {
+      document.cookie = `${PRIVACY_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`
+    }
+  }
+}
+
+function shouldAttachPrivacyTransport(url: string): boolean {
+  if (!clientPrivacyTransport) return false
+  return url.startsWith('/api/bootstrap') || url.startsWith('/api/dashboard/')
+}
+
 export class ApiError extends Error {
   status: number
   requireLogin?: boolean
@@ -79,6 +111,9 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
     !headers.has('Content-Type')
   ) {
     headers.set('Content-Type', 'application/json')
+  }
+  if (shouldAttachPrivacyTransport(url)) {
+    headers.set('X-Privacy-Mode', '1')
   }
   const resp = await fetch(url, {
     credentials: 'include',
@@ -361,7 +396,13 @@ export const api = {
     range: ReportRange,
     format: 'md' | 'json',
   ): string {
-    return `/api/dashboard/report/export?probeId=${encodeURIComponent(probeId)}&range=${encodeURIComponent(range)}&format=${format}`
+    const qs = new URLSearchParams({
+      probeId,
+      range,
+      format,
+    })
+    if (clientPrivacyTransport) qs.set('privacy', '1')
+    return `/api/dashboard/report/export?${qs.toString()}`
   },
 
   async getPublicReportWindows(): Promise<ReportWindowsResponse> {
@@ -417,6 +458,7 @@ export const api = {
     if (params.dayType) qs.set('dayType', params.dayType)
     if (params.group) qs.set('group', params.group)
     qs.set('format', params.format)
+    if (clientPrivacyTransport) qs.set('privacy', '1')
     return `/api/dashboard/reports/windows/analysis/export?${qs.toString()}`
   },
 
@@ -479,7 +521,9 @@ export const api = {
   },
 
   getWindowArchiveExportUrl(id: string, format: 'md' | 'json'): string {
-    return `/api/dashboard/reports/windows/archives/${encodeURIComponent(id)}/export?format=${format}`
+    const qs = new URLSearchParams({ format })
+    if (clientPrivacyTransport) qs.set('privacy', '1')
+    return `/api/dashboard/reports/windows/archives/${encodeURIComponent(id)}/export?${qs.toString()}`
   },
 
   /* ------------------------------ Auth APIs ------------------------------ */
@@ -1510,6 +1554,7 @@ export const api = {
 export function subscribeLiveStream(
   onEvent: (event: SSEEventPayload) => void,
   onStatusChange?: (connected: boolean) => void,
+  privacyActive = false,
 ): () => void {
   if (
     isDemoMode() ||
@@ -1536,7 +1581,11 @@ export function subscribeLiveStream(
 
   const connect = () => {
     if (closed) return
-    es = new EventSource('/api/stream', { withCredentials: true })
+    const streamUrl =
+      privacyActive || clientPrivacyTransport
+        ? '/api/stream?privacy=1'
+        : '/api/stream'
+    es = new EventSource(streamUrl, { withCredentials: true })
 
     es.onopen = () => {
       retryMs = 2000

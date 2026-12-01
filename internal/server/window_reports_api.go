@@ -165,7 +165,8 @@ func (s *Server) handleDashboardGetWindowArchive(w http.ResponseWriter, r *http.
 		return
 	}
 	if isPrivacyEnforced(ctx) {
-		rep = maskWindowReport(rep)
+		knownServers, _ := s.store.ListServers(ctx, false)
+		rep = maskWindowReportWithServers(rep, knownServers)
 	} else {
 		rep.PrivacyEnforced = false
 	}
@@ -194,7 +195,8 @@ func (s *Server) handleDashboardExportWindowArchive(w http.ResponseWriter, r *ht
 		return
 	}
 	if isPrivacyEnforced(ctx) {
-		rep = maskWindowReport(rep)
+		knownServers, _ := s.store.ListServers(ctx, false)
+		rep = maskWindowReportWithServers(rep, knownServers)
 	} else {
 		rep.PrivacyEnforced = false
 	}

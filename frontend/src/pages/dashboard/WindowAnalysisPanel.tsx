@@ -303,7 +303,7 @@ export function WindowAnalysisPanel({
     return () => {
       cancelled = true
     }
-  }, [probeId, range, dayType, group, onNotify])
+  }, [probeId, range, dayType, group, privacyMode, onNotify])
 
   const windows = analysis?.windows ?? []
   const servers = analysis?.servers ?? []
