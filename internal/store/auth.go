@@ -193,8 +193,19 @@ func (s *Store) VerifySessionToken(token string) (string, bool) {
 	return payload.Username, true
 }
 
+func (s *Store) setSessionSecret(secret []byte) {
+	cp := make([]byte, len(secret))
+	copy(cp, secret)
+	s.secretMu.Lock()
+	s.sessionSecret = cp
+	s.secretMu.Unlock()
+}
+
 func (s *Store) computeHMAC(data string) []byte {
-	mac := hmac.New(sha256.New, s.sessionSecret)
+	s.secretMu.RLock()
+	secret := s.sessionSecret
+	s.secretMu.RUnlock()
+	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write([]byte(data))
 	return mac.Sum(nil)
 }

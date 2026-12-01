@@ -470,6 +470,74 @@ export interface DBStats {
   windowReportCount?: number
 }
 
+export type BackupScope = 'full' | 'config'
+export type RestoreMode = 'full' | 'config_only'
+
+export interface BackupCounts {
+  servers: number
+  nodes: number
+  alertRules: number
+  alertChannels: number
+  reportWindows: number
+  rawSamples: number
+  rollup5m: number
+  rollup1h: number
+  traceSnapshots: number
+  hostMetrics: number
+  alertEvents: number
+  windowReports: number
+  adminUsers: number
+}
+
+export interface BackupRecord {
+  id: string
+  filename: string
+  scope: BackupScope | string
+  format: string
+  note?: string
+  appVersion?: string
+  schemaVersion: number
+  siteName?: string
+  sizeBytes: number
+  uncompressedBytes?: number
+  sha256?: string
+  createdAt: string
+  auto?: boolean
+  counts: BackupCounts
+}
+
+export interface BackupListResponse {
+  backups: BackupRecord[]
+  totalSizeBytes: number
+  backupDir: string
+}
+
+export interface BackupInspectResult {
+  valid: boolean
+  format: string
+  scope: BackupScope | string
+  appVersion?: string
+  schemaVersion: number
+  siteName?: string
+  note?: string
+  createdAt?: string
+  compressedBytes: number
+  uncompressedBytes: number
+  sha256: string
+  counts: BackupCounts
+}
+
+export interface BackupRestoreResponse {
+  ok: boolean
+  mode: RestoreMode | string
+  preserveAdminAuth: boolean
+  reloginRequired: boolean
+  summary: BackupCounts
+  safetyBackup?: BackupRecord
+  settings?: SystemSettings
+  dbStats?: DBStats
+}
+
 /* -------------------------------------------------------------------------- */
 /* Time-Window Ping Analysis & Auto-Generated Reports                         */
 /* -------------------------------------------------------------------------- */

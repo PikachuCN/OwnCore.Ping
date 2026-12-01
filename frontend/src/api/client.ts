@@ -5,6 +5,11 @@ import type {
   AlertChannel,
   AlertEvent,
   AlertRule,
+  BackupInspectResult,
+  BackupListResponse,
+  BackupRecord,
+  BackupRestoreResponse,
+  BackupScope,
   BootstrapResponse,
   CreateNodeResponse,
   DashboardMonitorResponse,
@@ -16,6 +21,7 @@ import type {
   ReportRange,
   ReportTimeWindow,
   ReportWindowsResponse,
+  RestoreMode,
   RotateTokenResponse,
   ServerDetailView,
   ServerTarget,
@@ -117,6 +123,37 @@ let demoReportWindows: ReportTimeWindow[] = DEMO_REPORT_WINDOWS.map((w) => ({
   probeNodeIds: [...w.probeNodeIds],
 }))
 let demoWindowArchives: WindowReport[] = buildDemoWindowArchives(demoReportWindows)
+let demoBackups: BackupRecord[] = [
+  {
+    id: 'owncore-backup-full-20261201-120000-demo.db.gz',
+    filename: 'owncore-backup-full-20261201-120000-demo.db.gz',
+    scope: 'full',
+    format: 'sqlite+gzip',
+    note: '每日例行全量快照（演示数据）',
+    appVersion: '1.0.6',
+    schemaVersion: 3,
+    siteName: DEMO_SETTINGS.siteName,
+    sizeBytes: 3_180_420,
+    uncompressedBytes: DEMO_DB_STATS.fileSizeBytes,
+    sha256: 'demo1f8a9c4b2e6d0a7f3e5c1b8a9d2e4f6a0b1c2d3e4f5a6b7c8d9e0f1a2b3c',
+    createdAt: new Date(Date.now() - 3600_000 * 4).toISOString(),
+    counts: {
+      servers: demoServers.length,
+      nodes: demoNodes.length,
+      alertRules: demoRules.length,
+      alertChannels: demoChannels.length,
+      reportWindows: demoReportWindows.length,
+      rawSamples: DEMO_DB_STATS.rawSampleCount,
+      rollup5m: DEMO_DB_STATS.rollup5mCount,
+      rollup1h: DEMO_DB_STATS.rollup1hCount,
+      traceSnapshots: DEMO_DB_STATS.traceSnapshotCount,
+      hostMetrics: DEMO_DB_STATS.hostMetricCount,
+      alertEvents: DEMO_DB_STATS.alertEventCount,
+      windowReports: demoWindowArchives.length,
+      adminUsers: 1,
+    },
+  },
+]
 
 export const api = {
   /* ------------------------------ Public APIs ------------------------------ */
@@ -1250,6 +1287,218 @@ export const api = {
     }>('/api/admin/maintenance/refresh-geo', {
       method: 'POST',
       body: JSON.stringify({ redownload }),
+    })
+  },
+
+  /* ----------------------- Admin Backup & Restore ------------------------ */
+
+  async listBackups(): Promise<BackupListResponse> {
+    if (isDemoMode()) {
+      const totalSizeBytes = demoBackups.reduce((acc, b) => acc + b.sizeBytes, 0)
+      return {
+        backups: demoBackups.map((b) => ({ ...b, counts: { ...b.counts } })),
+        totalSizeBytes,
+        backupDir: './data/backups (演示模式)',
+      }
+    }
+    return request<BackupListResponse>('/api/admin/backups')
+  },
+
+  async createBackup(
+    scope: BackupScope = 'full',
+    note = '',
+  ): Promise<{ ok: boolean; backup: BackupRecord }> {
+    if (isDemoMode()) {
+      const now = new Date()
+      const stamp = now.toISOString().replace(/[-:T]/g, '').slice(0, 14)
+      const id = `owncore-backup-${scope}-${stamp}-demo.db.gz`
+      const rec: BackupRecord = {
+        id,
+        filename: id,
+        scope,
+        format: 'sqlite+gzip',
+        note: note.trim() || undefined,
+        appVersion: '1.0.6',
+        schemaVersion: 3,
+        siteName: demoSettings.siteName,
+        sizeBytes: scope === 'config' ? 42_600 : Math.max(512_000, Math.round(demoDbStats.fileSizeBytes * 0.18)),
+        uncompressedBytes: scope === 'config' ? 184_320 : demoDbStats.fileSizeBytes,
+        sha256: 'demo' + stamp.padEnd(60, '0'),
+        createdAt: now.toISOString(),
+        counts: {
+          servers: demoServers.length,
+          nodes: demoNodes.length,
+          alertRules: demoRules.length,
+          alertChannels: demoChannels.length,
+          reportWindows: demoReportWindows.length,
+          rawSamples: scope === 'config' ? 0 : demoDbStats.rawSampleCount,
+          rollup5m: scope === 'config' ? 0 : demoDbStats.rollup5mCount,
+          rollup1h: scope === 'config' ? 0 : demoDbStats.rollup1hCount,
+          traceSnapshots: scope === 'config' ? 0 : demoDbStats.traceSnapshotCount,
+          hostMetrics: scope === 'config' ? 0 : demoDbStats.hostMetricCount,
+          alertEvents: scope === 'config' ? 0 : demoDbStats.alertEventCount,
+          windowReports: scope === 'config' ? 0 : (demoDbStats.windowReportCount ?? demoWindowArchives.length),
+          adminUsers: 1,
+        },
+      }
+      demoBackups = [rec, ...demoBackups]
+      return { ok: true, backup: rec }
+    }
+    return request<{ ok: boolean; backup: BackupRecord }>('/api/admin/backups', {
+      method: 'POST',
+      body: JSON.stringify({ scope, note }),
+    })
+  },
+
+  getBackupExportUrl(scope: BackupScope = 'full'): string {
+    return `/api/admin/backups/export?scope=${encodeURIComponent(scope)}`
+  },
+
+  getBackupDownloadUrl(id: string): string {
+    return `/api/admin/backups/${encodeURIComponent(id)}/download`
+  },
+
+  async deleteBackup(id: string): Promise<{ ok: boolean; id: string }> {
+    if (isDemoMode()) {
+      demoBackups = demoBackups.filter((b) => b.id !== id)
+      return { ok: true, id }
+    }
+    return request<{ ok: boolean; id: string }>(
+      `/api/admin/backups/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async inspectBackupFile(file: File): Promise<BackupInspectResult> {
+    if (isDemoMode()) {
+      const lower = file.name.toLowerCase()
+      if (!lower.endsWith('.db.gz') && !lower.endsWith('.db') && !lower.endsWith('.sqlite') && !lower.endsWith('.sqlite3')) {
+        throw new ApiError(400, '不支持的文件格式（请上传 .db.gz 或 SQLite .db 文件）')
+      }
+      return {
+        valid: true,
+        format: lower.endsWith('.gz') ? 'sqlite+gzip' : 'sqlite',
+        scope: lower.includes('config') ? 'config' : 'full',
+        appVersion: '1.0.6',
+        schemaVersion: 3,
+        siteName: demoSettings.siteName,
+        note: '演示模式上传预览',
+        createdAt: new Date().toISOString(),
+        compressedBytes: file.size,
+        uncompressedBytes: file.size * 4,
+        sha256: 'demo' + 'a'.repeat(60),
+        counts: {
+          servers: demoServers.length,
+          nodes: demoNodes.length,
+          alertRules: demoRules.length,
+          alertChannels: demoChannels.length,
+          reportWindows: demoReportWindows.length,
+          rawSamples: lower.includes('config') ? 0 : demoDbStats.rawSampleCount,
+          rollup5m: lower.includes('config') ? 0 : demoDbStats.rollup5mCount,
+          rollup1h: lower.includes('config') ? 0 : demoDbStats.rollup1hCount,
+          traceSnapshots: lower.includes('config') ? 0 : demoDbStats.traceSnapshotCount,
+          hostMetrics: lower.includes('config') ? 0 : demoDbStats.hostMetricCount,
+          alertEvents: lower.includes('config') ? 0 : demoDbStats.alertEventCount,
+          windowReports: lower.includes('config') ? 0 : (demoDbStats.windowReportCount ?? demoWindowArchives.length),
+          adminUsers: 1,
+        },
+      }
+    }
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<BackupInspectResult>('/api/admin/backups/inspect', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  async restoreFromLocalBackup(
+    backupId: string,
+    opts: {
+      mode: RestoreMode
+      preserveAdminAuth: boolean
+      createSafetyBackup: boolean
+    },
+  ): Promise<BackupRestoreResponse> {
+    if (isDemoMode()) {
+      const target = demoBackups.find((b) => b.id === backupId) ?? demoBackups[0]
+      let safetyBackup: BackupRecord | undefined
+      if (opts.createSafetyBackup) {
+        const created = await api.createBackup('full', '恢复前自动保护快照')
+        safetyBackup = { ...created.backup, auto: true }
+        demoBackups = [safetyBackup, ...demoBackups.filter((b) => b.id !== safetyBackup?.id)]
+      }
+      return {
+        ok: true,
+        mode: opts.mode,
+        preserveAdminAuth: opts.preserveAdminAuth,
+        reloginRequired: false,
+        summary: target?.counts ?? {
+          servers: demoServers.length,
+          nodes: demoNodes.length,
+          alertRules: demoRules.length,
+          alertChannels: demoChannels.length,
+          reportWindows: demoReportWindows.length,
+          rawSamples: demoDbStats.rawSampleCount,
+          rollup5m: demoDbStats.rollup5mCount,
+          rollup1h: demoDbStats.rollup1hCount,
+          traceSnapshots: demoDbStats.traceSnapshotCount,
+          hostMetrics: demoDbStats.hostMetricCount,
+          alertEvents: demoDbStats.alertEventCount,
+          windowReports: demoDbStats.windowReportCount ?? demoWindowArchives.length,
+          adminUsers: 1,
+        },
+        safetyBackup,
+        settings: { ...demoSettings },
+        dbStats: { ...demoDbStats },
+      }
+    }
+    return request<BackupRestoreResponse>('/api/admin/backups/restore', {
+      method: 'POST',
+      body: JSON.stringify({
+        backupId,
+        mode: opts.mode,
+        preserveAdminAuth: opts.preserveAdminAuth,
+        createSafetyBackup: opts.createSafetyBackup,
+      }),
+    })
+  },
+
+  async restoreFromUploadedFile(
+    file: File,
+    opts: {
+      mode: RestoreMode
+      preserveAdminAuth: boolean
+      createSafetyBackup: boolean
+    },
+  ): Promise<BackupRestoreResponse> {
+    if (isDemoMode()) {
+      const insp = await api.inspectBackupFile(file)
+      let safetyBackup: BackupRecord | undefined
+      if (opts.createSafetyBackup) {
+        const created = await api.createBackup('full', '恢复前自动保护快照')
+        safetyBackup = { ...created.backup, auto: true }
+        demoBackups = [safetyBackup, ...demoBackups.filter((b) => b.id !== safetyBackup?.id)]
+      }
+      return {
+        ok: true,
+        mode: opts.mode,
+        preserveAdminAuth: opts.preserveAdminAuth,
+        reloginRequired: false,
+        summary: insp.counts,
+        safetyBackup,
+        settings: { ...demoSettings },
+        dbStats: { ...demoDbStats },
+      }
+    }
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('mode', opts.mode)
+    fd.append('preserveAdminAuth', String(opts.preserveAdminAuth))
+    fd.append('createSafetyBackup', String(opts.createSafetyBackup))
+    return request<BackupRestoreResponse>('/api/admin/backups/restore', {
+      method: 'POST',
+      body: fd,
     })
   },
 }

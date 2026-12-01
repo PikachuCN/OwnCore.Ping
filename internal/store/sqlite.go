@@ -35,9 +35,11 @@ var (
 // Store wraps pure-Go SQLite persistence with serialized writes and concurrent WAL reads.
 type Store struct {
 	path          string
+	backupDir     string
 	writeDB       *sql.DB
 	readDB        *sql.DB
 	writeMu       sync.Mutex
+	secretMu      sync.RWMutex
 	sessionSecret []byte
 }
 
@@ -104,7 +106,7 @@ func Open(path string) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
-	s.sessionSecret = secret
+	s.setSessionSecret(secret)
 
 	settings, err := s.ensureDefaultSettings(ctx)
 	if err != nil {

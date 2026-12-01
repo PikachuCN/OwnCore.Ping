@@ -165,6 +165,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/maintenance/refresh-topology", s.requireAdmin(s.handleAdminRefreshTopology))
 	s.mux.HandleFunc("POST /api/admin/maintenance/refresh-geo", s.requireAdmin(s.handleAdminRefreshGeo))
 
+	// Admin Data Backup & Restore
+	s.mux.HandleFunc("GET /api/admin/backups", s.requireAdmin(s.handleAdminListBackups))
+	s.mux.HandleFunc("POST /api/admin/backups", s.requireAdmin(s.handleAdminCreateBackup))
+	s.mux.HandleFunc("GET /api/admin/backups/export", s.requireAdmin(s.handleAdminExportBackup))
+	s.mux.HandleFunc("POST /api/admin/backups/inspect", s.requireAdmin(s.handleAdminInspectBackup))
+	s.mux.HandleFunc("POST /api/admin/backups/restore", s.requireAdmin(s.handleAdminRestoreBackup))
+	s.mux.HandleFunc("GET /api/admin/backups/{id}/download", s.requireAdmin(s.handleAdminDownloadBackup))
+	s.mux.HandleFunc("DELETE /api/admin/backups/{id}", s.requireAdmin(s.handleAdminDeleteBackup))
+
 	// Embedded SPA Static Handler & Fallback
 	s.mux.HandleFunc("/", s.handleSPA)
 }

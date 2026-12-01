@@ -425,6 +425,9 @@ export function App() {
           {route.adminTab === 'control' && (
             <AdminControlPage
               onSettingsChanged={handleAdminSettingsChanged}
+              onReloginRequired={() => {
+                void loadBootstrap()
+              }}
               onNotify={notify}
             />
           )}

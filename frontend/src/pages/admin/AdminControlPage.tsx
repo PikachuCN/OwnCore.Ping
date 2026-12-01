@@ -28,10 +28,11 @@ import {
   ToggleSwitch,
   cn,
 } from '../../components/ui'
-import type { DBStats, SystemSettings } from '../../types/api'
+import type { BackupRestoreResponse, DBStats, SystemSettings } from '../../types/api'
 import { extractErrorMessage, formatBytes } from '../../utils/format'
 import { REGION_PRESET_OPTIONS } from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
+import { BackupRestoreSection } from './BackupRestoreSection'
 
 type ClearHistoryScope =
   | 'all'
@@ -91,6 +92,7 @@ const TABLE_LABEL_ZH: Record<string, string> = {
 
 interface AdminControlPageProps {
   onSettingsChanged: (settings: SystemSettings) => void
+  onReloginRequired?: () => void
   onNotify: (
     type: 'info' | 'success' | 'warning' | 'error',
     title: string,
@@ -100,6 +102,7 @@ interface AdminControlPageProps {
 
 export function AdminControlPage({
   onSettingsChanged,
+  onReloginRequired,
   onNotify,
 }: AdminControlPageProps) {
   const { maskIP } = usePrivacy()
@@ -548,6 +551,23 @@ export function AdminControlPage({
           </div>
         )}
       </SurfaceCard>
+
+      {/* Backup & Restore */}
+      <BackupRestoreSection
+        onRestored={(res: BackupRestoreResponse) => {
+          if (res.settings) {
+            setSettings(res.settings)
+            onSettingsChanged(res.settings)
+          }
+          if (res.dbStats) {
+            setDbStats(res.dbStats)
+          }
+          if (res.reloginRequired && onReloginRequired) {
+            onReloginRequired()
+          }
+        }}
+        onNotify={onNotify}
+      />
 
       {/* Data Operations & Force Refresh */}
       <SurfaceCard padding="md" className="space-y-4">
