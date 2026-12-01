@@ -2,12 +2,14 @@ package server
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"owncore.ping/internal/model"
+	"owncore.ping/internal/network"
 	"owncore.ping/internal/store"
 )
 
@@ -781,6 +783,179 @@ func (s *Server) handleAdminGeoUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"status": status,
+	})
+}
+
+// --- Admin Maintenance & Force Refresh ---
+
+func (s *Server) handleAdminClearHistory(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		Scope string `json:"scope"`
+	}
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "请求参数格式错误")
+			return
+		}
+	}
+
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope == "" {
+		scope = "all"
+	}
+	switch scope {
+	case "all", "metrics", "traces", "alerts", "reports", "host_metrics":
+	default:
+		writeError(w, http.StatusBadRequest, "scope 参数必须为 all、metrics、traces、host_metrics、alerts 或 reports")
+		return
+	}
+
+	deleted, err := s.store.ClearHistoricalData(ctx, scope)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidHistoryScope) {
+			writeError(w, http.StatusBadRequest, "无效的清理范围参数")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "清理历史监控数据失败")
+		return
+	}
+
+	if s.alertEngine != nil && (scope == "all" || scope == "alerts") {
+		s.alertEngine.ResetAllStates()
+	}
+
+	dbStats, _ := s.store.GetDBStats(ctx)
+	if s.hub != nil {
+		s.hub.BroadcastSSE("probe_update", map[string]any{
+			"reason": "history_cleared",
+			"scope":  scope,
+			"tsUnix": time.Now().UTC().Unix(),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"scope":   scope,
+		"deleted": deleted,
+		"dbStats": dbStats,
+	})
+}
+
+func (s *Server) handleAdminRefreshTopology(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	servers, err := s.store.ListServers(ctx, true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取服务器列表失败")
+		return
+	}
+
+	seenProbes := make(map[string]struct{})
+	uniqueProbeIDs := make([]string, 0)
+	totalRemoteDispatches := 0
+
+	if s.hub != nil {
+		for _, srv := range servers {
+			_, dispatched := s.hub.DispatchRunTrace(ctx, srv, "all")
+			totalRemoteDispatches += len(dispatched)
+			for _, pid := range dispatched {
+				if _, exists := seenProbes[pid]; !exists {
+					seenProbes[pid] = struct{}{}
+					uniqueProbeIDs = append(uniqueProbeIDs, pid)
+				}
+			}
+		}
+	}
+
+	localTriggered := false
+	if s.scheduler != nil {
+		_, localTriggered = s.scheduler.ForceRefreshTopology(ctx)
+		if localTriggered {
+			if _, exists := seenProbes[model.DefaultCenterNodeID]; !exists {
+				seenProbes[model.DefaultCenterNodeID] = struct{}{}
+				uniqueProbeIDs = append(uniqueProbeIDs, model.DefaultCenterNodeID)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"serverCount":      len(servers),
+		"localTriggered":   localTriggered,
+		"remoteDispatched": totalRemoteDispatches,
+		"probeNodeIds":     uniqueProbeIDs,
+	})
+}
+
+func (s *Server) handleAdminRefreshGeo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.geo == nil {
+		writeError(w, http.StatusServiceUnavailable, "GeoIP 引擎未启用")
+		return
+	}
+
+	var req struct {
+		Redownload bool `json:"redownload"`
+	}
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "请求参数格式错误")
+			return
+		}
+	}
+
+	if req.Redownload {
+		if _, err := s.geo.DownloadDatabase(ctx, "all", nil); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"ok":        false,
+				"error":     err.Error(),
+				"geoStatus": s.geo.Status(),
+			})
+			return
+		}
+	} else {
+		_ = s.geo.Reload()
+	}
+
+	centerPublicIP := ""
+	if s.scheduler != nil {
+		centerPublicIP = s.scheduler.RefreshCenterPublicIP(ctx)
+	}
+
+	nodes, err := s.store.ListNodes(ctx, "all")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取监控节点列表失败")
+		return
+	}
+	nodeRegionByID := make(map[string]string, len(nodes))
+	publicNodeCount := 0
+	for _, n := range nodes {
+		nodeRegionByID[n.ID] = n.RegionCode
+		if network.IsPublicIP(n.PublicIP) {
+			publicNodeCount++
+		}
+	}
+
+	updatedTraces, err := s.store.ReenrichTracerouteSnapshots(ctx, s.geo, nodeRegionByID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "回刷历史路由归属数据失败")
+		return
+	}
+
+	if s.hub != nil {
+		s.hub.BroadcastSSE("probe_update", map[string]any{
+			"reason": "geo_refreshed",
+			"tsUnix": time.Now().UTC().Unix(),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"redownloaded":   req.Redownload,
+		"updatedTraces":  updatedTraces,
+		"updatedNodes":   publicNodeCount,
+		"centerPublicIp": centerPublicIP,
+		"geoStatus":      s.geo.Status(),
 	})
 }
 

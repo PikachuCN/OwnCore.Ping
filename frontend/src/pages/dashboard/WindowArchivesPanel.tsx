@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -29,12 +29,17 @@ import {
 import { api, isDemoMode } from '../../api/client'
 import { CountryBadge } from '../../components/CountryBadge'
 import {
+  SearchSuggestInput,
+  type SearchSuggestionItem,
+} from '../../components/SearchSuggestInput'
+import {
   Badge,
   Button,
   EmptyState,
   FieldSelect,
   KpiTile,
   SectionHeader,
+  SegmentedControl,
   SurfaceCard,
   cn,
   type BadgeTone,
@@ -45,6 +50,7 @@ import type {
   ReportTimeWindow,
   ThemeMode,
   WindowReport,
+  WindowReportServerStat,
 } from '../../types/api'
 import {
   extractErrorMessage,
@@ -59,6 +65,13 @@ import {
 } from '../../utils/format'
 import { getCountryNameZh } from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
+import {
+  aggregateByRegion,
+  buildRegionSelectOptions,
+  formatSubRegionLabel,
+  formatSubRegionsPreview,
+  resolveRegionKey,
+} from '../../utils/regionAggregate'
 
 interface WindowArchivesPanelProps {
   probeId: string
@@ -69,6 +82,8 @@ interface WindowArchivesPanelProps {
     detail?: string,
   ) => void
 }
+
+type GroupViewMode = 'flat' | 'region'
 
 function ArchiveScoreRing({ score, grade }: { score: number; grade?: string }) {
   const safe = Math.max(0, Math.min(100, score))
@@ -227,10 +242,20 @@ function DeltaComparisonCard({
       {available && delta ? (
         <>
           <div className="num-tabular flex items-baseline gap-2">
-            <span className={cn('font-mono-code text-[17px] font-semibold', vis.textClass)}>
+            <span
+              className={cn(
+                'font-mono-code text-[17px] font-semibold',
+                vis.textClass,
+              )}
+            >
               {formatSignedMs(delta.avgMsDelta)}
             </span>
-            <span className={cn('font-mono-code text-[12px] font-medium', vis.textClass)}>
+            <span
+              className={cn(
+                'font-mono-code text-[12px] font-medium',
+                vis.textClass,
+              )}
+            >
               ({formatSignedPct(delta.avgMsPct)})
             </span>
           </div>
@@ -244,7 +269,8 @@ function DeltaComparisonCard({
             <div className="flex items-center justify-between">
               <span>P95 / 丢包差值</span>
               <span className="font-mono-code">
-                {formatSignedMs(delta.p95MsDelta)} · {delta.lossPctDelta >= 0 ? '+' : ''}
+                {formatSignedMs(delta.p95MsDelta)} ·{' '}
+                {delta.lossPctDelta >= 0 ? '+' : ''}
                 {delta.lossPctDelta.toFixed(2)}%
               </span>
             </div>
@@ -339,7 +365,7 @@ export function WindowArchivesPanel({
   theme,
   onNotify,
 }: WindowArchivesPanelProps) {
-  const { maskHost, maskIpPort, maskText } = usePrivacy()
+  const { maskHost, maskIP, maskIpPort, maskText, privacyMode } = usePrivacy()
   const [windows, setWindows] = useState<ReportTimeWindow[]>([])
   const [windowFilter, setWindowFilter] = useState('')
   const [dateFrom, setDateFrom] = useState('')
@@ -352,6 +378,10 @@ export function WindowArchivesPanel({
   const [detail, setDetail] = useState<WindowReport | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [copiedMd, setCopiedMd] = useState(false)
+
+  const [countryFilter, setCountryFilter] = useState<string>('ALL')
+  const [groupByRegion, setGroupByRegion] = useState<boolean>(false)
+  const [serverSearch, setServerSearch] = useState<string>('')
 
   useEffect(() => {
     let cancelled = false
@@ -453,6 +483,196 @@ export function WindowArchivesPanel({
     })
   }, [detail])
 
+  const regionBuckets = useMemo(
+    () =>
+      aggregateByRegion(sortedServers, (s) => ({
+        entryCountry: s.entryCountry,
+        entryCountryName: s.entryCountryName,
+        entryCity: s.entryCity,
+        resolvedIp: s.resolvedIp,
+        reachable: s.uptimePct > 0 || s.latencyAvgMs > 0,
+        latencyMs: s.latencyAvgMs,
+        p95Ms: s.latencyP95Ms,
+        lossPct: s.lossAvgPct,
+        uptimePct: s.uptimePct,
+        score: s.stabilityScore,
+      })),
+    [sortedServers],
+  )
+
+  useEffect(() => {
+    if (
+      countryFilter !== 'ALL' &&
+      regionBuckets.length > 0 &&
+      !regionBuckets.some((b) => b.key === countryFilter)
+    ) {
+      setCountryFilter('ALL')
+    }
+  }, [countryFilter, regionBuckets])
+
+  const countrySelectOptions = useMemo(
+    () => buildRegionSelectOptions(regionBuckets),
+    [regionBuckets],
+  )
+
+  const searchSuggestions = useMemo<SearchSuggestionItem[]>(() => {
+    const items: SearchSuggestionItem[] = []
+    const cityMap = new Map<
+      string,
+      { label: string; countryLabel: string; countryCode: string; count: number }
+    >()
+    const carrierMap = new Map<string, number>()
+    const groupMap = new Map<string, number>()
+
+    for (const b of regionBuckets) {
+      items.push({
+        value: b.label,
+        label:
+          b.key === 'PRIVATE'
+            ? '内网节点'
+            : b.key === 'UNKNOWN'
+              ? '未识别地区'
+              : `${b.label}地区`,
+        category: '国家地区',
+        sublabel: `${b.count} 台 · 均分 ${b.avgScore.toFixed(1)}`,
+        countryCode: b.code,
+      })
+    }
+
+    for (const s of sortedServers) {
+      const resolved = resolveRegionKey(
+        s.entryCountry,
+        s.entryCountryName,
+        s.resolvedIp,
+      )
+      const sub = formatSubRegionLabel(s.entryCity, resolved.label)
+      if (sub) {
+        const cur = cityMap.get(sub)
+        if (cur) {
+          cur.count += 1
+        } else {
+          cityMap.set(sub, {
+            label: sub,
+            countryLabel: resolved.label,
+            countryCode: resolved.code,
+            count: 1,
+          })
+        }
+      }
+      const carrier = (s.primaryCarrier ?? '').trim()
+      if (carrier) carrierMap.set(carrier, (carrierMap.get(carrier) ?? 0) + 1)
+      const grp = (s.groupName ?? '').trim()
+      if (grp) groupMap.set(grp, (groupMap.get(grp) ?? 0) + 1)
+    }
+
+    for (const city of cityMap.values()) {
+      items.push({
+        value: city.label,
+        label: city.label,
+        category: '城市区域',
+        sublabel: `${city.countryLabel} · ${city.count} 台`,
+        countryCode: city.countryCode,
+      })
+    }
+
+    for (const [carrier, count] of carrierMap.entries()) {
+      items.push({
+        value: carrier,
+        label: carrier,
+        category: '骨干线路',
+        sublabel: `${count} 台服务器`,
+      })
+    }
+
+    for (const [grp, count] of groupMap.entries()) {
+      items.push({
+        value: grp,
+        label: grp,
+        category: '分组',
+        sublabel: `${count} 台服务器`,
+      })
+    }
+
+    for (const s of sortedServers) {
+      const resolved = resolveRegionKey(
+        s.entryCountry,
+        s.entryCountryName,
+        s.resolvedIp,
+      )
+      const safeName = maskText(s.serverName)
+      const safeHost = maskHost(s.host)
+      items.push({
+        value: safeName,
+        label: safeName,
+        category: '服务器',
+        sublabel: `${resolved.label}${safeHost ? ` · ${safeHost}` : ''}`,
+        countryCode: resolved.code,
+        statusDot:
+          s.uptimePct >= 99 ? 'emerald' : s.uptimePct < 90 ? 'rose' : 'neutral',
+      })
+    }
+
+    return items
+  }, [regionBuckets, sortedServers, maskHost, maskText])
+
+  const filteredServers = useMemo(() => {
+    const q = serverSearch.trim().toLowerCase()
+    return sortedServers.filter((s) => {
+      if (countryFilter !== 'ALL') {
+        const rk = resolveRegionKey(
+          s.entryCountry,
+          s.entryCountryName,
+          s.resolvedIp,
+        ).key
+        if (rk !== countryFilter) return false
+      }
+      if (!q) return true
+      const ccZh = getCountryNameZh(s.entryCountry, s.entryCountryName)
+      const safeName = maskText(s.serverName).toLowerCase()
+      const safeHost = maskHost(s.host).toLowerCase()
+      const safeIp = maskIP(s.resolvedIp).toLowerCase()
+      return (
+        safeName.includes(q) ||
+        s.serverName.toLowerCase().includes(q) ||
+        (s.groupName ?? '').toLowerCase().includes(q) ||
+        safeHost.includes(q) ||
+        safeIp.includes(q) ||
+        (!privacyMode && s.host.toLowerCase().includes(q)) ||
+        (!privacyMode && (s.resolvedIp ?? '').toLowerCase().includes(q)) ||
+        ccZh.toLowerCase().includes(q) ||
+        (s.entryCity ?? '').toLowerCase().includes(q) ||
+        (s.primaryCarrier ?? '').toLowerCase().includes(q)
+      )
+    })
+  }, [
+    sortedServers,
+    countryFilter,
+    serverSearch,
+    maskHost,
+    maskIP,
+    maskText,
+    privacyMode,
+  ])
+
+  const groupedFilteredBuckets = useMemo(
+    () =>
+      groupByRegion
+        ? aggregateByRegion(filteredServers, (s) => ({
+            entryCountry: s.entryCountry,
+            entryCountryName: s.entryCountryName,
+            entryCity: s.entryCity,
+            resolvedIp: s.resolvedIp,
+            reachable: s.uptimePct > 0 || s.latencyAvgMs > 0,
+            latencyMs: s.latencyAvgMs,
+            p95Ms: s.latencyP95Ms,
+            lossPct: s.lossAvgPct,
+            uptimePct: s.uptimePct,
+            score: s.stabilityScore,
+          }))
+        : [],
+    [groupByRegion, filteredServers],
+  )
+
   const handleCopyMarkdown = async () => {
     if (!detail) return
     try {
@@ -496,6 +716,95 @@ export function WindowArchivesPanel({
   const gridStroke = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(24,24,27,0.07)'
   const axisTickColor = '#71717a'
   const hasDateFilter = Boolean(dateFrom || dateTo || windowFilter)
+
+  const renderArchiveServerRow = (s: WindowReportServerStat) => {
+    const gMeta = getStabilityGradeMeta(s.stabilityGrade)
+    const ccZh = getCountryNameZh(s.entryCountry, s.entryCountryName)
+    const subRegion = formatSubRegionLabel(s.entryCity, ccZh)
+    return (
+      <tr
+        key={s.serverId}
+        className="transition-colors hover:bg-zinc-50/80 dark:hover:bg-white/[0.025]"
+      >
+        <td className="px-3 py-2">
+          <div className="flex flex-col items-start gap-0.5">
+            <CountryBadge
+              code={s.entryCountry}
+              fallbackName={s.entryCountryName}
+              labelMode="zh"
+              size="xs"
+            />
+            {subRegion && (
+              <span
+                title={subRegion}
+                className="max-w-[88px] truncate text-[10px] text-zinc-400 dark:text-zinc-500"
+              >
+                {subRegion}
+              </span>
+            )}
+          </div>
+        </td>
+        <td className="px-2 py-2">
+          <div className="flex items-center gap-1.5">
+            <span className="max-w-[140px] truncate font-medium text-zinc-900 dark:text-zinc-100">
+              {maskText(s.serverName)}
+            </span>
+            {s.primaryCarrier && (
+              <Badge tone="neutral" size="xs">
+                {s.primaryCarrier}
+              </Badge>
+            )}
+          </div>
+          <div className="truncate font-mono-code text-[10px] text-zinc-400">
+            {maskHost(s.host)}
+            {s.resolvedIp ? ` · ${maskIpPort(s.resolvedIp, s.tcpPort)}` : ''}
+          </div>
+        </td>
+        <td className="num-tabular whitespace-nowrap px-2 py-2">
+          <div
+            className={cn(
+              'font-mono-code font-semibold',
+              getLatencyColorClass(s.latencyAvgMs),
+            )}
+          >
+            {formatMs(s.latencyAvgMs, 1)}
+          </div>
+          <div className="text-[10px] text-zinc-400">
+            P95 {formatMs(s.latencyP95Ms, 0)}
+          </div>
+        </td>
+        <td className="num-tabular px-2 py-2">
+          <div
+            className={cn(
+              'font-mono-code font-semibold',
+              getLossColorClass(s.lossAvgPct),
+            )}
+          >
+            {s.lossAvgPct.toFixed(2)}%
+          </div>
+          <div className={cn('text-[10px]', getUptimeColorClass(s.uptimePct))}>
+            {s.uptimePct.toFixed(2)}%
+          </div>
+        </td>
+        <td className="px-2 py-2">
+          <DeltaTableCell delta={s.vsBaseline} />
+        </td>
+        <td className="px-2 py-2">
+          <DeltaTableCell delta={s.vsYesterday} />
+        </td>
+        <td className="px-2 py-2">
+          <DeltaTableCell delta={s.vs7dAvg} />
+        </td>
+        <td className="num-tabular px-2.5 py-2 text-right">
+          <span
+            className={cn('font-mono-code font-semibold', gMeta.textClass)}
+          >
+            {s.stabilityScore.toFixed(1)}
+          </span>
+        </td>
+      </tr>
+    )
+  }
 
   return (
     <div className="page-enter min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 pb-3">
@@ -635,7 +944,8 @@ export function WindowArchivesPanel({
 
                     <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-zinc-500 dark:text-zinc-400">
                       <span className="num-tabular truncate font-mono-code">
-                        {item.startTime}–{item.endTime} · {maskText(item.probeNodeName)}
+                        {item.startTime}–{item.endTime} ·{' '}
+                        {maskText(item.probeNodeName)}
                       </span>
                       <div className="flex items-center gap-1">
                         <Badge tone={trig.tone} size="xs">
@@ -678,8 +988,13 @@ export function WindowArchivesPanel({
           {/* Right 8 cols: Rich Report Detail Panel */}
           <div className="space-y-3 lg:col-span-8">
             {loadingDetail && !detail ? (
-              <SurfaceCard padding="lg" className="flex min-h-[280px] items-center justify-center">
-                <span className="text-xs text-zinc-400">正在加载归档报告明细...</span>
+              <SurfaceCard
+                padding="lg"
+                className="flex min-h-[280px] items-center justify-center"
+              >
+                <span className="text-xs text-zinc-400">
+                  正在加载归档报告明细...
+                </span>
               </SurfaceCard>
             ) : !detail ? (
               <EmptyState
@@ -705,8 +1020,8 @@ export function WindowArchivesPanel({
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <h2 className="truncate text-[15.5px] font-semibold tracking-[-0.015em] text-zinc-950 dark:text-zinc-50">
-                                {detail.reportDate} · {detail.windowName}（{detail.startTime}–
-                                {detail.endTime}）
+                                {detail.reportDate} · {detail.windowName}（
+                                {detail.startTime}–{detail.endTime}）
                               </h2>
                               <Badge tone={gradeMeta.badgeTone} dot size="xs">
                                 {gradeMeta.label}
@@ -783,36 +1098,37 @@ export function WindowArchivesPanel({
                         </div>
                       </div>
 
-                      {detail.recommendations && detail.recommendations.length > 0 && (
-                        <div className="mt-3 border-t border-zinc-200/70 pt-3 dark:border-white/[0.08]">
-                          <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-zinc-600 dark:text-zinc-300">
-                            时段诊断与建议
+                      {detail.recommendations &&
+                        detail.recommendations.length > 0 && (
+                          <div className="mt-3 border-t border-zinc-200/70 pt-3 dark:border-white/[0.08]">
+                            <div className="mb-1.5 text-[11px] font-semibold tracking-wide text-zinc-600 dark:text-zinc-300">
+                              时段诊断与建议
+                            </div>
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                              {detail.recommendations.map((rec, idx) => {
+                                const isWarn =
+                                  rec.includes('上涨') ||
+                                  rec.includes('劣化') ||
+                                  rec.includes('丢包') ||
+                                  rec.includes('避开') ||
+                                  rec.includes('拥塞')
+                                return (
+                                  <div
+                                    key={idx}
+                                    className="flex items-start gap-2 rounded-xl border border-zinc-200/75 bg-white/75 px-3 py-2 text-[11.5px] leading-relaxed text-zinc-700 dark:border-white/[0.07] dark:bg-[#141418]/75 dark:text-zinc-200"
+                                  >
+                                    {isWarn ? (
+                                      <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                                    ) : (
+                                      <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                                    )}
+                                    <span>{maskText(rec)}</span>
+                                  </div>
+                                )
+                              })}
+                            </div>
                           </div>
-                          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                            {detail.recommendations.map((rec, idx) => {
-                              const isWarn =
-                                rec.includes('上涨') ||
-                                rec.includes('劣化') ||
-                                rec.includes('丢包') ||
-                                rec.includes('避开') ||
-                                rec.includes('拥塞')
-                              return (
-                                <div
-                                  key={idx}
-                                  className="flex items-start gap-2 rounded-xl border border-zinc-200/75 bg-white/75 px-3 py-2 text-[11.5px] leading-relaxed text-zinc-700 dark:border-white/[0.07] dark:bg-[#141418]/75 dark:text-zinc-200"
-                                >
-                                  {isWarn ? (
-                                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-                                  ) : (
-                                    <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                                  )}
-                                  <span>{maskText(rec)}</span>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        </div>
-                      )}
+                        )}
                     </SurfaceCard>
                   )
                 })()}
@@ -888,7 +1204,8 @@ export function WindowArchivesPanel({
                         : '全网平稳'
                     }
                     sub={
-                      detail.worstDegradedDeltaMs && detail.worstDegradedDeltaMs > 0
+                      detail.worstDegradedDeltaMs &&
+                      detail.worstDegradedDeltaMs > 0
                         ? `${formatSignedMs(detail.worstDegradedDeltaMs)} / ${formatSignedPct(detail.worstDegradedDeltaPct ?? 0)}`
                         : '无明显延迟抬升'
                     }
@@ -914,13 +1231,16 @@ export function WindowArchivesPanel({
                     </span>
                     <div className="flex items-center gap-3 text-[10.5px] text-zinc-500 dark:text-zinc-400">
                       <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full bg-blue-500" /> 平均延迟
+                        <span className="h-2 w-2 rounded-full bg-blue-500" />{' '}
+                        平均延迟
                       </span>
                       <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full bg-amber-500" /> P95 延迟
+                        <span className="h-2 w-2 rounded-full bg-amber-500" />{' '}
+                        P95 延迟
                       </span>
                       <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-sm bg-rose-500/75" /> 丢包率 %
+                        <span className="h-2 w-2 rounded-sm bg-rose-500/75" />{' '}
+                        丢包率 %
                       </span>
                     </div>
                   </div>
@@ -936,13 +1256,23 @@ export function WindowArchivesPanel({
                           margin={{ top: 6, right: 8, left: -10, bottom: 0 }}
                         >
                           <defs>
-                            <linearGradient id="archAvgGrad" x1="0" y1="0" x2="0" y2="1">
+                            <linearGradient
+                              id="archAvgGrad"
+                              x1="0"
+                              y1="0"
+                              x2="0"
+                              y2="1"
+                            >
                               <stop
                                 offset="0%"
                                 stopColor="#3b82f6"
                                 stopOpacity={isDark ? 0.3 : 0.22}
                               />
-                              <stop offset="100%" stopColor="#3b82f6" stopOpacity={0.01} />
+                              <stop
+                                offset="100%"
+                                stopColor="#3b82f6"
+                                stopOpacity={0.01}
+                              />
                             </linearGradient>
                           </defs>
                           <CartesianGrid
@@ -978,7 +1308,9 @@ export function WindowArchivesPanel({
                           <Tooltip
                             contentStyle={{
                               backgroundColor: isDark ? '#141418' : '#ffffff',
-                              borderColor: isDark ? 'rgba(255,255,255,0.1)' : '#e4e4e7',
+                              borderColor: isDark
+                                ? 'rgba(255,255,255,0.1)'
+                                : '#e4e4e7',
                               borderRadius: 12,
                               fontSize: 11.5,
                             }}
@@ -1024,120 +1356,168 @@ export function WindowArchivesPanel({
                 </SurfaceCard>
 
                 {/* Per-Server Table */}
-                <SurfaceCard padding="none" className="overflow-hidden">
-                  <div className="border-b border-zinc-200/80 px-3.5 py-2.5 dark:border-white/[0.07]">
+                <SurfaceCard padding="none">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-zinc-200/80 px-3.5 py-2.5 dark:border-white/[0.07]">
                     <SectionHeader
                       icon={<Server className="h-3.5 w-3.5" />}
-                      title={`各服务器本时段明细 (${sortedServers.length})`}
+                      title={`各服务器本时段明细 (${filteredServers.length}/${sortedServers.length})`}
                       subtitle="按相对基线延迟涨幅降序排列，同时展示相对昨日与近 7 日同时段的变化幅度"
                     />
+                    {sortedServers.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <FieldSelect
+                          size="sm"
+                          value={countryFilter}
+                          onChange={setCountryFilter}
+                          options={countrySelectOptions}
+                          className="w-32"
+                        />
+                        <SegmentedControl<GroupViewMode>
+                          size="xs"
+                          value={groupByRegion ? 'region' : 'flat'}
+                          onChange={(v) => setGroupByRegion(v === 'region')}
+                          options={[
+                            { value: 'flat', label: '平铺' },
+                            { value: 'region', label: '按地区分组' },
+                          ]}
+                        />
+                        <SearchSuggestInput
+                          size="xs"
+                          storageKey="owncore-search-window-archives"
+                          value={serverSearch}
+                          onChange={setServerSearch}
+                          suggestions={searchSuggestions}
+                          placeholder="搜索服务器、地区、线路..."
+                          className="w-44"
+                          ariaLabel="搜索归档报告服务器"
+                        />
+                      </div>
+                    )}
                   </div>
                   {sortedServers.length === 0 ? (
                     <div className="py-8 text-center text-xs text-zinc-400">
                       本报告暂无服务器级别统计明细
                     </div>
+                  ) : filteredServers.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center gap-2 py-8 text-xs text-zinc-400">
+                      <span>当前筛选条件下没有匹配的服务器</span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setCountryFilter('ALL')
+                          setServerSearch('')
+                        }}
+                      >
+                        清除筛选
+                      </Button>
+                    </div>
                   ) : (
-                    <div className="overflow-x-auto">
+                    <div className="overflow-x-auto rounded-b-2xl">
                       <table className="w-full min-w-[780px] border-collapse text-left text-xs">
                         <thead className="bg-[#F4F4F6]/90 dark:bg-[#141418]/90">
                           <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
-                            <th className="w-[70px] px-3 py-2">地区</th>
-                            <th className="min-w-[180px] px-2 py-2">服务器 / 主机</th>
+                            <th className="w-[92px] px-3 py-2">地区</th>
+                            <th className="min-w-[180px] px-2 py-2">
+                              服务器 / 主机
+                            </th>
                             <th className="w-[120px] px-2 py-2">均值 / P95</th>
                             <th className="w-[96px] px-2 py-2">丢包 / 可用率</th>
                             <th className="w-[104px] px-2 py-2">相对基线</th>
                             <th className="w-[104px] px-2 py-2">相对昨日</th>
                             <th className="w-[104px] px-2 py-2">相对近 7 日</th>
-                            <th className="w-[72px] px-2.5 py-2 text-right">评分</th>
+                            <th className="w-[72px] px-2.5 py-2 text-right">
+                              评分
+                            </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.05]">
-                          {sortedServers.map((s) => {
-                            const gMeta = getStabilityGradeMeta(s.stabilityGrade)
-                            return (
-                              <tr
-                                key={s.serverId}
-                                className="transition-colors hover:bg-zinc-50/80 dark:hover:bg-white/[0.025]"
-                              >
-                                <td className="px-3 py-2">
-                                  <CountryBadge
-                                    code={s.entryCountry}
-                                    fallbackName={s.entryCountryName}
-                                    labelMode="zh"
-                                    size="xs"
-                                  />
-                                </td>
-                                <td className="px-2 py-2">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="max-w-[140px] truncate font-medium text-zinc-900 dark:text-zinc-100">
-                                      {maskText(s.serverName)}
-                                    </span>
-                                    {s.primaryCarrier && (
-                                      <Badge tone="neutral" size="xs">
-                                        {s.primaryCarrier}
-                                      </Badge>
+                          {groupByRegion
+                            ? groupedFilteredBuckets.map((bucket) => {
+                                const subPreview = formatSubRegionsPreview(
+                                  bucket.subRegions,
+                                  3,
+                                )
+                                return (
+                                  <Fragment key={bucket.key}>
+                                    <tr className="bg-[#F4F4F6]/85 dark:bg-[#16161B]">
+                                      <td colSpan={8} className="px-3 py-1.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="flex min-w-0 items-center gap-2">
+                                            <CountryBadge
+                                              code={bucket.code}
+                                              fallbackName={bucket.label}
+                                              labelMode="zh"
+                                              size="xs"
+                                            />
+                                            <Badge
+                                              tone="neutral"
+                                              size="xs"
+                                              className="num-tabular"
+                                            >
+                                              {bucket.count} 台
+                                            </Badge>
+                                            {subPreview && (
+                                              <span className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                                                {subPreview}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="num-tabular flex flex-wrap items-center gap-3 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                                            <span>
+                                              均 / P95{' '}
+                                              <strong
+                                                className={cn(
+                                                  'font-semibold',
+                                                  getLatencyColorClass(
+                                                    bucket.avgLatencyMs,
+                                                  ),
+                                                )}
+                                              >
+                                                {formatMs(bucket.avgLatencyMs, 1)}
+                                              </strong>
+                                              {' / '}
+                                              {formatMs(bucket.p95LatencyMs, 0)}
+                                            </span>
+                                            <span>
+                                              丢包{' '}
+                                              <strong
+                                                className={cn(
+                                                  'font-semibold',
+                                                  getLossColorClass(
+                                                    bucket.avgLossPct,
+                                                  ),
+                                                )}
+                                              >
+                                                {bucket.avgLossPct.toFixed(2)}%
+                                              </strong>
+                                            </span>
+                                            <span>
+                                              均分{' '}
+                                              <strong
+                                                className={cn(
+                                                  'font-semibold',
+                                                  getScoreColorClass(
+                                                    bucket.avgScore,
+                                                  ),
+                                                )}
+                                              >
+                                                {bucket.avgScore.toFixed(1)}
+                                              </strong>
+                                            </span>
+                                          </div>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                    {bucket.items.map((s) =>
+                                      renderArchiveServerRow(s),
                                     )}
-                                  </div>
-                                  <div className="truncate font-mono-code text-[10px] text-zinc-400">
-                                    {maskHost(s.host)}
-                                    {s.resolvedIp
-                                      ? ` · ${maskIpPort(s.resolvedIp, s.tcpPort)}`
-                                      : ''}
-                                  </div>
-                                </td>
-                                <td className="num-tabular whitespace-nowrap px-2 py-2">
-                                  <div
-                                    className={cn(
-                                      'font-mono-code font-semibold',
-                                      getLatencyColorClass(s.latencyAvgMs),
-                                    )}
-                                  >
-                                    {formatMs(s.latencyAvgMs, 1)}
-                                  </div>
-                                  <div className="text-[10px] text-zinc-400">
-                                    P95 {formatMs(s.latencyP95Ms, 0)}
-                                  </div>
-                                </td>
-                                <td className="num-tabular px-2 py-2">
-                                  <div
-                                    className={cn(
-                                      'font-mono-code font-semibold',
-                                      getLossColorClass(s.lossAvgPct),
-                                    )}
-                                  >
-                                    {s.lossAvgPct.toFixed(2)}%
-                                  </div>
-                                  <div
-                                    className={cn(
-                                      'text-[10px]',
-                                      getUptimeColorClass(s.uptimePct),
-                                    )}
-                                  >
-                                    {s.uptimePct.toFixed(2)}%
-                                  </div>
-                                </td>
-                                <td className="px-2 py-2">
-                                  <DeltaTableCell delta={s.vsBaseline} />
-                                </td>
-                                <td className="px-2 py-2">
-                                  <DeltaTableCell delta={s.vsYesterday} />
-                                </td>
-                                <td className="px-2 py-2">
-                                  <DeltaTableCell delta={s.vs7dAvg} />
-                                </td>
-                                <td className="num-tabular px-2.5 py-2 text-right">
-                                  <span
-                                    className={cn(
-                                      'font-mono-code font-semibold',
-                                      gMeta.textClass,
-                                    )}
-                                  >
-                                    {s.stabilityScore.toFixed(1)}
-                                  </span>
-                                </td>
-                              </tr>
-                            )
-                          })}
+                                  </Fragment>
+                                )
+                              })
+                            : filteredServers.map((s) =>
+                                renderArchiveServerRow(s),
+                              )}
                         </tbody>
                       </table>
                     </div>

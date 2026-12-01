@@ -3,6 +3,7 @@ import {
   Database,
   Download,
   KeyRound,
+  RefreshCw,
   Save,
   Shield,
   Upload,
@@ -24,6 +25,7 @@ import {
   formatBytes,
   formatDateTime,
 } from '../../utils/format'
+import { usePrivacy } from '../../utils/privacy'
 
 interface AdminSystemPageProps {
   onSettingsChanged: (settings: SystemSettings) => void
@@ -40,6 +42,7 @@ export function AdminSystemPage({
   onGeoStatusChanged,
   onNotify,
 }: AdminSystemPageProps) {
+  const { maskIP } = usePrivacy()
   const [settings, setSettings] = useState<SystemSettings | null>(null)
   const [geoStatus, setGeoStatus] = useState<GeoDBStatus | null>(null)
   const [loading, setLoading] = useState(true)
@@ -58,6 +61,7 @@ export function AdminSystemPage({
   const [uploadingKind, setUploadingKind] = useState<
     'country' | 'asn' | 'qqwry' | null
   >(null)
+  const [refreshingGeo, setRefreshingGeo] = useState(false)
   const countryFileRef = useRef<HTMLInputElement | null>(null)
   const asnFileRef = useRef<HTMLInputElement | null>(null)
   const qqwryFileRef = useRef<HTMLInputElement | null>(null)
@@ -148,6 +152,28 @@ export function AdminSystemPage({
       onNotify('error', '在线下载离线 IP 库失败', extractErrorMessage(err))
     } finally {
       setDownloadingTarget(null)
+    }
+  }
+
+  const handleForceRefreshGeo = async () => {
+    setRefreshingGeo(true)
+    try {
+      const res = await api.forceRefreshGeoData(false)
+      if (res.geoStatus) {
+        setGeoStatus(res.geoStatus)
+        onGeoStatusChanged(res.geoStatus)
+      }
+      onNotify(
+        'success',
+        `已重载 IP 库并回刷 ${res.updatedTraces} 条路由归属快照`,
+        res.centerPublicIp
+          ? `已刷新 ${res.updatedNodes} 个节点归属 · 主控外网 IP：${maskIP(res.centerPublicIp)}`
+          : `已刷新 ${res.updatedNodes} 个节点归属`,
+      )
+    } catch (err) {
+      onNotify('error', '强制刷新归属数据失败', extractErrorMessage(err))
+    } finally {
+      setRefreshingGeo(false)
     }
   }
 
@@ -304,18 +330,34 @@ export function AdminSystemPage({
           title="离线 GeoIP2 / ASN 与纯真国内 IP 库"
           subtitle="用于离线精准识别每跳路由与节点的国家、国内省市区运营商、ASN 与 CN2 GIA / 9929 / CMIN2 骨干网标签，支持热重载"
           right={
-            <Button
-              variant="accent"
-              size="xs"
-              loading={downloadingTarget === 'all'}
-              disabled={downloadingGeo && downloadingTarget !== 'all'}
-              onClick={() => void handleDownloadGeo('all')}
-            >
-              {downloadingTarget !== 'all' && <Download className="h-3.5 w-3.5" />}
-              <span>
-                {downloadingTarget === 'all' ? '正在多镜像下载...' : '一键在线更新全部'}
-              </span>
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={refreshingGeo}
+                disabled={downloadingGeo || uploadingKind !== null}
+                onClick={() => void handleForceRefreshGeo()}
+              >
+                {!refreshingGeo && (
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+                <span>强制刷新归属数据</span>
+              </Button>
+              <Button
+                variant="accent"
+                size="xs"
+                loading={downloadingTarget === 'all'}
+                disabled={
+                  refreshingGeo || (downloadingGeo && downloadingTarget !== 'all')
+                }
+                onClick={() => void handleDownloadGeo('all')}
+              >
+                {downloadingTarget !== 'all' && <Download className="h-3.5 w-3.5" />}
+                <span>
+                  {downloadingTarget === 'all' ? '正在多镜像下载...' : '一键在线更新全部'}
+                </span>
+              </Button>
+            </div>
           }
         />
 

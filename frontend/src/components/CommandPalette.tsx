@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CornerDownLeft,
   Cpu,
@@ -6,8 +6,11 @@ import {
   EyeOff,
   FileBarChart2,
   Globe2,
+  History,
+  Layers,
   Moon,
   Radio,
+  Route,
   Search,
   Server,
   Shield,
@@ -20,10 +23,44 @@ import type {
   ThemeMode,
 } from '../types/api'
 import { formatMs, getLatencyColorClass } from '../utils/format'
-import { getCountryNameZh } from '../utils/geoCoords'
+import { getCountryNameZh, normalizeCountryCode } from '../utils/geoCoords'
 import { usePrivacy } from '../utils/privacy'
 import { CountryBadge } from './CountryBadge'
 import { Badge, cn } from './ui'
+
+const PALETTE_RECENT_STORAGE_KEY = 'owncore-ping-palette-recent'
+const MAX_PALETTE_RECENT = 4
+
+function readPaletteRecent(): string[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = window.localStorage.getItem(PALETTE_RECENT_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .slice(0, MAX_PALETTE_RECENT)
+  } catch {
+    return []
+  }
+}
+
+function writePaletteRecent(items: string[]): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (items.length === 0) {
+      window.localStorage.removeItem(PALETTE_RECENT_STORAGE_KEY)
+    } else {
+      window.localStorage.setItem(
+        PALETTE_RECENT_STORAGE_KEY,
+        JSON.stringify(items.slice(0, MAX_PALETTE_RECENT)),
+      )
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
 
 interface CommandPaletteProps {
   open: boolean
@@ -76,22 +113,103 @@ export function CommandPalette({
   onOpenAdmin,
   onToggleTheme,
 }: CommandPaletteProps) {
-  const { privacyMode, enforced, togglePrivacyMode, maskHost, maskIP } =
+  const { privacyMode, enforced, togglePrivacyMode, maskHost, maskIP, maskText } =
     usePrivacy()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const [recentSearches, setRecentSearches] = useState<string[]>(() =>
+    readPaletteRecent(),
+  )
   const inputRef = useRef<HTMLInputElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
+
+  const recordRecentQuery = useCallback((raw: string) => {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    setRecentSearches((prev) => {
+      const next = [
+        trimmed,
+        ...prev.filter((item) => item.toLowerCase() !== trimmed.toLowerCase()),
+      ].slice(0, MAX_PALETTE_RECENT)
+      writePaletteRecent(next)
+      return next
+    })
+  }, [])
+
+  const clearRecentQueries = useCallback(() => {
+    setRecentSearches([])
+    writePaletteRecent([])
+  }, [])
 
   useEffect(() => {
     if (!open) return
     setQuery('')
     setActiveIndex(0)
+    setRecentSearches(readPaletteRecent())
     const frame = window.requestAnimationFrame(() => {
       inputRef.current?.focus()
     })
     return () => window.cancelAnimationFrame(frame)
   }, [open])
+
+  const quickChips = useMemo(() => {
+    const chips: Array<{
+      key: string
+      value: string
+      label: string
+      kind: 'country' | 'carrier' | 'group'
+    }> = []
+    const seen = new Set<string>(
+      recentSearches.map((r) => r.trim().toLowerCase()),
+    )
+
+    const countryCounts = new Map<string, number>()
+    const carrierCounts = new Map<string, number>()
+    const groupCounts = new Map<string, number>()
+
+    for (const s of servers) {
+      const cc = normalizeCountryCode(s.entryCountry)
+      if (cc && cc !== 'PRIVATE' && cc !== 'UNKNOWN') {
+        const zh = getCountryNameZh(cc, s.entryCountryName)
+        if (zh && zh !== '未识别' && zh !== '内网') {
+          countryCounts.set(zh, (countryCounts.get(zh) ?? 0) + 1)
+        }
+      }
+      const carriers = new Set(
+        [s.primaryCarrier, ...(s.carrierTags ?? [])].filter((c): c is string =>
+          Boolean(c && c.trim()),
+        ),
+      )
+      for (const c of carriers) {
+        carrierCounts.set(c, (carrierCounts.get(c) ?? 0) + 1)
+      }
+      const grp = (s.server.groupName ?? '').trim()
+      if (grp) {
+        groupCounts.set(grp, (groupCounts.get(grp) ?? 0) + 1)
+      }
+    }
+
+    const pushTop = (
+      counts: Map<string, number>,
+      kind: 'country' | 'carrier' | 'group',
+      limit: number,
+    ) => {
+      const sorted = Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'))
+        .slice(0, limit)
+      for (const [label] of sorted) {
+        const lower = label.toLowerCase()
+        if (seen.has(lower)) continue
+        seen.add(lower)
+        chips.push({ key: `${kind}:${label}`, value: label, label, kind })
+      }
+    }
+
+    pushTop(countryCounts, 'country', 4)
+    pushTop(carrierCounts, 'carrier', 3)
+    pushTop(groupCounts, 'group', 3)
+    return chips
+  }, [servers, recentSearches])
 
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase()
@@ -219,6 +337,7 @@ export function CommandPalette({
           s.server.groupName,
           s.resolvedIp,
           s.entryCountry,
+          s.entryCity,
           getCountryNameZh(s.entryCountry, s.entryCountryName),
           s.primaryCarrier,
           ...(s.carrierTags ?? []),
@@ -229,7 +348,7 @@ export function CommandPalette({
       .map((s) => ({
         id: `srv:${s.server.id}`,
         group: 'server',
-        title: s.server.name || maskHost(s.server.host),
+        title: maskText(s.server.name) || maskHost(s.server.host),
         subtitle: [
           maskHost(s.server.host),
           s.resolvedIp ? maskIP(s.resolvedIp) : undefined,
@@ -286,6 +405,7 @@ export function CommandPalette({
     enforced,
     maskHost,
     maskIP,
+    maskText,
     onSelectTab,
     onSelectProbe,
     onSelectServer,
@@ -317,13 +437,16 @@ export function CommandPalette({
         )
       } else if (e.key === 'Enter' && items[activeIndex]) {
         e.preventDefault()
+        if (query.trim()) {
+          recordRecentQuery(query)
+        }
         items[activeIndex].onSelect()
         onClose()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, items, activeIndex, onClose])
+  }, [open, items, activeIndex, onClose, query, recordRecentQuery])
 
   useEffect(() => {
     if (!open || !listRef.current) return
@@ -388,6 +511,82 @@ export function CommandPalette({
           </kbd>
         </div>
 
+        {(recentSearches.length > 0 || quickChips.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-200/75 bg-[#FBFBFD] px-4 py-2 dark:border-white/[0.07] dark:bg-[#0F0F12]/80">
+            {recentSearches.length > 0 && (
+              <>
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-zinc-400 dark:text-zinc-500">
+                  <History className="h-3 w-3" strokeWidth={1.75} />
+                  <span>最近</span>
+                </span>
+                {recentSearches.map((term) => {
+                  const active = query.trim().toLowerCase() === term.toLowerCase()
+                  return (
+                    <button
+                      key={`recent:${term}`}
+                      type="button"
+                      onClick={() => {
+                        setQuery(active ? '' : term)
+                        inputRef.current?.focus()
+                      }}
+                      className={cn(
+                        'inline-flex max-w-[140px] cursor-pointer items-center gap-1 truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                        active
+                          ? 'border-blue-500/40 bg-blue-500/12 text-blue-700 dark:border-blue-400/40 dark:bg-blue-500/20 dark:text-blue-300'
+                          : 'border-zinc-200/90 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:bg-white/[0.08]',
+                      )}
+                    >
+                      <span className="truncate">{maskText(term)}</span>
+                    </button>
+                  )
+                })}
+                <button
+                  type="button"
+                  onClick={clearRecentQueries}
+                  className="cursor-pointer rounded px-1 py-0.5 text-[10px] text-zinc-400 transition-colors hover:bg-zinc-200/60 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-white/[0.06] dark:hover:text-zinc-200"
+                >
+                  清空
+                </button>
+                {quickChips.length > 0 && (
+                  <span className="mx-0.5 h-3 w-px bg-zinc-200 dark:bg-white/[0.09]" />
+                )}
+              </>
+            )}
+
+            {quickChips.map((chip) => {
+              const active = query.trim().toLowerCase() === chip.value.toLowerCase()
+              const ChipIcon =
+                chip.kind === 'country'
+                  ? Globe2
+                  : chip.kind === 'carrier'
+                    ? Route
+                    : Layers
+              return (
+                <button
+                  key={chip.key}
+                  type="button"
+                  onClick={() => {
+                    setQuery(active ? '' : chip.value)
+                    inputRef.current?.focus()
+                  }}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                    active
+                      ? 'border-blue-500/40 bg-blue-500/12 text-blue-700 dark:border-blue-400/40 dark:bg-blue-500/20 dark:text-blue-300'
+                      : 'border-zinc-200/85 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-950 dark:border-white/[0.08] dark:bg-[#18181C] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:text-white',
+                  )}
+                >
+                  <ChipIcon
+                    className="h-2.5 w-2.5 shrink-0 opacity-65"
+                    strokeWidth={1.75}
+                  />
+                  <span>{chip.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
         <div ref={listRef} className="max-h-[54vh] overflow-y-auto px-2 py-2">
           {sections.length === 0 ? (
             <div className="px-4 py-10 text-center text-[12.5px] text-zinc-400 dark:text-zinc-500">
@@ -411,6 +610,9 @@ export function CommandPalette({
                           data-palette-idx={flatIndex}
                           onMouseEnter={() => setActiveIndex(flatIndex)}
                           onClick={() => {
+                            if (query.trim()) {
+                              recordRecentQuery(query)
+                            }
                             item.onSelect()
                             onClose()
                           }}

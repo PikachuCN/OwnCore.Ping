@@ -110,21 +110,35 @@ func (s *Scheduler) CenterPublicIP() string {
 // RefreshCenterPublicIP detects Center's public egress IP, caches it, and persists it onto the built-in
 // center node record regardless of whether CenterProbeEnabled is true.
 func (s *Scheduler) RefreshCenterPublicIP(ctx context.Context) string {
-	if s.opts.PublicIPDetector == nil {
-		return s.CenterPublicIP()
+	if s == nil {
+		return ""
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	detCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	fallbackExisting := func() string {
+		if cached := s.CenterPublicIP(); cached != "" {
+			return cached
+		}
+		if s.store != nil {
+			if n, err := s.store.GetNode(ctx, model.DefaultCenterNodeID); err == nil && n != nil {
+				return strings.TrimSpace(n.PublicIP)
+			}
+		}
+		return ""
+	}
+	if s.opts.PublicIPDetector == nil {
+		return fallbackExisting()
+	}
+	detCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	ip, err := s.opts.PublicIPDetector(detCtx)
 	cancel()
 	if err != nil {
-		return s.CenterPublicIP()
+		return fallbackExisting()
 	}
 	ip = strings.TrimSpace(ip)
 	if !network.IsPublicIP(ip) {
-		return s.CenterPublicIP()
+		return fallbackExisting()
 	}
 
 	s.mu.Lock()
@@ -242,6 +256,93 @@ func (s *Scheduler) TriggerLocalTrace(ctx context.Context, srv model.ServerTarge
 		}
 	}()
 	return true
+}
+
+// ForceRefreshTopology immediately launches an asynchronous full local probe + traceroute sweep
+// across all enabled targets assigned to Center when CenterProbeEnabled is true and a LocalProber is attached.
+func (s *Scheduler) ForceRefreshTopology(ctx context.Context) (serverCount int, localTriggered bool) {
+	if s == nil || s.store == nil {
+		return 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targets, err := s.store.ListServersForProbe(ctx, model.DefaultCenterNodeID)
+	if err != nil {
+		return 0, false
+	}
+	if len(targets) == 0 {
+		return 0, false
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		return len(targets), false
+	}
+	if s.prober == nil || s.hub == nil || !settings.CenterProbeEnabled {
+		return len(targets), false
+	}
+
+	snapshotTargets := append([]model.ServerTarget(nil), targets...)
+	go func() {
+		sweepCtx, sweepCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer sweepCancel()
+
+		nowUnix := s.opts.NowFunc().UTC().Unix()
+		_ = s.store.UpdateNodeHeartbeat(
+			sweepCtx,
+			model.DefaultCenterNodeID,
+			model.NodeStatusOnline,
+			"center",
+			s.CenterPublicIP(),
+			s.opts.LocalCapabilities,
+			nil,
+			nowUnix,
+		)
+
+		centerNode := s.loadCenterNode(sweepCtx, settings)
+		concurrency := settings.Concurrency
+		if concurrency < 1 {
+			concurrency = 4
+		}
+		if concurrency > len(snapshotTargets) {
+			concurrency = len(snapshotTargets)
+		}
+
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		for _, srv := range snapshotTargets {
+			if sweepCtx.Err() != nil {
+				break
+			}
+			target := srv
+			sem <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+
+				roundTimeout := time.Duration(maxInt(settings.TimeoutSec*(settings.SamplesPerRound+2), 15)) * time.Second
+				if target.EnableTrace {
+					roundTimeout += 20 * time.Second
+				}
+				pCtx, cancel := context.WithTimeout(sweepCtx, roundTimeout)
+				defer cancel()
+
+				sample, trace := s.prober.ProbeTarget(pCtx, target, model.DefaultCenterNodeID, centerNode.RegionCode, ProbeOptions{
+					SamplesPerRound: settings.SamplesPerRound,
+					Timeout:         time.Duration(settings.TimeoutSec) * time.Second,
+					MaxTraceHops:    settings.MaxTraceHops,
+					RunTrace:        target.EnableTrace,
+				})
+				if err := s.hub.EmitLocalProbeResult(pCtx, centerNode, &sample, trace); err != nil {
+					log.Printf("[scheduler] force refresh local probe result for %s failed: %v", target.ID, err)
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+
+	return len(targets), true
 }
 
 // RunProbeRoundOnce executes one immediate local probing pass (also useful in tests).

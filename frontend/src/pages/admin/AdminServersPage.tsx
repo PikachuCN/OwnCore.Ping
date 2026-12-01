@@ -5,12 +5,15 @@ import {
   Edit3,
   Plus,
   Route,
-  Search,
   Server,
   Trash2,
   Upload,
 } from 'lucide-react'
 import { api } from '../../api/client'
+import {
+  SearchSuggestInput,
+  type SearchSuggestionItem,
+} from '../../components/SearchSuggestInput'
 import {
   Badge,
   Button,
@@ -27,6 +30,7 @@ import {
 import type { MonitorNode, ServerTarget } from '../../types/api'
 import { extractErrorMessage } from '../../utils/format'
 import { isPrivateIPv4OrV6 } from '../../utils/geoCoords'
+import { usePrivacy } from '../../utils/privacy'
 
 function isPrivateOrLoopbackHost(raw?: string): boolean {
   if (!raw) return false
@@ -95,6 +99,7 @@ export function AdminServersPage({
   onMutated,
   onNotify,
 }: AdminServersPageProps) {
+  const { maskHost, maskText } = usePrivacy()
   const [servers, setServers] = useState<ServerTarget[]>([])
   const [nodes, setNodes] = useState<MonitorNode[]>([])
   const [loading, setLoading] = useState(true)
@@ -153,6 +158,73 @@ export function AdminServersPage({
     return ip
   }, [selectedBoundAgent])
 
+  const searchSuggestions = useMemo<SearchSuggestionItem[]>(() => {
+    const items: SearchSuggestionItem[] = []
+    const groupMap = new Map<string, number>()
+    const tagMap = new Map<string, number>()
+
+    for (const s of servers) {
+      const grp = (s.groupName ?? '').trim()
+      if (grp) {
+        groupMap.set(grp, (groupMap.get(grp) ?? 0) + 1)
+      }
+      for (const t of s.tags ?? []) {
+        const clean = t.trim()
+        if (clean) {
+          tagMap.set(clean, (tagMap.get(clean) ?? 0) + 1)
+        }
+      }
+    }
+
+    for (const [group, count] of Array.from(groupMap.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: group,
+        label: group,
+        category: '分组',
+        sublabel: `${count} 台`,
+      })
+    }
+
+    for (const [tag, count] of Array.from(tagMap.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: tag,
+        label: tag,
+        category: '标签',
+        sublabel: `${count} 台`,
+      })
+    }
+
+    for (const s of servers) {
+      const safeName = maskText(s.name)
+      const safeHost = maskHost(s.host)
+      items.push({
+        value: safeName,
+        label: safeName,
+        category: '服务器',
+        statusDot: s.enabled ? 'emerald' : 'neutral',
+        sublabel: [safeHost, s.groupName].filter(Boolean).join(' · '),
+      })
+    }
+
+    for (const s of servers) {
+      const safeHost = maskHost(s.host)
+      if (!safeHost) continue
+      items.push({
+        value: safeHost,
+        label: safeHost,
+        category: '主机地址',
+        statusDot: s.enabled ? 'emerald' : 'neutral',
+        sublabel: maskText(s.name),
+      })
+    }
+
+    return items
+  }, [servers, maskHost, maskText])
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     if (!q) return servers
@@ -160,9 +232,11 @@ export function AdminServersPage({
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.host.toLowerCase().includes(q) ||
-        (s.groupName ?? '').toLowerCase().includes(q),
+        maskHost(s.host).toLowerCase().includes(q) ||
+        (s.groupName ?? '').toLowerCase().includes(q) ||
+        (s.tags ?? []).some((t) => t.toLowerCase().includes(q)),
     )
-  }, [servers, search])
+  }, [servers, search, maskHost])
 
   const openCreate = () => {
     setEditingId(null)
@@ -301,16 +375,16 @@ export function AdminServersPage({
 
       <SurfaceCard padding="none" className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-2.5 dark:border-white/[0.07]">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索名称、主机、分组..."
-              className="h-8 w-56 rounded-lg border border-zinc-200/90 bg-white pl-8 pr-2.5 text-[12px] text-zinc-900 outline-none focus:border-blue-500 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100"
-            />
-          </div>
+          <SearchSuggestInput
+            size="sm"
+            value={search}
+            onChange={setSearch}
+            suggestions={searchSuggestions}
+            storageKey="owncore-search-admin-servers"
+            placeholder="搜索名称、主机、分组、标签..."
+            ariaLabel="搜索被监控服务器"
+            className="w-60"
+          />
           <span className="num-tabular text-[11.5px] text-zinc-500">
             共 {filtered.length} 台服务器
           </span>

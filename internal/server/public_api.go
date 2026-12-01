@@ -278,6 +278,7 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		probeID = "all"
 	}
 	serverID := strings.TrimSpace(r.URL.Query().Get("serverId"))
+	normCountry := normalizeCountryFilter(r.URL.Query().Get("country"))
 	dur, normRange := store.ParseRangeDuration(r.URL.Query().Get("range"))
 	toUnix := time.Now().UTC().Unix()
 	fromUnix := toUnix - int64(dur.Seconds())
@@ -287,27 +288,75 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "读取系统配置失败")
 		return
 	}
-	timeline, err := s.store.QueryTimeline(ctx, serverID, probeID, fromUnix, toUnix, 120)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "查询监控时间序列失败")
-		return
-	}
 	servers, err := s.store.ListAggregatedServers(ctx, probeID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询实时服务器列表失败")
 		return
 	}
 	s.enrichServerViewsGeo(servers)
-	alerts, err := s.store.ListAlertEvents(ctx, 60, serverID, fromUnix)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "查询近期告警事件失败")
-		return
+
+	var (
+		timeline   []model.TimelinePoint
+		alerts     []model.AlertEvent
+		kpiServers []model.AggregatedServerView
+	)
+
+	if serverID == "" && normCountry != "" {
+		matchedIDs := make([]string, 0, len(servers))
+		matchedSet := make(map[string]struct{}, len(servers))
+		kpiServers = make([]model.AggregatedServerView, 0, len(servers))
+		for _, srv := range servers {
+			if resolveServerRegionKey(srv) == normCountry {
+				matchedIDs = append(matchedIDs, srv.Server.ID)
+				matchedSet[srv.Server.ID] = struct{}{}
+				kpiServers = append(kpiServers, srv)
+			}
+		}
+
+		timeline, err = s.store.QueryTimelineForServers(ctx, matchedIDs, probeID, fromUnix, toUnix, 120)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询监控时间序列失败")
+			return
+		}
+		allAlerts, err := s.store.ListAlertEvents(ctx, 200, "", fromUnix)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询近期告警事件失败")
+			return
+		}
+		alerts = make([]model.AlertEvent, 0, len(allAlerts))
+		for _, ev := range allAlerts {
+			if _, ok := matchedSet[ev.TargetID]; ok {
+				alerts = append(alerts, ev)
+				if len(alerts) >= 60 {
+					break
+				}
+			}
+		}
+	} else {
+		timeline, err = s.store.QueryTimeline(ctx, serverID, probeID, fromUnix, toUnix, 120)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询监控时间序列失败")
+			return
+		}
+		alerts, err = s.store.ListAlertEvents(ctx, 60, serverID, fromUnix)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询近期告警事件失败")
+			return
+		}
+		kpiServers = servers
+	}
+
+	if timeline == nil {
+		timeline = []model.TimelinePoint{}
+	}
+	if alerts == nil {
+		alerts = []model.AlertEvent{}
 	}
 
 	onlineServers := 0
 	var sumLat, sumLoss, sumUptime float64
 	var latCount, lossCount, upCount int
-	for _, srv := range servers {
+	for _, srv := range kpiServers {
 		if srv.Reachable {
 			onlineServers++
 			if srv.EffectiveMs > 0 {
@@ -368,6 +417,7 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		"probeId":           probeID,
 		"range":             normRange,
 		"serverId":          serverID,
+		"country":           normCountry,
 		"monitoringEnabled": settings.MonitoringEnabled,
 		"privacyEnforced":   privacy,
 		"policy": map[string]any{
@@ -378,7 +428,7 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 			"concurrency":      settings.Concurrency,
 		},
 		"kpis": map[string]any{
-			"totalServers":  len(servers),
+			"totalServers":  len(kpiServers),
 			"onlineServers": onlineServers,
 			"avgLatencyMs":  avgLat,
 			"p95LatencyMs":  p95Lat,
@@ -390,6 +440,39 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		"servers":      servers,
 		"recentAlerts": alerts,
 	})
+}
+
+func normalizeCountryFilter(raw string) string {
+	c := strings.ToUpper(strings.TrimSpace(raw))
+	if c == "" || c == "ALL" {
+		return ""
+	}
+	if c == "UK" {
+		return "GB"
+	}
+	return c
+}
+
+func resolveServerRegionKey(srv model.AggregatedServerView) string {
+	code := strings.ToUpper(strings.TrimSpace(srv.EntryCountry))
+	if code == "UK" {
+		code = "GB"
+	}
+	if code != "" && code != "ZZ" && code != "XX" {
+		return code
+	}
+	if strings.TrimSpace(srv.EntryCountryName) == "内网/保留" {
+		return "PRIVATE"
+	}
+	resolvedIP := strings.TrimSpace(srv.ResolvedIP)
+	if resolvedIP != "" && network.IsPrivateIP(resolvedIP) {
+		return "PRIVATE"
+	}
+	host := strings.TrimSpace(srv.Server.Host)
+	if resolvedIP == "" && (network.IsPrivateIP(host) || strings.EqualFold(host, "localhost")) {
+		return "PRIVATE"
+	}
+	return "UNKNOWN"
 }
 
 func (s *Server) handleDashboardAgents(w http.ResponseWriter, r *http.Request) {

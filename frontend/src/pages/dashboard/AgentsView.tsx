@@ -10,7 +10,6 @@ import {
   LayoutGrid,
   List,
   Network,
-  Search,
   Server,
   X,
 } from 'lucide-react'
@@ -27,6 +26,10 @@ import {
 } from 'recharts'
 import { api } from '../../api/client'
 import { CountryBadge } from '../../components/CountryBadge'
+import {
+  SearchSuggestInput,
+  type SearchSuggestionItem,
+} from '../../components/SearchSuggestInput'
 import {
   Badge,
   Button,
@@ -120,7 +123,7 @@ export function AgentsView({
   onOpenAdminNodes,
   onNotify,
 }: AgentsViewProps) {
-  const { maskIP } = usePrivacy()
+  const { maskIP, maskText } = usePrivacy()
   const [viewMode, setViewMode] = useState<AgentViewMode>('grid')
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
@@ -173,24 +176,136 @@ export function AgentsView({
     }
   }, [selectedAgentId, historyRange, onNotify])
 
+  const searchSuggestions = useMemo<SearchSuggestionItem[]>(() => {
+    const items: SearchSuggestionItem[] = []
+    const regionMap = new Map<string, { code?: string; count: number }>()
+    const cityMap = new Map<string, { code?: string; count: number }>()
+    const platformMap = new Map<string, number>()
+    const carrierMap = new Map<string, number>()
+
+    for (const a of agents) {
+      const code = a.regionCode || a.publicIpGeo?.countryCode
+      const countryZh = code
+        ? getCountryNameZh(code, a.regionName || a.publicIpGeo?.countryName)
+        : ''
+      if (countryZh && countryZh !== '未识别') {
+        const existing = regionMap.get(countryZh)
+        if (existing) existing.count += 1
+        else regionMap.set(countryZh, { code, count: 1 })
+      }
+      const geoParts = formatAgentGeoParts(a)
+      if (geoParts.subRegion) {
+        const existing = cityMap.get(geoParts.subRegion)
+        if (existing) existing.count += 1
+        else cityMap.set(geoParts.subRegion, { code, count: 1 })
+      } else if (a.regionName && a.regionName !== countryZh) {
+        const existing = cityMap.get(a.regionName)
+        if (existing) existing.count += 1
+        else cityMap.set(a.regionName, { code, count: 1 })
+      }
+      const platform = (a.hostMeta?.platform || a.capabilities.os || '').trim()
+      if (platform) {
+        platformMap.set(platform, (platformMap.get(platform) ?? 0) + 1)
+      }
+      if (geoParts.carrierTag) {
+        carrierMap.set(
+          geoParts.carrierTag,
+          (carrierMap.get(geoParts.carrierTag) ?? 0) + 1,
+        )
+      }
+    }
+
+    for (const [label, info] of Array.from(regionMap.entries()).sort(
+      (a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: label,
+        label,
+        category: '国家地区',
+        countryCode: info.code,
+        sublabel: `${info.count} 台`,
+      })
+    }
+
+    for (const [city, info] of Array.from(cityMap.entries()).sort(
+      (a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: city,
+        label: city,
+        category: '城市区域',
+        countryCode: info.code,
+        sublabel: `${info.count} 台`,
+      })
+    }
+
+    for (const [platform, count] of Array.from(platformMap.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    )) {
+      items.push({
+        value: platform,
+        label: platform,
+        category: '系统平台',
+        sublabel: `${count} 台`,
+      })
+    }
+
+    for (const [carrier, count] of Array.from(carrierMap.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: carrier,
+        label: carrier,
+        category: '骨干线路',
+        sublabel: `${count} 台`,
+      })
+    }
+
+    for (const a of agents) {
+      const safeName = maskText(a.name)
+      const subParts = [
+        a.hostMeta?.platform || a.capabilities.os,
+        a.publicIp ? maskIP(a.publicIp) : undefined,
+      ].filter(Boolean)
+      items.push({
+        value: safeName,
+        label: safeName,
+        category: '主机',
+        countryCode: a.regionCode || a.publicIpGeo?.countryCode,
+        statusDot: a.status === 'online' ? 'emerald' : 'rose',
+        sublabel: subParts.join(' · '),
+      })
+    }
+
+    return items
+  }, [agents, maskIP, maskText])
+
   const filteredAgents = useMemo(() => {
     const q = search.trim().toLowerCase()
     return agents.filter((a) => {
       if (statusFilter === 'online' && a.status !== 'online') return false
       if (statusFilter === 'offline' && a.status === 'online') return false
       if (!q) return true
+      const countryZh = getCountryNameZh(
+        a.regionCode || a.publicIpGeo?.countryCode,
+        a.regionName || a.publicIpGeo?.countryName,
+      )
       return (
         a.name.toLowerCase().includes(q) ||
         (a.hostMeta?.hostname ?? '').toLowerCase().includes(q) ||
         (a.hostMeta?.platform ?? '').toLowerCase().includes(q) ||
+        (a.capabilities.os ?? '').toLowerCase().includes(q) ||
         (a.regionName ?? '').toLowerCase().includes(q) ||
+        countryZh.toLowerCase().includes(q) ||
+        (a.regionCode ?? '').toLowerCase().includes(q) ||
         (a.publicIp ?? '').toLowerCase().includes(q) ||
+        (a.publicIp ? maskIP(a.publicIp).toLowerCase().includes(q) : false) ||
         (a.publicIpGeo?.city ?? '').toLowerCase().includes(q) ||
         (a.publicIpGeo?.countryName ?? '').toLowerCase().includes(q) ||
         (a.publicIpGeo?.carrierTag ?? '').toLowerCase().includes(q)
       )
     })
-  }, [agents, search, statusFilter])
+  }, [agents, search, statusFilter, maskIP])
 
   const summary = useMemo(() => {
     const online = agents.filter((a) => a.status === 'online')
@@ -291,16 +406,17 @@ export function AgentsView({
       {/* Row 2: Filter & View Toggle Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索主机名、系统、地区、IP..."
-              className="h-8 w-56 rounded-lg border border-zinc-200/90 bg-white pl-8 pr-2.5 text-[12px] text-zinc-900 outline-none focus:border-blue-500 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-100"
-            />
-          </div>
+          <SearchSuggestInput
+            size="sm"
+            value={search}
+            onChange={setSearch}
+            suggestions={searchSuggestions}
+            storageKey="owncore-search-agents"
+            placeholder="搜索主机名、系统、地区、线路..."
+            ariaLabel="搜索主机探针 Agent"
+            className="w-56"
+            inputClassName="dark:bg-[#141418]"
+          />
           <SegmentedControl<'all' | 'online' | 'offline'>
             size="xs"
             value={statusFilter}

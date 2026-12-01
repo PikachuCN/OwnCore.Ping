@@ -16,13 +16,16 @@ import {
   PanelTop,
   RefreshCw,
   Route,
-  Search,
   Server,
   X,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import { CountryBadge } from '../../components/CountryBadge'
 import { RoutePathPills, TracerouteTable } from '../../components/RoutePathView'
+import {
+  SearchSuggestInput,
+  type SearchSuggestionItem,
+} from '../../components/SearchSuggestInput'
 import { StabilitySparkline } from '../../components/StabilitySparkline'
 import {
   WorldRouteMap,
@@ -126,7 +129,7 @@ export function TopologyView({
   onOpenAdminServers,
   onNotify,
 }: TopologyViewProps) {
-  const { maskHost, maskAddress, maskIpPort } = usePrivacy()
+  const { maskHost, maskAddress, maskIpPort, maskText } = usePrivacy()
 
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (typeof window === 'undefined') return 'split'
@@ -357,6 +360,106 @@ export function TopologyView({
     return { reachable, detours, premium, regions }
   }, [normalizedRows])
 
+  const searchSuggestions = useMemo<SearchSuggestionItem[]>(() => {
+    const items: SearchSuggestionItem[] = []
+    const countryMap = new Map<string, { code: string; label: string; count: number }>()
+    const cityMap = new Map<string, { code: string; count: number }>()
+    const carrierMap = new Map<string, number>()
+    const groupMap = new Map<string, number>()
+
+    for (const r of normalizedRows) {
+      if (r.countryName) {
+        const key = r.cc || r.countryName
+        const existing = countryMap.get(key)
+        if (existing) {
+          existing.count += 1
+        } else {
+          countryMap.set(key, { code: r.cc, label: r.countryName, count: 1 })
+        }
+      }
+      if (r.entryCity) {
+        const existing = cityMap.get(r.entryCity)
+        if (existing) {
+          existing.count += 1
+        } else {
+          cityMap.set(r.entryCity, { code: r.cc, count: 1 })
+        }
+      }
+      for (const c of r.allCarriers) {
+        carrierMap.set(c, (carrierMap.get(c) ?? 0) + 1)
+      }
+      const grp = (r.item.server.groupName ?? '').trim()
+      if (grp) {
+        groupMap.set(grp, (groupMap.get(grp) ?? 0) + 1)
+      }
+    }
+
+    for (const entry of Array.from(countryMap.values()).sort(
+      (a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: entry.label,
+        label: entry.label,
+        category: '国家地区',
+        countryCode: entry.code || undefined,
+        sublabel: `${entry.count} 台`,
+      })
+    }
+
+    for (const [city, info] of Array.from(cityMap.entries()).sort(
+      (a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: city,
+        label: city,
+        category: '城市区域',
+        countryCode: info.code || undefined,
+        sublabel: `${info.count} 台`,
+      })
+    }
+
+    for (const [carrier, count] of Array.from(carrierMap.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: carrier,
+        label: carrier,
+        category: '骨干线路',
+        sublabel: `${count} 台`,
+      })
+    }
+
+    for (const [group, count] of Array.from(groupMap.entries()).sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-Hans-CN'),
+    )) {
+      items.push({
+        value: group,
+        label: group,
+        category: '分组',
+        sublabel: `${count} 台`,
+      })
+    }
+
+    for (const r of normalizedRows) {
+      const safeName = maskText(r.item.server.name) || maskHost(r.item.server.host)
+      const safeHost = maskHost(r.item.server.host)
+      const latencyText =
+        r.item.reachable && r.item.effectiveMs > 0
+          ? formatMs(r.item.effectiveMs)
+          : '离线'
+      items.push({
+        value: safeName,
+        label: safeName,
+        category: '服务器',
+        countryCode: r.cc || undefined,
+        statusDot: r.item.reachable ? 'emerald' : 'rose',
+        sublabel: [safeHost, latencyText].filter(Boolean).join(' · '),
+      })
+    }
+
+    return items
+  }, [normalizedRows, maskHost, maskText])
+
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase()
     const list = normalizedRows.filter((r) => {
@@ -385,6 +488,7 @@ export function TopologyView({
       return (
         r.item.server.name.toLowerCase().includes(q) ||
         r.item.server.host.toLowerCase().includes(q) ||
+        maskHost(r.item.server.host).toLowerCase().includes(q) ||
         (r.item.resolvedIp ?? '').toLowerCase().includes(q) ||
         r.countryName.toLowerCase().includes(q) ||
         r.entryCity.toLowerCase().includes(q) ||
@@ -438,6 +542,7 @@ export function TopologyView({
     quickFilter,
     sortKey,
     sortDir,
+    maskHost,
   ])
 
   const activeProbeNode = useMemo(
@@ -982,16 +1087,16 @@ export function TopologyView({
             {/* Compact Filter Bar */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-3 py-2 dark:border-white/[0.07]">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400 dark:text-zinc-500" />
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="搜索名称、主机、IP、地区、线路..."
-                    className="h-8 w-44 rounded-lg border border-zinc-200/90 bg-white pl-8 pr-2.5 text-[12px] text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 2xl:w-52 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-blue-500/80 dark:focus:ring-blue-500/20"
-                  />
-                </div>
+                <SearchSuggestInput
+                  size="sm"
+                  value={search}
+                  onChange={setSearch}
+                  suggestions={searchSuggestions}
+                  storageKey="owncore-search-topology"
+                  placeholder="搜索名称、主机、IP、地区、线路..."
+                  ariaLabel="搜索路由拓扑服务器"
+                  className="w-44 2xl:w-52"
+                />
                 <FieldSelect
                   size="sm"
                   value={countryFilter}

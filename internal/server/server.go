@@ -160,6 +160,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/geo/download", s.requireAdmin(s.handleAdminGeoDownload))
 	s.mux.HandleFunc("POST /api/admin/geo/upload", s.requireAdmin(s.handleAdminGeoUpload))
 
+	// Admin Maintenance & Force Refresh
+	s.mux.HandleFunc("POST /api/admin/maintenance/clear-history", s.requireAdmin(s.handleAdminClearHistory))
+	s.mux.HandleFunc("POST /api/admin/maintenance/refresh-topology", s.requireAdmin(s.handleAdminRefreshTopology))
+	s.mux.HandleFunc("POST /api/admin/maintenance/refresh-geo", s.requireAdmin(s.handleAdminRefreshGeo))
+
 	// Embedded SPA Static Handler & Fallback
 	s.mux.HandleFunc("/", s.handleSPA)
 }

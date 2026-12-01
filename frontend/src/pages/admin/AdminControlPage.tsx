@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Database,
   Globe2,
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Save,
   SlidersHorizontal,
+  Trash2,
+  Wrench,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import {
@@ -15,16 +19,75 @@ import {
   FieldInput,
   FieldSelect,
   KpiTile,
+  ModalDialog,
   NumberField,
   PageHeader,
   SectionHeader,
   SettingRow,
   SurfaceCard,
   ToggleSwitch,
+  cn,
 } from '../../components/ui'
 import type { DBStats, SystemSettings } from '../../types/api'
 import { extractErrorMessage, formatBytes } from '../../utils/format'
 import { REGION_PRESET_OPTIONS } from '../../utils/geoCoords'
+import { usePrivacy } from '../../utils/privacy'
+
+type ClearHistoryScope =
+  | 'all'
+  | 'metrics'
+  | 'traces'
+  | 'host_metrics'
+  | 'alerts'
+  | 'reports'
+
+const CLEAR_SCOPE_OPTIONS: Array<{
+  value: ClearHistoryScope
+  label: string
+  description: string
+}> = [
+  {
+    value: 'all',
+    label: '全部历史数据',
+    description: '采样 + 5m/1h 聚合桶 + 路由快照 + 主机遥测 + 告警记录 + 时段归档',
+  },
+  {
+    value: 'metrics',
+    label: '仅探测采样与 5m/1h 聚合桶',
+    description: '清理原始探测采样、5 分钟与 1 小时降采样聚合桶及补传批次记录',
+  },
+  {
+    value: 'traces',
+    label: '仅历史 Traceroute 路由快照',
+    description: '清理所有历史逐跳路由快照与路径归属记录',
+  },
+  {
+    value: 'host_metrics',
+    label: '仅主机 Agent 历史遥测',
+    description: '清理目标机 CPU、内存、磁盘、网卡流量历史时序记录',
+  },
+  {
+    value: 'alerts',
+    label: '仅历史告警事件记录',
+    description: '清理已落盘的历史告警触发/恢复事件并重置防抖状态机',
+  },
+  {
+    value: 'reports',
+    label: '仅分时段归档报告',
+    description: '清理自动与手动生成的分时段对比历史归档报告',
+  },
+]
+
+const TABLE_LABEL_ZH: Record<string, string> = {
+  probe_samples: '探测采样',
+  probe_rollup_5m: '5m 聚合',
+  probe_rollup_1h: '1h 聚合',
+  ingested_batches: '补传批次',
+  traceroute_snapshots: '路由快照',
+  host_metrics: '主机遥测',
+  alert_events: '告警事件',
+  window_reports: '时段归档',
+}
 
 interface AdminControlPageProps {
   onSettingsChanged: (settings: SystemSettings) => void
@@ -39,11 +102,21 @@ export function AdminControlPage({
   onSettingsChanged,
   onNotify,
 }: AdminControlPageProps) {
+  const { maskIP } = usePrivacy()
   const [settings, setSettings] = useState<SystemSettings | null>(null)
   const [dbStats, setDbStats] = useState<DBStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [toggling, setToggling] = useState(false)
+
+  // Data maintenance & force refresh states
+  const [refreshingTopology, setRefreshingTopology] = useState(false)
+  const [refreshingGeoMode, setRefreshingGeoMode] = useState<
+    'reload' | 'redownload' | null
+  >(null)
+  const [clearModalOpen, setClearModalOpen] = useState(false)
+  const [clearScope, setClearScope] = useState<ClearHistoryScope>('all')
+  const [clearing, setClearing] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -101,6 +174,75 @@ export function AdminControlPage({
       onNotify('error', '保存运行参数失败', extractErrorMessage(err))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleForceRefreshTopology = async () => {
+    setRefreshingTopology(true)
+    try {
+      const res = await api.forceRefreshTopology()
+      const probeCount = res.probeNodeIds?.length ?? 0
+      const parts = [
+        `覆盖 ${res.serverCount} 台启用目标`,
+        res.localTriggered ? '主控本地探测已触发' : '主控本地未启用',
+        `远端下发 ${res.remoteDispatched} 次（${probeCount} 个在线探针）`,
+      ]
+      onNotify('success', '已下发全网拓扑强制刷新指令', parts.join(' · '))
+    } catch (err) {
+      onNotify('error', '强制刷新拓扑数据失败', extractErrorMessage(err))
+    } finally {
+      setRefreshingTopology(false)
+    }
+  }
+
+  const handleForceRefreshGeo = async (redownload: boolean) => {
+    setRefreshingGeoMode(redownload ? 'redownload' : 'reload')
+    try {
+      const res = await api.forceRefreshGeoData(redownload)
+      const detailParts = [
+        `回刷 ${res.updatedTraces.toLocaleString()} 条路由快照`,
+        `刷新 ${res.updatedNodes} 个节点归属`,
+      ]
+      if (res.centerPublicIp) {
+        detailParts.push(`主控外网 IP：${maskIP(res.centerPublicIp)}`)
+      }
+      onNotify(
+        'success',
+        redownload
+          ? '已完成离线 IP 库更新与归属全量回刷'
+          : '已强制刷新 IP 归属数据',
+        detailParts.join(' · '),
+      )
+    } catch (err) {
+      onNotify('error', '强制刷新 IP 归属数据失败', extractErrorMessage(err))
+    } finally {
+      setRefreshingGeoMode(null)
+    }
+  }
+
+  const handleConfirmClearHistory = async () => {
+    setClearing(true)
+    try {
+      const res = await api.clearHistoryData(clearScope)
+      if (res.dbStats) {
+        setDbStats(res.dbStats)
+      }
+      setClearModalOpen(false)
+      const entries = Object.entries(res.deleted ?? {})
+      const totalDeleted = entries.reduce((sum, [, count]) => sum + count, 0)
+      const breakdown = entries
+        .filter(([, count]) => count > 0)
+        .map(([table, count]) => `${TABLE_LABEL_ZH[table] ?? table} ${count.toLocaleString()} 条`)
+        .join(' · ')
+      onNotify(
+        'success',
+        `已清空历史监控数据（共清理 ${totalDeleted.toLocaleString()} 条记录）`,
+        breakdown || '所选范围当前无残留历史记录，已执行数据库空间回收',
+      )
+    } catch (err) {
+      onNotify('error', '清空历史监控数据失败', extractErrorMessage(err))
+    } finally {
+      setClearing(false)
     }
   }
 
@@ -397,11 +539,230 @@ export function AdminControlPage({
             <KpiTile
               label="历史告警事件"
               value={dbStats.alertEventCount.toLocaleString()}
-              sub="已落盘审计记录"
+              sub={
+                dbStats.windowReportCount !== undefined
+                  ? `时段归档 ${dbStats.windowReportCount.toLocaleString()} 份`
+                  : '已落盘审计记录'
+              }
             />
           </div>
         )}
       </SurfaceCard>
+
+      {/* Data Operations & Force Refresh */}
+      <SurfaceCard padding="md" className="space-y-4">
+        <SectionHeader
+          icon={<Wrench className="h-3.5 w-3.5" />}
+          title="数据运维与强制刷新"
+          subtitle="立即触发全网探测与路由追踪、重载并回刷离线 IP 归属数据，或按范围安全清理历史监控记录"
+        />
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {/* Action 1: Force Refresh Topology */}
+          <SurfaceCard
+            padding="sm"
+            tone="subtle"
+            className="flex flex-col justify-between gap-3"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-blue-500/25 bg-blue-500/10 text-blue-600 dark:border-blue-400/25 dark:bg-blue-500/15 dark:text-blue-300">
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </span>
+                <h3 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                  强制刷新拓扑数据
+                </h3>
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                立即向主控与全部在线远端探针下发全量探测与逐跳 Traceroute，实时更新路由地图与路径快照。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={refreshingTopology}
+                onClick={() => void handleForceRefreshTopology()}
+              >
+                {!refreshingTopology && (
+                  <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                )}
+                <span>强制刷新拓扑</span>
+              </Button>
+            </div>
+          </SurfaceCard>
+
+          {/* Action 2: Force Refresh IP Geolocation */}
+          <SurfaceCard
+            padding="sm"
+            tone="subtle"
+            className="flex flex-col justify-between gap-3"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300">
+                  <Globe2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </span>
+                <h3 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                  强制刷新 IP 归属数据
+                </h3>
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                重新加载离线 MMDB / 纯真 IP 库、刷新主控外网 IP 并全量回刷历史路由快照归属与运营商标签。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                variant="primary"
+                size="xs"
+                loading={refreshingGeoMode === 'reload'}
+                disabled={refreshingGeoMode === 'redownload'}
+                onClick={() => void handleForceRefreshGeo(false)}
+              >
+                {refreshingGeoMode !== 'reload' && (
+                  <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                )}
+                <span>刷新归属数据</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                loading={refreshingGeoMode === 'redownload'}
+                disabled={refreshingGeoMode === 'reload'}
+                onClick={() => void handleForceRefreshGeo(true)}
+              >
+                <span>更新库并刷新</span>
+              </Button>
+            </div>
+          </SurfaceCard>
+
+          {/* Action 3: Clear Historical Monitoring Data */}
+          <SurfaceCard
+            padding="sm"
+            tone="subtle"
+            className="flex flex-col justify-between gap-3"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-rose-500/25 bg-rose-500/10 text-rose-600 dark:border-rose-400/25 dark:bg-rose-500/15 dark:text-rose-300">
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </span>
+                <h3 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                  清空历史监控数据
+                </h3>
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                按范围清理采样、聚合桶、路由快照、主机遥测、告警事件或时段归档（保留所有服务器、节点、规则与系统配置）。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                variant="danger"
+                size="xs"
+                onClick={() => {
+                  setClearScope('all')
+                  setClearModalOpen(true)
+                }}
+              >
+                <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                <span>清空历史数据...</span>
+              </Button>
+            </div>
+          </SurfaceCard>
+        </div>
+      </SurfaceCard>
+
+      {/* Clear History Confirmation Modal */}
+      <ModalDialog
+        open={clearModalOpen}
+        title="清空历史监控数据"
+        subtitle="请选择需要清理的历史数据范围，确认后立即执行并回收数据库空间"
+        maxWidthClass="max-w-lg"
+        onClose={() => {
+          if (!clearing) setClearModalOpen(false)
+        }}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={clearing}
+              onClick={() => setClearModalOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={clearing}
+              onClick={() => void handleConfirmClearHistory()}
+            >
+              {!clearing && <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              <span>确认清空所选数据</span>
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          <div className="space-y-1.5" role="radiogroup" aria-label="清理数据范围">
+            <div className="text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300">
+              选择清理范围
+            </div>
+            <div className="grid grid-cols-1 gap-2">
+              {CLEAR_SCOPE_OPTIONS.map((opt) => {
+                const selected = clearScope === opt.value
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={clearing}
+                    onClick={() => setClearScope(opt.value)}
+                    className={cn(
+                      'flex w-full cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all',
+                      selected
+                        ? 'border-rose-500/45 bg-rose-500/[0.07] ring-1 ring-rose-500/20 dark:border-rose-400/40 dark:bg-rose-500/[0.11]'
+                        : 'border-zinc-200/85 bg-white hover:border-zinc-300 hover:bg-zinc-50/80 dark:border-white/[0.08] dark:bg-[#18181C] dark:hover:border-white/[0.16] dark:hover:bg-white/[0.04]',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
+                        selected
+                          ? 'border-rose-500 bg-rose-500 dark:border-rose-400 dark:bg-rose-500'
+                          : 'border-zinc-300 bg-white dark:border-white/[0.2] dark:bg-transparent',
+                      )}
+                    >
+                      {selected && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100">
+                        {opt.label}
+                      </div>
+                      <div className="mt-0.5 text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+                        {opt.description}
+                      </div>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11.5px] leading-relaxed text-amber-800 dark:border-amber-400/25 dark:bg-amber-500/10 dark:text-amber-300">
+            <AlertTriangle
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+              strokeWidth={1.75}
+            />
+            <span>
+              此操作不可撤销；服务器列表、探针节点、告警规则、时段配置与管理员账号均不受影响。
+            </span>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   )
 }

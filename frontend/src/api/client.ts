@@ -10,6 +10,7 @@ import type {
   DashboardMonitorResponse,
   DashboardOverviewResponse,
   DayTypeFilter,
+  DBStats,
   GeoDBStatus,
   MonitorNode,
   ReportRange,
@@ -26,6 +27,7 @@ import type {
   WindowArchivesResponse,
   WindowReport,
 } from '../types/api'
+import { isPrivateIPv4OrV6, normalizeCountryCode } from '../utils/geoCoords'
 import {
   buildDemoWindowArchives,
   DEMO_ALERT_CHANNELS,
@@ -102,6 +104,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 let demoSettings: SystemSettings = { ...DEMO_SETTINGS }
+let demoDbStats: DBStats = { ...DEMO_DB_STATS }
 let demoNodes: MonitorNode[] = [...DEMO_NODES]
 let demoServers: ServerTarget[] = getDemoOverview('all').servers.map((s) => ({
   ...s.server,
@@ -169,10 +172,123 @@ export const api = {
     probeId = 'all',
     range: TimeRange = '6h',
     serverId = '',
+    country = '',
   ): Promise<DashboardMonitorResponse> {
-    if (isDemoMode()) return getDemoMonitor(probeId, range, serverId)
+    if (isDemoMode()) {
+      const base = getDemoMonitor(probeId, range, serverId)
+      const normCountry = country.trim().toUpperCase()
+      if (!serverId && normCountry && normCountry !== 'ALL') {
+        const matched = base.servers.filter((s) => {
+          const cc = normalizeCountryCode(s.entryCountry)
+          if (normCountry === 'PRIVATE') {
+            return !cc && isPrivateIPv4OrV6(s.resolvedIp)
+          }
+          if (normCountry === 'UNKNOWN') {
+            return !cc && !isPrivateIPv4OrV6(s.resolvedIp)
+          }
+          return cc === normCountry
+        })
+        const matchedIds = new Set(matched.map((s) => s.server.id))
+        const onlineMatched = matched.filter((s) => s.reachable)
+        const latVals = matched
+          .map((s) => s.effectiveMs)
+          .filter((v) => v > 0)
+          .sort((a, b) => a - b)
+        const avgLatencyMs =
+          latVals.length > 0
+            ? Number(
+                (latVals.reduce((acc, v) => acc + v, 0) / latVals.length).toFixed(1),
+              )
+            : 0
+        const p95LatencyMs =
+          latVals.length > 0
+            ? Number(
+                (
+                  latVals[
+                    Math.min(latVals.length - 1, Math.floor(latVals.length * 0.95))
+                  ] * 1.14
+                ).toFixed(1),
+              )
+            : 0
+        const avgLossPct =
+          matched.length > 0
+            ? Number(
+                (
+                  matched.reduce((acc, s) => acc + s.effectiveLossPct, 0) /
+                  matched.length
+                ).toFixed(2),
+              )
+            : 0
+        const avgUptimePct =
+          matched.length > 0
+            ? Number(
+                (
+                  matched.reduce((acc, s) => acc + (s.uptimePct24h ?? 100), 0) /
+                  matched.length
+                ).toFixed(2),
+              )
+            : 0
+        const filteredAlerts = base.recentAlerts.filter(
+          (a) => !a.targetId || matchedIds.has(a.targetId),
+        )
+        const ratio =
+          base.kpis.avgLatencyMs > 0 && avgLatencyMs > 0
+            ? avgLatencyMs / base.kpis.avgLatencyMs
+            : 1
+        const lossRatio =
+          base.kpis.avgLossPct > 0
+            ? avgLossPct / base.kpis.avgLossPct
+            : avgLossPct > 0
+              ? 1
+              : 0
+        const scaledTimeline =
+          matched.length === 0
+            ? []
+            : base.timeline.map((pt) => {
+                const scaledAvg = Number(Math.max(1.5, pt.avgMs * ratio).toFixed(1))
+                const scaledP95 =
+                  pt.p95Ms !== undefined
+                    ? Number(Math.max(scaledAvg, pt.p95Ms * ratio).toFixed(1))
+                    : undefined
+                const scaledMax = Number(
+                  Math.max(scaledP95 ?? scaledAvg, pt.maxMs * ratio).toFixed(1),
+                )
+                const scaledLoss = Number(
+                  Math.min(100, Math.max(0, pt.lossPct * lossRatio)).toFixed(2),
+                )
+                return {
+                  ...pt,
+                  avgMs: scaledAvg,
+                  p95Ms: scaledP95,
+                  maxMs: scaledMax,
+                  lossPct: scaledLoss,
+                  onlineCount: onlineMatched.length,
+                  totalCount: matched.length,
+                }
+              })
+        return {
+          ...base,
+          kpis: {
+            totalServers: matched.length,
+            onlineServers: onlineMatched.length,
+            avgLatencyMs,
+            p95LatencyMs,
+            avgLossPct,
+            avgUptimePct,
+            activeAlerts: filteredAlerts.length,
+          },
+          timeline: scaledTimeline,
+          recentAlerts: filteredAlerts,
+        }
+      }
+      return base
+    }
     const params = new URLSearchParams({ probeId, range })
     if (serverId) params.set('serverId', serverId)
+    const normCountry = country.trim()
+    if (normCountry && normCountry.toUpperCase() !== 'ALL') {
+      params.set('country', normCountry)
+    }
     return request<DashboardMonitorResponse>(
       `/api/dashboard/monitor?${params.toString()}`,
     )
@@ -371,7 +487,7 @@ export const api = {
   /* --------------------------- Admin Settings ---------------------------- */
 
   async getAdminSettings(): Promise<AdminSettingsResponse> {
-    if (isDemoMode()) return { settings: demoSettings, dbStats: DEMO_DB_STATS }
+    if (isDemoMode()) return { settings: demoSettings, dbStats: { ...demoDbStats } }
     return request<AdminSettingsResponse>('/api/admin/settings')
   },
 
@@ -1000,6 +1116,141 @@ export const api = {
       },
     )
     return res.status
+  },
+
+  /* -------------------------- Admin Maintenance -------------------------- */
+
+  async clearHistoryData(
+    scope: 'all' | 'metrics' | 'traces' | 'alerts' | 'reports' | 'host_metrics' = 'all',
+  ): Promise<{
+    ok: boolean
+    scope: string
+    deleted: Record<string, number>
+    dbStats?: DBStats
+  }> {
+    if (isDemoMode()) {
+      const deleted: Record<string, number> = {}
+      if (scope === 'all' || scope === 'metrics') {
+        deleted.probe_samples = demoDbStats.rawSampleCount
+        deleted.probe_rollup_5m = demoDbStats.rollup5mCount
+        deleted.probe_rollup_1h = demoDbStats.rollup1hCount
+        deleted.ingested_batches = demoDbStats.rawSampleCount > 0 ? 1240 : 0
+        demoDbStats.rawSampleCount = 0
+        demoDbStats.rollup5mCount = 0
+        demoDbStats.rollup1hCount = 0
+      }
+      if (scope === 'all' || scope === 'traces') {
+        deleted.traceroute_snapshots = demoDbStats.traceSnapshotCount
+        demoDbStats.traceSnapshotCount = 0
+      }
+      if (scope === 'all' || scope === 'host_metrics') {
+        deleted.host_metrics = demoDbStats.hostMetricCount
+        demoDbStats.hostMetricCount = 0
+      }
+      if (scope === 'all' || scope === 'alerts') {
+        deleted.alert_events = demoDbStats.alertEventCount
+        demoDbStats.alertEventCount = 0
+      }
+      if (scope === 'all' || scope === 'reports') {
+        deleted.window_reports = demoDbStats.windowReportCount ?? demoWindowArchives.length
+        demoDbStats.windowReportCount = 0
+        demoWindowArchives = []
+      }
+      const remainingRows =
+        demoDbStats.rawSampleCount +
+        demoDbStats.rollup5mCount +
+        demoDbStats.rollup1hCount +
+        demoDbStats.traceSnapshotCount +
+        demoDbStats.hostMetricCount +
+        demoDbStats.alertEventCount +
+        (demoDbStats.windowReportCount ?? 0)
+      demoDbStats.fileSizeBytes = Math.max(524_288, remainingRows * 92)
+      return {
+        ok: true,
+        scope,
+        deleted,
+        dbStats: { ...demoDbStats },
+      }
+    }
+    return request<{
+      ok: boolean
+      scope: string
+      deleted: Record<string, number>
+      dbStats?: DBStats
+    }>('/api/admin/maintenance/clear-history', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    })
+  },
+
+  async forceRefreshTopology(): Promise<{
+    ok: boolean
+    serverCount: number
+    localTriggered: boolean
+    remoteDispatched: number
+    probeNodeIds: string[]
+  }> {
+    if (isDemoMode()) {
+      const enabledCount = demoServers.filter((s) => s.enabled).length
+      const onlineProbes = demoNodes.filter(
+        (n) => n.role !== 'agent' && n.status === 'online',
+      )
+      const remoteProbes = onlineProbes.filter((n) => n.role !== 'center')
+      return {
+        ok: true,
+        serverCount: enabledCount,
+        localTriggered: demoSettings.centerProbeEnabled,
+        remoteDispatched: enabledCount * remoteProbes.length,
+        probeNodeIds: onlineProbes.map((p) => p.id),
+      }
+    }
+    return request<{
+      ok: boolean
+      serverCount: number
+      localTriggered: boolean
+      remoteDispatched: number
+      probeNodeIds: string[]
+    }>('/api/admin/maintenance/refresh-topology', {
+      method: 'POST',
+    })
+  },
+
+  async forceRefreshGeoData(redownload = false): Promise<{
+    ok: boolean
+    redownloaded: boolean
+    updatedTraces: number
+    updatedNodes: number
+    centerPublicIp?: string
+    geoStatus: GeoDBStatus
+  }> {
+    if (isDemoMode()) {
+      const nowIso = new Date().toISOString()
+      const centerNode = demoNodes.find((n) => n.id === 'center')
+      return {
+        ok: true,
+        redownloaded: redownload,
+        updatedTraces: demoDbStats.traceSnapshotCount || 128,
+        updatedNodes: demoNodes.filter((n) => Boolean(n.publicIp)).length,
+        centerPublicIp: centerNode?.publicIp ?? '101.88.24.19',
+        geoStatus: {
+          ...DEMO_GEO_STATUS,
+          countryUpdatedAt: nowIso,
+          asnUpdatedAt: nowIso,
+          qqwryUpdatedAt: nowIso,
+        },
+      }
+    }
+    return request<{
+      ok: boolean
+      redownloaded: boolean
+      updatedTraces: number
+      updatedNodes: number
+      centerPublicIp?: string
+      geoStatus: GeoDBStatus
+    }>('/api/admin/maintenance/refresh-geo', {
+      method: 'POST',
+      body: JSON.stringify({ redownload }),
+    })
   },
 }
 

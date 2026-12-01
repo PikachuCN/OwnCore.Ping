@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -9,8 +9,8 @@ import {
   Copy,
   FileJson,
   FileText,
+  Globe,
   Layers,
-  Search,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -32,6 +32,10 @@ import {
 } from 'recharts'
 import { api, isDemoMode } from '../../api/client'
 import { CountryBadge } from '../../components/CountryBadge'
+import {
+  SearchSuggestInput,
+  type SearchSuggestionItem,
+} from '../../components/SearchSuggestInput'
 import {
   Badge,
   Button,
@@ -63,6 +67,13 @@ import {
 } from '../../utils/format'
 import { getCountryNameZh } from '../../utils/geoCoords'
 import { usePrivacy } from '../../utils/privacy'
+import {
+  aggregateByRegion,
+  buildRegionSelectOptions,
+  formatSubRegionLabel,
+  formatSubRegionsPreview,
+  resolveRegionKey,
+} from '../../utils/regionAggregate'
 
 interface WindowAnalysisPanelProps {
   probeId: string
@@ -76,6 +87,7 @@ interface WindowAnalysisPanelProps {
 
 type AnalysisChartTab = 'hourly' | 'bars' | 'daily'
 type SeverityFilter = 'all' | 'degraded' | 'elevated' | 'stable'
+type GroupViewMode = 'flat' | 'region'
 type TableSortKey = 'worstPct' | 'worstMs' | 'baselineMs' | 'name'
 
 const WINDOW_LINE_COLORS = [
@@ -153,6 +165,26 @@ function parseStartHour(hhmm: string): number {
   return Number.isFinite(h) ? Math.max(0, Math.min(24, h)) : 0
 }
 
+function pickWorstPeakInBucket(items: ServerWindowBreakdown[]): {
+  worstDeltaPct: number
+  worstDeltaAvgMs: number
+  worstSeverity: DeltaSeverity
+  worstWindowName: string
+} {
+  let worst = items[0]
+  for (const s of items) {
+    if (!worst || s.worstDeltaPct > worst.worstDeltaPct) {
+      worst = s
+    }
+  }
+  return {
+    worstDeltaPct: worst?.worstDeltaPct ?? 0,
+    worstDeltaAvgMs: worst?.worstDeltaAvgMs ?? 0,
+    worstSeverity: worst?.worstSeverity ?? 'stable',
+    worstWindowName: worst?.worstWindowName ?? '',
+  }
+}
+
 function buildWindowAnalysisMarkdown(
   analysis: TimeWindowAnalysis,
   maskHost: (host?: string) => string,
@@ -223,7 +255,7 @@ export function WindowAnalysisPanel({
   theme,
   onNotify,
 }: WindowAnalysisPanelProps) {
-  const { maskHost, maskText } = usePrivacy()
+  const { maskHost, maskIP, maskText, privacyMode } = usePrivacy()
   const [range, setRange] = useState<ReportRange>('7d')
   const [dayType, setDayType] = useState<DayTypeFilter>('all')
   const [group, setGroup] = useState<string>('')
@@ -232,6 +264,8 @@ export function WindowAnalysisPanel({
 
   const [chartTab, setChartTab] = useState<AnalysisChartTab>('hourly')
   const [drillServerId, setDrillServerId] = useState<string>('')
+  const [countryFilter, setCountryFilter] = useState<string>('ALL')
+  const [groupByRegion, setGroupByRegion] = useState<boolean>(false)
   const [tableSearch, setTableSearch] = useState('')
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all')
   const [sortKey, setSortKey] = useState<TableSortKey>('worstPct')
@@ -273,6 +307,52 @@ export function WindowAnalysisPanel({
 
   const windows = analysis?.windows ?? []
   const servers = analysis?.servers ?? []
+
+  const regionBuckets = useMemo(
+    () =>
+      aggregateByRegion(servers, (s) => {
+        const validWins = s.windows.filter((w) => w.sampleCount > 0)
+        const avgScore =
+          validWins.length > 0
+            ? validWins.reduce((acc, w) => acc + w.stabilityScore, 0) /
+              validWins.length
+            : 0
+        return {
+          entryCountry: s.entryCountry,
+          entryCountryName: s.entryCountryName,
+          entryCity: s.entryCity,
+          resolvedIp: s.resolvedIp,
+          reachable: s.baselineAvgMs > 0 || validWins.length > 0,
+          latencyMs: s.baselineAvgMs,
+          score: avgScore,
+        }
+      }),
+    [servers],
+  )
+
+  useEffect(() => {
+    if (
+      countryFilter !== 'ALL' &&
+      regionBuckets.length > 0 &&
+      !regionBuckets.some((b) => b.key === countryFilter)
+    ) {
+      setCountryFilter('ALL')
+    }
+  }, [countryFilter, regionBuckets])
+
+  const regionSummaryChips = useMemo(
+    () =>
+      regionBuckets.map((b) => ({
+        ...b,
+        ...pickWorstPeakInBucket(b.items),
+      })),
+    [regionBuckets],
+  )
+
+  const countrySelectOptions = useMemo(
+    () => buildRegionSelectOptions(regionBuckets),
+    [regionBuckets],
+  )
 
   const groupOptions = useMemo(() => {
     const groups = analysis?.availableGroups ?? []
@@ -317,7 +397,8 @@ export function WindowAnalysisPanel({
       const startH = parseStartHour(w.startTime)
       const endH = parseStartHour(w.endTime)
       const isDegraded =
-        w.vsBaseline.severity === 'degraded' || w.vsBaseline.severity === 'elevated'
+        w.vsBaseline.severity === 'degraded' ||
+        w.vsBaseline.severity === 'elevated'
       if (!isDegraded) return
       const fill =
         w.vsBaseline.severity === 'degraded'
@@ -333,7 +414,6 @@ export function WindowAnalysisPanel({
           label: w.windowName,
         })
       } else if (endH < startH) {
-        // Cross-midnight window split into evening and early-morning segments
         areas.push({
           key: `${w.windowId}-a`,
           x1: `${String(startH).padStart(2, '0')}:00`,
@@ -382,14 +462,18 @@ export function WindowAnalysisPanel({
 
   const dailyChartMeta = useMemo(() => {
     const src =
-      selectedDrillServer?.dailyTrends && selectedDrillServer.dailyTrends.length > 0
+      selectedDrillServer?.dailyTrends &&
+      selectedDrillServer.dailyTrends.length > 0
         ? selectedDrillServer.dailyTrends
         : analysis?.dailyTrends ?? []
     const byDate = new Map<string, Record<string, string | number | null>>()
     for (const pt of src) {
       let row = byDate.get(pt.date)
       if (!row) {
-        row = { date: pt.date.length >= 10 ? pt.date.slice(5) : pt.date, fullDate: pt.date }
+        row = {
+          date: pt.date.length >= 10 ? pt.date.slice(5) : pt.date,
+          fullDate: pt.date,
+        }
         byDate.set(pt.date, row)
       }
       row[pt.windowId] = pt.sampleCount > 0 ? Number(pt.avgMs.toFixed(1)) : null
@@ -400,9 +484,121 @@ export function WindowAnalysisPanel({
     return { rows }
   }, [analysis, selectedDrillServer])
 
+  const searchSuggestions = useMemo<SearchSuggestionItem[]>(() => {
+    const items: SearchSuggestionItem[] = []
+    const cityMap = new Map<
+      string,
+      { label: string; countryLabel: string; countryCode: string; count: number }
+    >()
+    const groupMap = new Map<string, number>()
+    const carrierMap = new Map<string, number>()
+
+    for (const chip of regionSummaryChips) {
+      items.push({
+        value: chip.label,
+        label:
+          chip.key === 'PRIVATE'
+            ? '内网节点'
+            : chip.key === 'UNKNOWN'
+              ? '未识别地区'
+              : `${chip.label}地区`,
+        category: '国家地区',
+        sublabel: `${chip.count} 台 · 峰值 ${formatSignedPct(chip.worstDeltaPct)}`,
+        countryCode: chip.code,
+      })
+    }
+
+    for (const s of servers) {
+      const resolved = resolveRegionKey(
+        s.entryCountry,
+        s.entryCountryName,
+        s.resolvedIp,
+      )
+      const sub = formatSubRegionLabel(s.entryCity, resolved.label)
+      if (sub) {
+        const cur = cityMap.get(sub)
+        if (cur) {
+          cur.count += 1
+        } else {
+          cityMap.set(sub, {
+            label: sub,
+            countryLabel: resolved.label,
+            countryCode: resolved.code,
+            count: 1,
+          })
+        }
+      }
+      const grp = (s.groupName ?? '').trim()
+      if (grp) groupMap.set(grp, (groupMap.get(grp) ?? 0) + 1)
+      const carrier = (s.primaryCarrier ?? '').trim()
+      if (carrier) carrierMap.set(carrier, (carrierMap.get(carrier) ?? 0) + 1)
+    }
+
+    for (const city of cityMap.values()) {
+      items.push({
+        value: city.label,
+        label: city.label,
+        category: '城市区域',
+        sublabel: `${city.countryLabel} · ${city.count} 台`,
+        countryCode: city.countryCode,
+      })
+    }
+
+    for (const [grp, count] of groupMap.entries()) {
+      items.push({
+        value: grp,
+        label: grp,
+        category: '分组',
+        sublabel: `${count} 台服务器`,
+      })
+    }
+
+    for (const [carrier, count] of carrierMap.entries()) {
+      items.push({
+        value: carrier,
+        label: carrier,
+        category: '骨干线路',
+        sublabel: `${count} 台服务器`,
+      })
+    }
+
+    for (const s of servers) {
+      const resolved = resolveRegionKey(
+        s.entryCountry,
+        s.entryCountryName,
+        s.resolvedIp,
+      )
+      const safeName = maskText(s.serverName)
+      const safeHost = maskHost(s.host)
+      items.push({
+        value: safeName,
+        label: safeName,
+        category: '服务器',
+        sublabel: `${resolved.label} · ${formatSignedPct(s.worstDeltaPct)}${safeHost ? ` · ${safeHost}` : ''}`,
+        countryCode: resolved.code,
+        statusDot:
+          s.worstSeverity === 'degraded'
+            ? 'rose'
+            : s.worstSeverity === 'improved' || s.worstSeverity === 'stable'
+              ? 'emerald'
+              : 'neutral',
+      })
+    }
+
+    return items
+  }, [regionSummaryChips, servers, maskHost, maskText])
+
   const filteredServers = useMemo(() => {
     const q = tableSearch.trim().toLowerCase()
     const list = servers.filter((s) => {
+      if (countryFilter !== 'ALL') {
+        const rk = resolveRegionKey(
+          s.entryCountry,
+          s.entryCountryName,
+          s.resolvedIp,
+        ).key
+        if (rk !== countryFilter) return false
+      }
       if (severityFilter === 'degraded' && s.worstSeverity !== 'degraded') {
         return false
       }
@@ -418,11 +614,19 @@ export function WindowAnalysisPanel({
       }
       if (!q) return true
       const ccZh = getCountryNameZh(s.entryCountry, s.entryCountryName)
+      const safeName = maskText(s.serverName).toLowerCase()
+      const safeHost = maskHost(s.host).toLowerCase()
+      const safeIp = maskIP(s.resolvedIp).toLowerCase()
       return (
+        safeName.includes(q) ||
         s.serverName.toLowerCase().includes(q) ||
         (s.groupName ?? '').toLowerCase().includes(q) ||
-        s.host.toLowerCase().includes(q) ||
+        safeHost.includes(q) ||
+        safeIp.includes(q) ||
+        (!privacyMode && s.host.toLowerCase().includes(q)) ||
+        (!privacyMode && (s.resolvedIp ?? '').toLowerCase().includes(q)) ||
         ccZh.toLowerCase().includes(q) ||
+        (s.entryCity ?? '').toLowerCase().includes(q) ||
         (s.primaryCarrier ?? '').toLowerCase().includes(q)
       )
     })
@@ -441,7 +645,33 @@ export function WindowAnalysisPanel({
           return (a.worstDeltaPct - b.worstDeltaPct) * dir
       }
     })
-  }, [servers, tableSearch, severityFilter, sortKey, sortDir])
+  }, [
+    servers,
+    countryFilter,
+    tableSearch,
+    severityFilter,
+    sortKey,
+    sortDir,
+    maskHost,
+    maskIP,
+    maskText,
+    privacyMode,
+  ])
+
+  const groupedFilteredBuckets = useMemo(
+    () =>
+      groupByRegion
+        ? aggregateByRegion(filteredServers, (s) => ({
+            entryCountry: s.entryCountry,
+            entryCountryName: s.entryCountryName,
+            entryCity: s.entryCity,
+            resolvedIp: s.resolvedIp,
+            reachable: s.baselineAvgMs > 0,
+            latencyMs: s.baselineAvgMs,
+          }))
+        : [],
+    [groupByRegion, filteredServers],
+  )
 
   const handleSort = (col: TableSortKey) => {
     if (sortKey === col) {
@@ -520,6 +750,141 @@ export function WindowAnalysisPanel({
     borderColor: isDark ? 'rgba(255,255,255,0.1)' : '#e4e4e7',
     borderRadius: 12,
     fontSize: 11.5,
+  }
+
+  const tableColSpan = 4 + windows.length
+
+  const renderBreakdownRow = (s: ServerWindowBreakdown) => {
+    const selected = chartTab === 'daily' && drillServerId === s.serverId
+    const worstMeta = getDeltaMeta(s.worstSeverity)
+    const ccZh = getCountryNameZh(s.entryCountry, s.entryCountryName)
+    const subRegion = formatSubRegionLabel(s.entryCity, ccZh)
+    return (
+      <tr
+        key={s.serverId}
+        onClick={() => handleInspectServer(s)}
+        className={cn(
+          'cursor-pointer transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.03]',
+          selected &&
+            'bg-blue-500/[0.07] shadow-[inset_3px_0_0_#3b82f6] dark:bg-blue-500/[0.11]',
+        )}
+      >
+        <td className="px-3 py-2">
+          <div className="flex flex-col items-start gap-0.5">
+            <CountryBadge
+              code={s.entryCountry}
+              fallbackName={s.entryCountryName}
+              labelMode="zh"
+              size="xs"
+            />
+            {subRegion && (
+              <span
+                title={subRegion}
+                className="max-w-[92px] truncate text-[10px] text-zinc-400 dark:text-zinc-500"
+              >
+                {subRegion}
+              </span>
+            )}
+          </div>
+        </td>
+        <td className="px-2 py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="max-w-[155px] truncate font-medium text-zinc-900 dark:text-zinc-100">
+              {maskText(s.serverName)}
+            </span>
+            {s.groupName && (
+              <Badge tone="neutral" size="xs">
+                {s.groupName}
+              </Badge>
+            )}
+            {s.primaryCarrier && (
+              <Badge tone="accent" size="xs">
+                {s.primaryCarrier}
+              </Badge>
+            )}
+          </div>
+          <div className="truncate font-mono-code text-[10px] text-zinc-400">
+            {maskHost(s.host)}
+          </div>
+        </td>
+        <td className="num-tabular px-2 py-2">
+          <span className="font-mono-code font-semibold text-zinc-800 dark:text-zinc-100">
+            {formatMs(s.baselineAvgMs, 1)}
+          </span>
+        </td>
+        {windows.map((w) => {
+          const b = s.windows.find((x) => x.windowId === w.windowId)
+          if (!b || b.sampleCount === 0) {
+            return (
+              <td
+                key={w.windowId}
+                className="num-tabular px-2 py-2 text-zinc-400"
+              >
+                —
+              </td>
+            )
+          }
+          const dm = getDeltaMeta(b.vsBaseline.severity)
+          return (
+            <td key={w.windowId} className="num-tabular px-2 py-2">
+              <div className="flex items-baseline gap-1.5">
+                <span
+                  className={cn(
+                    'font-mono-code font-semibold',
+                    getLatencyColorClass(b.latencyAvgMs),
+                  )}
+                >
+                  {formatMs(b.latencyAvgMs, 1)}
+                </span>
+                {b.lossAvgPct > 0 && (
+                  <span
+                    className={cn(
+                      'text-[10px] font-medium',
+                      getLossColorClass(b.lossAvgPct),
+                    )}
+                  >
+                    {b.lossAvgPct.toFixed(1)}%
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px]">
+                {b.isBaseline ? (
+                  <span className="text-zinc-400 dark:text-zinc-500">
+                    基线参考
+                  </span>
+                ) : b.vsBaseline.available ? (
+                  <span className={cn('font-mono-code', dm.textClass)}>
+                    {formatSignedMs(b.vsBaseline.avgMsDelta)} (
+                    {formatSignedPct(b.vsBaseline.avgMsPct)})
+                  </span>
+                ) : (
+                  <span className="text-zinc-400">—</span>
+                )}
+              </div>
+            </td>
+          )
+        })}
+        <td className="num-tabular px-3 py-2">
+          {s.worstWindowName ? (
+            <div className="flex flex-col gap-0.5">
+              <div className="flex items-center gap-1.5">
+                <Badge tone={worstMeta.tone} dot size="xs">
+                  {formatSignedMs(s.worstDeltaAvgMs)} /{' '}
+                  {formatSignedPct(s.worstDeltaPct)}
+                </Badge>
+              </div>
+              <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                峰值窗口：{s.worstWindowName}
+              </span>
+            </div>
+          ) : (
+            <Badge tone="neutral" size="xs">
+              平稳
+            </Badge>
+          )}
+        </td>
+      </tr>
+    )
   }
 
   return (
@@ -631,7 +996,8 @@ export function WindowAnalysisPanel({
                 <div className="num-tabular mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11.5px] text-zinc-500 dark:text-zinc-400">
                   <span className="inline-flex items-center gap-1">
                     <Clock className="h-3 w-3" />
-                    {formatDateTime(analysis.fromUnix)} → {formatDateTime(analysis.toUnix)}
+                    {formatDateTime(analysis.fromUnix)} →{' '}
+                    {formatDateTime(analysis.toUnix)}
                   </span>
                   <span>覆盖 {analysis.serverCount} 台服务器</span>
                   <span>累计 {analysis.totalSamples.toLocaleString()} 次采样</span>
@@ -752,20 +1118,27 @@ export function WindowAnalysisPanel({
                     <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/75 dark:bg-white/[0.07]">
                       <div
                         style={{ width: `${ratioPct}%` }}
-                        className={cn('h-full rounded-full transition-all duration-300', barColor)}
+                        className={cn(
+                          'h-full rounded-full transition-all duration-300',
+                          barColor,
+                        )}
                       />
                     </div>
                   </div>
 
                   <div className="num-tabular grid grid-cols-3 gap-1.5 border-t border-zinc-200/65 pt-2 text-[11px] dark:border-white/[0.06]">
                     <div>
-                      <div className="text-[10px] text-zinc-400 dark:text-zinc-500">抖动</div>
+                      <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                        抖动
+                      </div>
                       <div className="font-mono-code font-medium text-zinc-700 dark:text-zinc-200">
                         {w.jitterAvgMs.toFixed(1)} ms
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-zinc-400 dark:text-zinc-500">丢包</div>
+                      <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                        丢包
+                      </div>
                       <div
                         className={cn(
                           'font-mono-code font-medium',
@@ -776,7 +1149,9 @@ export function WindowAnalysisPanel({
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className="text-[10px] text-zinc-400 dark:text-zinc-500">稳定性分</div>
+                      <div className="text-[10px] text-zinc-400 dark:text-zinc-500">
+                        稳定性分
+                      </div>
                       <div
                         className={cn(
                           'font-mono-code font-semibold',
@@ -842,7 +1217,10 @@ export function WindowAnalysisPanel({
               {chartTab === 'daily' ? (
                 <div className="flex flex-wrap items-center gap-2.5 text-[10.5px] text-zinc-500 dark:text-zinc-400">
                   {windows.map((w, idx) => (
-                    <span key={w.windowId} className="inline-flex items-center gap-1">
+                    <span
+                      key={w.windowId}
+                      className="inline-flex items-center gap-1"
+                    >
                       <span
                         className="h-2 w-2 rounded-full"
                         style={{
@@ -886,13 +1264,23 @@ export function WindowAnalysisPanel({
                     margin={{ top: 8, right: 8, left: -10, bottom: 0 }}
                   >
                     <defs>
-                      <linearGradient id="winHourlyAvgGrad" x1="0" y1="0" x2="0" y2="1">
+                      <linearGradient
+                        id="winHourlyAvgGrad"
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="1"
+                      >
                         <stop
                           offset="0%"
                           stopColor="#3b82f6"
                           stopOpacity={isDark ? 0.3 : 0.2}
                         />
-                        <stop offset="100%" stopColor="#3b82f6" stopOpacity={0.01} />
+                        <stop
+                          offset="100%"
+                          stopColor="#3b82f6"
+                          stopOpacity={0.01}
+                        />
                       </linearGradient>
                     </defs>
                     <CartesianGrid
@@ -1090,24 +1478,40 @@ export function WindowAnalysisPanel({
           </SurfaceCard>
 
           {/* 5. Per-Server Time-Window Breakdown Table */}
-          <SurfaceCard padding="none" className="overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-3.5 py-2.5 dark:border-white/[0.07]">
+          <SurfaceCard padding="none">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-zinc-200/80 px-3.5 py-2.5 dark:border-white/[0.07]">
               <SectionHeader
                 icon={<Server className="h-3.5 w-3.5" />}
                 title={`服务器分时段 Ping 变化明细 (${filteredServers.length}/${servers.length})`}
                 subtitle="默认按高峰相对基线最大膨胀幅度排序，点击任意行可下钻查看单台多日同时段走势"
               />
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-zinc-400" />
-                  <input
-                    type="text"
-                    value={tableSearch}
-                    onChange={(e) => setTableSearch(e.target.value)}
-                    placeholder="搜索服务器、分组、地区..."
-                    className="h-7 w-44 rounded-lg border border-zinc-200/90 bg-white pl-7 pr-2 text-[11.5px] text-zinc-900 outline-none focus:border-blue-500 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100"
-                  />
-                </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <FieldSelect
+                  size="sm"
+                  value={countryFilter}
+                  onChange={setCountryFilter}
+                  options={countrySelectOptions}
+                  className="w-32"
+                />
+                <SegmentedControl<GroupViewMode>
+                  size="xs"
+                  value={groupByRegion ? 'region' : 'flat'}
+                  onChange={(v) => setGroupByRegion(v === 'region')}
+                  options={[
+                    { value: 'flat', label: '平铺' },
+                    { value: 'region', label: '按地区分组' },
+                  ]}
+                />
+                <SearchSuggestInput
+                  size="xs"
+                  storageKey="owncore-search-window-analysis"
+                  value={tableSearch}
+                  onChange={setTableSearch}
+                  suggestions={searchSuggestions}
+                  placeholder="搜索服务器、分组、地区..."
+                  className="w-48"
+                  ariaLabel="搜索分时段对比服务器"
+                />
                 <SegmentedControl<SeverityFilter>
                   size="xs"
                   value={severityFilter}
@@ -1122,17 +1526,79 @@ export function WindowAnalysisPanel({
               </div>
             </div>
 
+            {/* Region Aggregation Summary Chips */}
+            {regionSummaryChips.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto border-b border-zinc-200/70 bg-[#FBFBFD]/80 px-3.5 py-2 dark:border-white/[0.06] dark:bg-[#0F0F12]/70">
+                <button
+                  type="button"
+                  onClick={() => setCountryFilter('ALL')}
+                  className={cn(
+                    'num-tabular inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium transition-colors',
+                    countryFilter === 'ALL'
+                      ? 'border-blue-500/45 bg-blue-500/10 text-blue-700 ring-1 ring-blue-500/20 dark:border-blue-400/45 dark:bg-blue-500/15 dark:text-blue-200'
+                      : 'border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 dark:border-white/[0.08] dark:bg-[#141418] dark:text-zinc-300 dark:hover:border-white/[0.16]',
+                  )}
+                >
+                  <Globe className="h-3 w-3 opacity-75" strokeWidth={1.65} />
+                  <span>全部地区</span>
+                  <span className="font-mono-code text-[10.5px] opacity-75">
+                    {servers.length}
+                  </span>
+                </button>
+                {regionSummaryChips.map((chip) => {
+                  const active = countryFilter === chip.key
+                  const dm = getDeltaMeta(chip.worstSeverity)
+                  return (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      title={`${chip.label} · ${chip.count} 台 · 最大高峰抬升 ${formatSignedMs(chip.worstDeltaAvgMs)} (${formatSignedPct(chip.worstDeltaPct)})`}
+                      onClick={() =>
+                        setCountryFilter(active ? 'ALL' : chip.key)
+                      }
+                      className={cn(
+                        'num-tabular inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11px] transition-colors',
+                        active
+                          ? 'border-blue-500/45 bg-blue-500/10 ring-1 ring-blue-500/20 dark:border-blue-400/45 dark:bg-blue-500/15'
+                          : 'border-zinc-200/90 bg-white hover:border-zinc-300 dark:border-white/[0.08] dark:bg-[#141418] dark:hover:border-white/[0.16]',
+                      )}
+                    >
+                      <CountryBadge
+                        code={chip.code}
+                        fallbackName={chip.label}
+                        labelMode="zh"
+                        size="xs"
+                      />
+                      <span className="font-mono-code text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                        {chip.count}台
+                      </span>
+                      <span
+                        className={cn(
+                          'font-mono-code text-[10.5px] font-semibold',
+                          dm.textClass,
+                        )}
+                      >
+                        {chip.worstWindowName
+                          ? formatSignedPct(chip.worstDeltaPct)
+                          : '平稳'}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
             {filteredServers.length === 0 ? (
               <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-500 dark:text-zinc-400">
                 <Layers className="h-4 w-4 text-zinc-400" />
                 <span>当前筛选条件下没有匹配的服务器</span>
               </div>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto rounded-b-2xl">
                 <table className="w-full min-w-[960px] border-collapse text-left text-xs">
                   <thead className="bg-[#F4F4F6]/90 dark:bg-[#141418]/90">
                     <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
-                      <th className="w-[74px] px-3 py-2">地区</th>
+                      <th className="w-[96px] px-3 py-2">地区</th>
                       <th className="min-w-[200px] px-2 py-2">
                         <button
                           type="button"
@@ -1178,127 +1644,70 @@ export function WindowAnalysisPanel({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-100 dark:divide-white/[0.05]">
-                    {filteredServers.map((s) => {
-                      const selected =
-                        chartTab === 'daily' && drillServerId === s.serverId
-                      const worstMeta = getDeltaMeta(s.worstSeverity)
-                      return (
-                        <tr
-                          key={s.serverId}
-                          onClick={() => handleInspectServer(s)}
-                          className={cn(
-                            'cursor-pointer transition-colors hover:bg-zinc-50/90 dark:hover:bg-white/[0.03]',
-                            selected &&
-                              'bg-blue-500/[0.07] shadow-[inset_3px_0_0_#3b82f6] dark:bg-blue-500/[0.11]',
-                          )}
-                        >
-                          <td className="px-3 py-2">
-                            <CountryBadge
-                              code={s.entryCountry}
-                              fallbackName={s.entryCountryName}
-                              labelMode="zh"
-                              size="xs"
-                            />
-                          </td>
-                          <td className="px-2 py-2">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="max-w-[155px] truncate font-medium text-zinc-900 dark:text-zinc-100">
-                                {maskText(s.serverName)}
-                              </span>
-                              {s.groupName && (
-                                <Badge tone="neutral" size="xs">
-                                  {s.groupName}
-                                </Badge>
-                              )}
-                              {s.primaryCarrier && (
-                                <Badge tone="accent" size="xs">
-                                  {s.primaryCarrier}
-                                </Badge>
-                              )}
-                            </div>
-                            <div className="truncate font-mono-code text-[10px] text-zinc-400">
-                              {maskHost(s.host)}
-                            </div>
-                          </td>
-                          <td className="num-tabular px-2 py-2">
-                            <span className="font-mono-code font-semibold text-zinc-800 dark:text-zinc-100">
-                              {formatMs(s.baselineAvgMs, 1)}
-                            </span>
-                          </td>
-                          {windows.map((w) => {
-                            const b = s.windows.find((x) => x.windowId === w.windowId)
-                            if (!b || b.sampleCount === 0) {
-                              return (
-                                <td
-                                  key={w.windowId}
-                                  className="num-tabular px-2 py-2 text-zinc-400"
-                                >
-                                  —
-                                </td>
-                              )
-                            }
-                            const dm = getDeltaMeta(b.vsBaseline.severity)
-                            return (
-                              <td key={w.windowId} className="num-tabular px-2 py-2">
-                                <div className="flex items-baseline gap-1.5">
-                                  <span
-                                    className={cn(
-                                      'font-mono-code font-semibold',
-                                      getLatencyColorClass(b.latencyAvgMs),
-                                    )}
-                                  >
-                                    {formatMs(b.latencyAvgMs, 1)}
-                                  </span>
-                                  {b.lossAvgPct > 0 && (
-                                    <span
-                                      className={cn(
-                                        'text-[10px] font-medium',
-                                        getLossColorClass(b.lossAvgPct),
+                    {groupByRegion
+                      ? groupedFilteredBuckets.map((bucket) => {
+                          const peak = pickWorstPeakInBucket(bucket.items)
+                          const peakMeta = getDeltaMeta(peak.worstSeverity)
+                          const subPreview = formatSubRegionsPreview(
+                            bucket.subRegions,
+                            3,
+                          )
+                          return (
+                            <Fragment key={bucket.key}>
+                              <tr className="bg-[#F4F4F6]/85 dark:bg-[#16161B]">
+                                <td colSpan={tableColSpan} className="px-3 py-1.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <CountryBadge
+                                        code={bucket.code}
+                                        fallbackName={bucket.label}
+                                        labelMode="zh"
+                                        size="xs"
+                                      />
+                                      <Badge
+                                        tone="neutral"
+                                        size="xs"
+                                        className="num-tabular"
+                                      >
+                                        {bucket.count} 台
+                                      </Badge>
+                                      {subPreview && (
+                                        <span className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                                          {subPreview}
+                                        </span>
                                       )}
-                                    >
-                                      {b.lossAvgPct.toFixed(1)}%
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-[10px]">
-                                  {b.isBaseline ? (
-                                    <span className="text-zinc-400 dark:text-zinc-500">
-                                      基线参考
-                                    </span>
-                                  ) : b.vsBaseline.available ? (
-                                    <span className={cn('font-mono-code', dm.textClass)}>
-                                      {formatSignedMs(b.vsBaseline.avgMsDelta)} (
-                                      {formatSignedPct(b.vsBaseline.avgMsPct)})
-                                    </span>
-                                  ) : (
-                                    <span className="text-zinc-400">—</span>
-                                  )}
-                                </div>
-                              </td>
-                            )
-                          })}
-                          <td className="num-tabular px-3 py-2">
-                            {s.worstWindowName ? (
-                              <div className="flex flex-col gap-0.5">
-                                <div className="flex items-center gap-1.5">
-                                  <Badge tone={worstMeta.tone} dot size="xs">
-                                    {formatSignedMs(s.worstDeltaAvgMs)} /{' '}
-                                    {formatSignedPct(s.worstDeltaPct)}
-                                  </Badge>
-                                </div>
-                                <span className="text-[10px] text-zinc-400 dark:text-zinc-500">
-                                  峰值窗口：{s.worstWindowName}
-                                </span>
-                              </div>
-                            ) : (
-                              <Badge tone="neutral" size="xs">
-                                平稳
-                              </Badge>
-                            )}
-                          </td>
-                        </tr>
-                      )
-                    })}
+                                    </div>
+                                    <div className="num-tabular flex flex-wrap items-center gap-3 font-mono-code text-[11px] text-zinc-500 dark:text-zinc-400">
+                                      <span>
+                                        基线均{' '}
+                                        <strong className="font-semibold text-zinc-800 dark:text-zinc-100">
+                                          {formatMs(bucket.avgLatencyMs, 1)}
+                                        </strong>
+                                      </span>
+                                      {peak.worstWindowName ? (
+                                        <Badge
+                                          tone={peakMeta.tone}
+                                          dot
+                                          size="xs"
+                                          className="num-tabular"
+                                        >
+                                          峰值最大 {formatSignedMs(peak.worstDeltaAvgMs)} /{' '}
+                                          {formatSignedPct(peak.worstDeltaPct)}
+                                        </Badge>
+                                      ) : (
+                                        <Badge tone="neutral" size="xs">
+                                          整体平稳
+                                        </Badge>
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                              {bucket.items.map((s) => renderBreakdownRow(s))}
+                            </Fragment>
+                          )
+                        })
+                      : filteredServers.map((s) => renderBreakdownRow(s))}
                   </tbody>
                 </table>
               </div>

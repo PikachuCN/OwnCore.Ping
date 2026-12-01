@@ -12,7 +12,11 @@ import (
 	"time"
 
 	"owncore.ping/internal/model"
+	"owncore.ping/internal/network"
 )
+
+// ErrInvalidHistoryScope is returned when ClearHistoricalData receives an unsupported scope.
+var ErrInvalidHistoryScope = errors.New("invalid historical data scope")
 
 // ParseRangeDuration parses dashboard/report range strings ("1h","6h","24h","48h","7d","14d","30d","90d").
 func ParseRangeDuration(rangeStr string) (time.Duration, string) {
@@ -586,11 +590,230 @@ ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
 	return nil
 }
 
+// ClearHistoricalData deletes historical time-series, snapshot, alert event, and archived window report rows
+// according to scope ("all", "metrics", "traces", "alerts", "reports", "host_metrics"; empty defaults to "all").
+// Configuration and inventory tables (servers, monitor_nodes, settings, admin_users, alert_rules, alert_channels,
+// report_time_windows) are never modified.
+func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[string]int64, error) {
+	norm := strings.ToLower(strings.TrimSpace(scope))
+	if norm == "" {
+		norm = "all"
+	}
+
+	var tables []string
+	switch norm {
+	case "all":
+		tables = []string{
+			"probe_samples",
+			"probe_rollup_5m",
+			"probe_rollup_1h",
+			"ingested_batches",
+			"traceroute_snapshots",
+			"host_metrics",
+			"alert_events",
+			"window_reports",
+		}
+	case "metrics":
+		tables = []string{
+			"probe_samples",
+			"probe_rollup_5m",
+			"probe_rollup_1h",
+			"ingested_batches",
+		}
+	case "traces":
+		tables = []string{"traceroute_snapshots"}
+	case "host_metrics":
+		tables = []string{"host_metrics"}
+	case "alerts":
+		tables = []string{"alert_events"}
+	case "reports":
+		tables = []string{"window_reports"}
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrInvalidHistoryScope, scope)
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin clear historical data tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	deleted := make(map[string]int64, len(tables))
+	for _, tbl := range tables {
+		res, execErr := tx.ExecContext(ctx, "DELETE FROM "+tbl)
+		if execErr != nil {
+			return nil, fmt.Errorf("clear table %s: %w", tbl, execErr)
+		}
+		affected, _ := res.RowsAffected()
+		deleted[tbl] = affected
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit clear historical data: %w", err)
+	}
+
+	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum(400)`)
+	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return deleted, nil
+}
+
+// ReenrichTracerouteSnapshots re-evaluates all stored traceroute snapshots against the current GeoResolver
+// (MaxMind Country/ASN + QQWry) and probe node origin countries, updating persisted geo/route columns in place.
+func (s *Store) ReenrichTracerouteSnapshots(
+	ctx context.Context,
+	resolver network.GeoResolver,
+	nodeRegionByID map[string]string,
+) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin reenrich traceroutes tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+       hop_count, hops_json, country_path_json, carrier_tags_json,
+       primary_carrier, is_detour, detour_reason, path_signature
+FROM traceroute_snapshots
+ORDER BY id ASC`)
+	if err != nil {
+		return 0, fmt.Errorf("query traceroute snapshots for reenrich: %w", err)
+	}
+
+	var snaps []model.TracerouteSnapshot
+	for rows.Next() {
+		snap, scanErr := scanTracerouteSnapshotWithCity(rows)
+		if scanErr != nil {
+			rows.Close()
+			return 0, scanErr
+		}
+		snaps = append(snaps, snap)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(snaps) == 0 {
+		return 0, nil
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `
+UPDATE traceroute_snapshots
+SET entry_country = ?,
+    entry_country_name = ?,
+    entry_city = ?,
+    entry_asn = ?,
+    entry_org = ?,
+    hops_json = ?,
+    country_path_json = ?,
+    carrier_tags_json = ?,
+    primary_carrier = ?,
+    is_detour = ?,
+    detour_reason = ?,
+    path_signature = ?
+WHERE id = ?`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare traceroute reenrich update: %w", err)
+	}
+	defer stmt.Close()
+
+	updated := 0
+	for i := range snaps {
+		snap := snaps[i]
+		originCountry := ""
+		if nodeRegionByID != nil {
+			originCountry = nodeRegionByID[snap.ProbeNodeID]
+		}
+		network.EnrichTraceroute(&snap, originCountry, resolver)
+
+		res, execErr := stmt.ExecContext(ctx,
+			snap.EntryCountry,
+			snap.EntryCountryName,
+			snap.EntryCity,
+			snap.EntryASN,
+			snap.EntryOrg,
+			marshalJSONOrDefault(snap.Hops, "[]"),
+			marshalJSONOrDefault(snap.CountryPath, "[]"),
+			marshalJSONOrDefault(snap.CarrierTags, "[]"),
+			snap.PrimaryCarrier,
+			boolToInt(snap.IsDetour),
+			snap.DetourReason,
+			snap.PathSignature,
+			snap.ID,
+		)
+		if execErr != nil {
+			return 0, fmt.Errorf("update traceroute snapshot %d: %w", snap.ID, execErr)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated++
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit reenrich traceroutes: %w", err)
+	}
+	return updated, nil
+}
+
 // QueryTimeline routes time-series queries across raw (<=48h), 5m rollup (<=14d), and 1h rollup (>14d) tiers,
 // adaptively bucketing into <= maxPoints points for smooth frontend charts.
 func (s *Store) QueryTimeline(
 	ctx context.Context,
 	serverID, probeNodeID string,
+	fromUnix, toUnix int64,
+	maxPoints int,
+) ([]model.TimelinePoint, error) {
+	var serverIDs []string
+	if trimmed := strings.TrimSpace(serverID); trimmed != "" {
+		serverIDs = []string{trimmed}
+	}
+	return s.queryTimelineRouted(ctx, serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
+}
+
+// QueryTimelineForServers routes time-series queries across raw/5m/1h tiers restricted to serverIDs.
+// An empty serverIDs slice returns an empty non-nil TimelinePoint slice without hitting the database.
+func (s *Store) QueryTimelineForServers(
+	ctx context.Context,
+	serverIDs []string,
+	probeNodeID string,
+	fromUnix, toUnix int64,
+	maxPoints int,
+) ([]model.TimelinePoint, error) {
+	clean := make([]string, 0, len(serverIDs))
+	seen := make(map[string]struct{}, len(serverIDs))
+	for _, raw := range serverIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return []model.TimelinePoint{}, nil
+	}
+	if len(clean) == 1 {
+		return s.QueryTimeline(ctx, clean[0], probeNodeID, fromUnix, toUnix, maxPoints)
+	}
+	return s.queryTimelineRouted(ctx, clean, probeNodeID, fromUnix, toUnix, maxPoints)
+}
+
+func (s *Store) queryTimelineRouted(
+	ctx context.Context,
+	serverIDs []string,
+	probeNodeID string,
 	fromUnix, toUnix int64,
 	maxPoints int,
 ) ([]model.TimelinePoint, error) {
@@ -606,47 +829,63 @@ func (s *Store) QueryTimeline(
 
 	span := toUnix - fromUnix
 	if span <= 48*3600 {
-		pts, err := s.queryTimelineRaw(ctx, serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+		pts, err := s.queryTimelineRaw(ctx, serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
 		if err != nil {
 			return nil, err
 		}
 		if len(pts) > 0 {
 			return pts, nil
 		}
-		return s.queryTimelineRollup(ctx, "probe_rollup_5m", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+		return s.queryTimelineRollup(ctx, "probe_rollup_5m", serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
 	}
 
 	if span <= 14*86400 {
-		pts, err := s.queryTimelineRollup(ctx, "probe_rollup_5m", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+		pts, err := s.queryTimelineRollup(ctx, "probe_rollup_5m", serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
 		if err != nil {
 			return nil, err
 		}
 		if len(pts) > 0 {
 			return pts, nil
 		}
-		return s.queryTimelineRaw(ctx, serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+		return s.queryTimelineRaw(ctx, serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
 	}
 
-	pts, err := s.queryTimelineRollup(ctx, "probe_rollup_1h", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	pts, err := s.queryTimelineRollup(ctx, "probe_rollup_1h", serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
 	if err != nil {
 		return nil, err
 	}
 	if len(pts) > 0 {
 		return pts, nil
 	}
-	pts5m, err := s.queryTimelineRollup(ctx, "probe_rollup_5m", serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	pts5m, err := s.queryTimelineRollup(ctx, "probe_rollup_5m", serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
 	if err != nil {
 		return nil, err
 	}
 	if len(pts5m) > 0 {
 		return pts5m, nil
 	}
-	return s.queryTimelineRaw(ctx, serverID, probeNodeID, fromUnix, toUnix, maxPoints)
+	return s.queryTimelineRaw(ctx, serverIDs, probeNodeID, fromUnix, toUnix, maxPoints)
+}
+
+func appendServerIDFilter(query string, args []any, serverIDs []string) (string, []any) {
+	if len(serverIDs) == 0 {
+		return query, args
+	}
+	if len(serverIDs) == 1 {
+		return query + ` AND server_id = ?`, append(args, serverIDs[0])
+	}
+	placeholders := make([]string, len(serverIDs))
+	for i, id := range serverIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	return query + ` AND server_id IN (` + strings.Join(placeholders, ",") + `)`, args
 }
 
 func (s *Store) queryTimelineRaw(
 	ctx context.Context,
-	serverID, probeNodeID string,
+	serverIDs []string,
+	probeNodeID string,
 	fromUnix, toUnix int64,
 	maxPoints int,
 ) ([]model.TimelinePoint, error) {
@@ -655,10 +894,7 @@ SELECT server_id, ts_unix, effective_ms, effective_jitter_ms, effective_loss_pct
 FROM probe_samples
 WHERE ts_unix >= ? AND ts_unix <= ?`
 	args := []any{fromUnix, toUnix}
-	if serverID != "" {
-		query += ` AND server_id = ?`
-		args = append(args, serverID)
-	}
+	query, args = appendServerIDFilter(query, args, serverIDs)
 	if probeNodeID != "" && probeNodeID != "all" {
 		query += ` AND probe_node_id = ?`
 		args = append(args, probeNodeID)
@@ -762,7 +998,9 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 
 func (s *Store) queryTimelineRollup(
 	ctx context.Context,
-	tableName, serverID, probeNodeID string,
+	tableName string,
+	serverIDs []string,
+	probeNodeID string,
 	fromUnix, toUnix int64,
 	maxPoints int,
 ) ([]model.TimelinePoint, error) {
@@ -779,10 +1017,7 @@ SELECT server_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, a
 FROM %s
 WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
 	args := []any{fromUnix, toUnix}
-	if serverID != "" {
-		query += ` AND server_id = ?`
-		args = append(args, serverID)
-	}
+	query, args = appendServerIDFilter(query, args, serverIDs)
 	if probeNodeID != "" && probeNodeID != "all" {
 		query += ` AND probe_node_id = ?`
 		args = append(args, probeNodeID)

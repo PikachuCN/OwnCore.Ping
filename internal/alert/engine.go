@@ -106,6 +106,18 @@ func (e *Engine) ClearRuleState(ruleID string) {
 	}
 }
 
+// ResetAllStates clears all in-memory alert debounce counters and cached route signatures,
+// used when historical alert or monitoring data is cleared.
+func (e *Engine) ResetAllStates() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.states = make(map[stateKey]*ruleState)
+	e.lastPaths = make(map[pathKey]string)
+}
+
 // TestChannel sends a zero-emoji test alert through ch synchronously.
 func (e *Engine) TestChannel(ctx context.Context, ch model.AlertChannel) error {
 	now := e.nowFunc().UTC()
