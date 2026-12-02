@@ -11,6 +11,7 @@ import {
   FileText,
   Globe,
   Layers,
+  Lock,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -78,6 +79,7 @@ import {
 interface WindowAnalysisPanelProps {
   probeId: string
   theme: ThemeMode
+  authenticated?: boolean
   onNotify: (
     type: 'info' | 'success' | 'warning' | 'error',
     title: string,
@@ -253,6 +255,7 @@ function buildWindowAnalysisMarkdown(
 export function WindowAnalysisPanel({
   probeId,
   theme,
+  authenticated = false,
   onNotify,
 }: WindowAnalysisPanelProps) {
   const { maskHost, maskIP, maskText, privacyMode } = usePrivacy()
@@ -303,7 +306,7 @@ export function WindowAnalysisPanel({
     return () => {
       cancelled = true
     }
-  }, [probeId, range, dayType, group, privacyMode, onNotify])
+  }, [probeId, range, dayType, group, privacyMode, authenticated, onNotify])
 
   const windows = analysis?.windows ?? []
   const servers = analysis?.servers ?? []
@@ -792,6 +795,16 @@ export function WindowAnalysisPanel({
             <span className="max-w-[155px] truncate font-medium text-zinc-900 dark:text-zinc-100">
               {maskText(s.serverName)}
             </span>
+            {authenticated && s.hidden && (
+              <Badge
+                tone="violet"
+                size="xs"
+                title="仅管理员登录后可见，未登录访客不可见"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                <span>私密</span>
+              </Badge>
+            )}
             {s.groupName && (
               <Badge tone="neutral" size="xs">
                 {s.groupName}

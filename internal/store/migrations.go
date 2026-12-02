@@ -317,6 +317,12 @@ CREATE INDEX IF NOT EXISTS idx_window_reports_probe_date ON window_reports(probe
 ALTER TABLE traceroute_snapshots ADD COLUMN entry_city TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 4,
+		sql: `
+ALTER TABLE servers ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {

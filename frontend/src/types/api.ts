@@ -167,6 +167,7 @@ export interface ServerTarget {
   probeNodeIds: string[]
   boundAgentId?: string
   enabled: boolean
+  hidden?: boolean
   sortOrder: number
   tags: string[]
   createdAt?: string
@@ -331,6 +332,7 @@ export interface ServerDetailView {
 export interface ServerStabilityStat {
   serverId: string
   serverName: string
+  hidden?: boolean
   groupName?: string
   host: string
   resolvedIp?: string
@@ -640,6 +642,7 @@ export interface DailyWindowTrendPoint {
 export interface ServerWindowBreakdown {
   serverId: string
   serverName: string
+  hidden?: boolean
   groupName?: string
   host: string
   resolvedIp?: string
@@ -687,6 +690,7 @@ export interface TimeWindowAnalysis {
 export interface WindowReportServerStat {
   serverId: string
   serverName: string
+  hidden?: boolean
   groupName?: string
   host: string
   resolvedIp?: string

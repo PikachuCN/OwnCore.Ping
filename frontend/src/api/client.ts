@@ -712,6 +712,7 @@ export const api = {
     if (isDemoMode()) {
       const created: ServerTarget = {
         ...payload,
+        hidden: Boolean(payload.hidden),
         id: `srv-${Date.now().toString(36)}`,
         createdAt: new Date().toISOString(),
       }
@@ -730,8 +731,13 @@ export const api = {
     payload: ServerTarget,
   ): Promise<ServerTarget> {
     if (isDemoMode()) {
-      demoServers = demoServers.map((s) => (s.id === id ? { ...payload, id } : s))
-      return { ...payload, id }
+      const updated: ServerTarget = {
+        ...payload,
+        hidden: Boolean(payload.hidden),
+        id,
+      }
+      demoServers = demoServers.map((s) => (s.id === id ? updated : s))
+      return updated
     }
     const res = await request<{ server: ServerTarget }>(
       `/api/admin/servers/${encodeURIComponent(id)}`,
@@ -790,6 +796,7 @@ export const api = {
           enableHttp: false,
           probeNodeIds: [],
           enabled: true,
+          hidden: false,
           sortOrder: demoServers.length + i + 1,
           tags: [],
         }

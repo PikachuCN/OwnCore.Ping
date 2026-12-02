@@ -12,6 +12,7 @@ import {
   HardDrive,
   LayoutGrid,
   List,
+  Lock,
   Network,
   PanelTop,
   RefreshCw,
@@ -665,6 +666,7 @@ export function TopologyView({
         order: idx + 1,
         name: r.item.server.name,
         host: r.item.server.host,
+        hidden: Boolean(r.item.server.hidden),
         cc: r.cc,
         countryName: r.countryName,
         latencyMs: Number(r.item.effectiveMs.toFixed(1)),
@@ -910,6 +912,16 @@ export function TopologyView({
                         <span className="truncate font-medium text-zinc-900 dark:text-zinc-100">
                           {row.item.server.name}
                         </span>
+                        {authenticated && row.item.server.hidden && (
+                          <Badge
+                            tone="violet"
+                            size="xs"
+                            title="仅管理员登录后可见，未登录访客不可见"
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                            <span>私密</span>
+                          </Badge>
+                        )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-zinc-400 dark:text-zinc-500">
                         <CountryBadge
@@ -1059,6 +1071,16 @@ export function TopologyView({
                                 <span className="truncate text-[12px] font-medium text-zinc-800 group-hover:text-blue-600 dark:text-zinc-100 dark:group-hover:text-blue-400">
                                   {d.name || maskHost(d.host)}
                                 </span>
+                                {authenticated && d.hidden && (
+                                  <Badge
+                                    tone="violet"
+                                    size="xs"
+                                    title="仅管理员登录后可见，未登录访客不可见"
+                                  >
+                                    <Lock className="h-2.5 w-2.5" />
+                                    <span>私密</span>
+                                  </Badge>
+                                )}
                               </div>
                               <div className="relative h-3.5 flex-1 overflow-hidden rounded-md bg-zinc-100 dark:bg-white/[0.06]">
                                 <div
@@ -1395,6 +1417,16 @@ export function TopologyView({
                               <span className="max-w-[165px] truncate text-[12px] font-semibold text-zinc-900 dark:text-zinc-100">
                                 {s.server.name}
                               </span>
+                              {authenticated && s.server.hidden && (
+                                <Badge
+                                  tone="violet"
+                                  size="xs"
+                                  title="仅管理员登录后可见，未登录访客不可见"
+                                >
+                                  <Lock className="h-2.5 w-2.5" />
+                                  <span>私密</span>
+                                </Badge>
+                              )}
                               {s.boundAgent && (
                                 <span
                                   title={`已绑定主机 Agent：${s.boundAgent.name}`}
@@ -1586,6 +1618,16 @@ export function TopologyView({
                                 <h3 className="truncate text-[13px] font-semibold text-zinc-950 dark:text-zinc-50">
                                   {s.server.name}
                                 </h3>
+                                {authenticated && s.server.hidden && (
+                                  <Badge
+                                    tone="violet"
+                                    size="xs"
+                                    title="仅管理员登录后可见，未登录访客不可见"
+                                  >
+                                    <Lock className="h-2.5 w-2.5" />
+                                    <span>私密</span>
+                                  </Badge>
+                                )}
                                 {s.boundAgent && (
                                   <span
                                     title={`已绑定主机 Agent：${s.boundAgent.name}`}
@@ -1816,6 +1858,16 @@ export function TopologyView({
                   <span className="truncate text-[14.5px] font-semibold text-zinc-950 dark:text-zinc-50">
                     {selectedRow.item.server.name}
                   </span>
+                  {authenticated && selectedRow.item.server.hidden && (
+                    <Badge
+                      tone="violet"
+                      size="xs"
+                      title="仅管理员登录后可见，未登录访客不可见"
+                    >
+                      <Lock className="h-2.5 w-2.5" />
+                      <span>私密</span>
+                    </Badge>
+                  )}
                   <CountryBadge
                     code={selectedRow.cc}
                     labelMode="zh"

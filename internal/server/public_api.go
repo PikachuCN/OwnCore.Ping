@@ -17,6 +17,25 @@ import (
 	"owncore.ping/internal/store"
 )
 
+func isAdminAuthenticated(ctx context.Context) bool {
+	_, ok := adminUserFromContext(ctx)
+	return ok
+}
+
+func filterVisibleNodes(nodes []model.MonitorNode, hiddenAgentIDs map[string]struct{}) []model.MonitorNode {
+	if len(hiddenAgentIDs) == 0 || len(nodes) == 0 {
+		return nodes
+	}
+	out := make([]model.MonitorNode, 0, len(nodes))
+	for _, n := range nodes {
+		if _, hidden := hiddenAgentIDs[n.ID]; hidden {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	settings, err := s.store.GetSettings(ctx)
@@ -64,6 +83,14 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取主机节点失败")
 		return
+	}
+	if !authed {
+		_, hiddenAgentIDs, scopeErr := s.store.ListHiddenAccessScope(ctx)
+		if scopeErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取节点可见范围失败")
+			return
+		}
+		agents = filterVisibleNodes(agents, hiddenAgentIDs)
 	}
 
 	onlineAgents := 0
@@ -115,6 +142,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	privacy := isPrivacyEnforced(ctx)
 
 	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
@@ -137,7 +165,15 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "读取主机列表失败")
 		return
 	}
-	servers, err := s.store.ListAggregatedServers(ctx, probeID)
+	if !authed {
+		_, hiddenAgentIDs, scopeErr := s.store.ListHiddenAccessScope(ctx)
+		if scopeErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取节点可见范围失败")
+			return
+		}
+		agents = filterVisibleNodes(agents, hiddenAgentIDs)
+	}
+	servers, err := s.store.ListAggregatedServersWithOptions(ctx, probeID, authed)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "加载服务器总览失败")
 		return
@@ -248,6 +284,7 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "缺少服务器 ID")
@@ -263,6 +300,10 @@ func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Requ
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "加载服务器详情失败")
+		return
+	}
+	if !authed && detail.Summary.Server.Hidden {
+		writeError(w, http.StatusNotFound, "未找到目标服务器")
 		return
 	}
 	s.enrichServerViewGeo(&detail.Summary)
@@ -282,6 +323,7 @@ func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	privacy := isPrivacyEnforced(ctx)
 
 	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
@@ -294,12 +336,28 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 	toUnix := time.Now().UTC().Unix()
 	fromUnix := toUnix - int64(dur.Seconds())
 
+	var hiddenServerIDs, hiddenAgentIDs map[string]struct{}
+	if !authed {
+		var scopeErr error
+		hiddenServerIDs, hiddenAgentIDs, scopeErr = s.store.ListHiddenAccessScope(ctx)
+		if scopeErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取服务器可见范围失败")
+			return
+		}
+		if serverID != "" {
+			if _, isHidden := hiddenServerIDs[serverID]; isHidden {
+				writeError(w, http.StatusNotFound, "未找到目标服务器")
+				return
+			}
+		}
+	}
+
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取系统配置失败")
 		return
 	}
-	servers, err := s.store.ListAggregatedServers(ctx, probeID)
+	servers, err := s.store.ListAggregatedServersWithOptions(ctx, probeID, authed)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询实时服务器列表失败")
 		return
@@ -347,6 +405,35 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		}
+	} else if !authed && serverID == "" {
+		visibleIDs := make([]string, 0, len(servers))
+		for _, srv := range servers {
+			visibleIDs = append(visibleIDs, srv.Server.ID)
+		}
+		timeline, err = s.store.QueryTimelineForServers(ctx, visibleIDs, probeID, fromUnix, toUnix, 120)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询监控时间序列失败")
+			return
+		}
+		rawAlerts, err := s.store.ListAlertEvents(ctx, 200, "", fromUnix)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询近期告警事件失败")
+			return
+		}
+		alerts = make([]model.AlertEvent, 0, 60)
+		for _, ev := range rawAlerts {
+			if _, hidden := hiddenServerIDs[ev.TargetID]; hidden {
+				continue
+			}
+			if _, hidden := hiddenAgentIDs[ev.TargetID]; hidden {
+				continue
+			}
+			alerts = append(alerts, ev)
+			if len(alerts) >= 60 {
+				break
+			}
+		}
+		kpiServers = servers
 	} else {
 		timeline, err = s.store.QueryTimeline(ctx, serverID, probeID, fromUnix, toUnix, 120)
 		if err != nil {
@@ -492,12 +579,21 @@ func resolveServerRegionKey(srv model.AggregatedServerView) string {
 
 func (s *Server) handleDashboardAgents(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	privacy := isPrivacyEnforced(ctx)
 
 	agents, err := s.store.ListNodes(ctx, "agents")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询主机探针列表失败")
 		return
+	}
+	if !authed {
+		_, hiddenAgentIDs, scopeErr := s.store.ListHiddenAccessScope(ctx)
+		if scopeErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取主机可见范围失败")
+			return
+		}
+		agents = filterVisibleNodes(agents, hiddenAgentIDs)
 	}
 	online := 0
 	for _, a := range agents {
@@ -520,10 +616,22 @@ func (s *Server) handleDashboardAgents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDashboardAgentHistory(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "缺少主机节点 ID")
 		return
+	}
+	if !authed {
+		_, hiddenAgentIDs, scopeErr := s.store.ListHiddenAccessScope(ctx)
+		if scopeErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取主机可见范围失败")
+			return
+		}
+		if _, hidden := hiddenAgentIDs[id]; hidden {
+			writeError(w, http.StatusNotFound, "未找到主机节点")
+			return
+		}
 	}
 
 	node, err := s.store.GetNode(ctx, id)
@@ -567,10 +675,11 @@ func (s *Server) handleDashboardAgentHistory(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleDashboardReport(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
 	rangeStr := r.URL.Query().Get("range")
 
-	report, err := s.store.BuildStabilityReport(ctx, probeID, rangeStr)
+	report, err := s.store.BuildStabilityReportWithOptions(ctx, probeID, rangeStr, authed)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成稳定性汇报失败")
 		return
@@ -586,6 +695,7 @@ func (s *Server) handleDashboardReport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDashboardReportExport(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	probeID := strings.TrimSpace(r.URL.Query().Get("probeId"))
 	rangeStr := r.URL.Query().Get("range")
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
@@ -593,7 +703,7 @@ func (s *Server) handleDashboardReportExport(w http.ResponseWriter, r *http.Requ
 		format = "md"
 	}
 
-	report, err := s.store.BuildStabilityReport(ctx, probeID, rangeStr)
+	report, err := s.store.BuildStabilityReportWithOptions(ctx, probeID, rangeStr, authed)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "导出稳定性汇报失败")
 		return
@@ -671,6 +781,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			if !authed {
+				filtered, allow := s.filterSSEEventForGuest(r.Context(), msg.Event, payload)
+				if !allow {
+					continue
+				}
+				payload = filtered
+			}
 			if privacy {
 				switch msg.Event {
 				case "alert_event":
@@ -695,6 +812,133 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			writeSSEEvent(w, flusher, msg.Event, payload)
 		}
 	}
+}
+
+func (s *Server) filterSSEEventForGuest(ctx context.Context, event string, payload any) (any, bool) {
+	switch event {
+	case "probe_update", "alert_event", "host_metric", "node_status":
+	default:
+		return payload, true
+	}
+
+	hiddenServerIDs, hiddenAgentIDs, err := s.store.ListHiddenAccessScope(ctx)
+	if err != nil {
+		// Fail closed on error so hidden targets cannot leak during transient failures.
+		return nil, false
+	}
+	if len(hiddenServerIDs) == 0 && len(hiddenAgentIDs) == 0 {
+		return payload, true
+	}
+
+	switch event {
+	case "probe_update":
+		m, ok := payload.(map[string]any)
+		if !ok {
+			return payload, true
+		}
+		rawIDs, hasIDs := m["serverIds"]
+		if !hasIDs {
+			return payload, true
+		}
+		var origIDs []string
+		switch typed := rawIDs.(type) {
+		case []string:
+			origIDs = typed
+		case []any:
+			origIDs = make([]string, 0, len(typed))
+			for _, item := range typed {
+				if str, ok := item.(string); ok {
+					origIDs = append(origIDs, str)
+				}
+			}
+		default:
+			return payload, true
+		}
+		if len(origIDs) == 0 {
+			return payload, true
+		}
+		visible := make([]string, 0, len(origIDs))
+		for _, id := range origIDs {
+			if _, hidden := hiddenServerIDs[id]; hidden {
+				continue
+			}
+			visible = append(visible, id)
+		}
+		if len(visible) == 0 {
+			return nil, false
+		}
+		if len(visible) == len(origIDs) {
+			return payload, true
+		}
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		cp["serverIds"] = visible
+		return cp, true
+
+	case "alert_event":
+		var targetID string
+		switch ev := payload.(type) {
+		case model.AlertEvent:
+			targetID = ev.TargetID
+		case *model.AlertEvent:
+			if ev != nil {
+				targetID = ev.TargetID
+			}
+		case map[string]any:
+			targetID, _ = ev["targetId"].(string)
+		}
+		if targetID != "" {
+			if _, hidden := hiddenServerIDs[targetID]; hidden {
+				return nil, false
+			}
+			if _, hidden := hiddenAgentIDs[targetID]; hidden {
+				return nil, false
+			}
+		}
+		return payload, true
+
+	case "host_metric":
+		var nodeID string
+		switch hm := payload.(type) {
+		case map[string]any:
+			nodeID, _ = hm["nodeId"].(string)
+			if nodeID == "" {
+				if mVal, ok := hm["metric"].(model.HostMetric); ok {
+					nodeID = mVal.NodeID
+				} else if mPtr, ok := hm["metric"].(*model.HostMetric); ok && mPtr != nil {
+					nodeID = mPtr.NodeID
+				}
+			}
+		case model.HostMetric:
+			nodeID = hm.NodeID
+		case *model.HostMetric:
+			if hm != nil {
+				nodeID = hm.NodeID
+			}
+		}
+		if nodeID != "" {
+			if _, hidden := hiddenAgentIDs[nodeID]; hidden {
+				return nil, false
+			}
+		}
+		return payload, true
+
+	case "node_status":
+		if m, ok := payload.(map[string]any); ok {
+			nodeID, _ := m["nodeId"].(string)
+			role, _ := m["role"].(string)
+			if nodeID != "" && role == model.RoleAgent {
+				if _, hidden := hiddenAgentIDs[nodeID]; hidden {
+					return nil, false
+				}
+			}
+		}
+		return payload, true
+	}
+
+	return payload, true
 }
 
 func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, event string, data any) {

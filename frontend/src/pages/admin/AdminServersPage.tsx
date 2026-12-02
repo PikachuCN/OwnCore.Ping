@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Cpu,
   Edit3,
+  Eye,
+  Lock,
   Plus,
   Route,
   Server,
@@ -24,6 +26,7 @@ import {
   ModalDialog,
   NumberField,
   PageHeader,
+  SegmentedControl,
   SurfaceCard,
   ToggleSwitch,
 } from '../../components/ui'
@@ -78,6 +81,8 @@ interface AdminServersPageProps {
   ) => void
 }
 
+type VisibilityFilter = 'all' | 'public' | 'hidden'
+
 const EMPTY_DRAFT: Omit<ServerTarget, 'id' | 'createdAt' | 'updatedAt'> = {
   name: '',
   groupName: '默认分组',
@@ -91,6 +96,7 @@ const EMPTY_DRAFT: Omit<ServerTarget, 'id' | 'createdAt' | 'updatedAt'> = {
   probeNodeIds: [],
   boundAgentId: '',
   enabled: true,
+  hidden: false,
   sortOrder: 0,
   tags: [],
 }
@@ -104,6 +110,8 @@ export function AdminServersPage({
   const [nodes, setNodes] = useState<MonitorNode[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
+  const [visibilityFilter, setVisibilityFilter] =
+    useState<VisibilityFilter>('all')
 
   const [editOpen, setEditOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -116,6 +124,7 @@ export function AdminServersPage({
   const [batchText, setBatchText] = useState('')
   const [importing, setImporting] = useState(false)
   const [tracingId, setTracingId] = useState<string | null>(null)
+  const [togglingHiddenId, setTogglingHiddenId] = useState<string | null>(null)
 
   const loadAll = async () => {
     try {
@@ -225,18 +234,33 @@ export function AdminServersPage({
     return items
   }, [servers, maskHost, maskText])
 
+  const visibilityCounts = useMemo(() => {
+    let hidden = 0
+    for (const s of servers) {
+      if (s.hidden) hidden += 1
+    }
+    return {
+      all: servers.length,
+      public: servers.length - hidden,
+      hidden,
+    }
+  }, [servers])
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
-    if (!q) return servers
-    return servers.filter(
-      (s) =>
+    return servers.filter((s) => {
+      if (visibilityFilter === 'public' && s.hidden) return false
+      if (visibilityFilter === 'hidden' && !s.hidden) return false
+      if (!q) return true
+      return (
         s.name.toLowerCase().includes(q) ||
         s.host.toLowerCase().includes(q) ||
         maskHost(s.host).toLowerCase().includes(q) ||
         (s.groupName ?? '').toLowerCase().includes(q) ||
-        (s.tags ?? []).some((t) => t.toLowerCase().includes(q)),
-    )
-  }, [servers, search, maskHost])
+        (s.tags ?? []).some((t) => t.toLowerCase().includes(q))
+      )
+    })
+  }, [servers, search, visibilityFilter, maskHost])
 
   const openCreate = () => {
     setEditingId(null)
@@ -260,6 +284,7 @@ export function AdminServersPage({
       probeNodeIds: srv.probeNodeIds ?? [],
       boundAgentId: srv.boundAgentId || '',
       enabled: srv.enabled,
+      hidden: Boolean(srv.hidden),
       sortOrder: srv.sortOrder,
       tags: srv.tags ?? [],
     })
@@ -277,7 +302,7 @@ export function AdminServersPage({
       .split(/[,，]/)
       .map((t) => t.trim())
       .filter(Boolean)
-    const payload = { ...draft, tags }
+    const payload = { ...draft, hidden: Boolean(draft.hidden), tags }
     try {
       if (editingId) {
         await api.updateServer(editingId, { ...payload, id: editingId })
@@ -346,6 +371,26 @@ export function AdminServersPage({
     }
   }
 
+  const handleToggleHidden = async (srv: ServerTarget) => {
+    const nextHidden = !srv.hidden
+    setTogglingHiddenId(srv.id)
+    try {
+      await api.updateServer(srv.id, { ...srv, hidden: nextHidden })
+      onNotify(
+        'success',
+        nextHidden
+          ? `已将「${srv.name}」设为仅登录可见`
+          : `已将「${srv.name}」恢复公开可见`,
+      )
+      await loadAll()
+      onMutated()
+    } catch (err) {
+      onNotify('error', '切换服务器可见性失败', extractErrorMessage(err))
+    } finally {
+      setTogglingHiddenId(null)
+    }
+  }
+
   const toggleProbeAssign = (probeId: string) => {
     const cur = new Set(draft.probeNodeIds)
     if (cur.has(probeId)) cur.delete(probeId)
@@ -375,16 +420,37 @@ export function AdminServersPage({
 
       <SurfaceCard padding="none" className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200/80 px-4 py-2.5 dark:border-white/[0.07]">
-          <SearchSuggestInput
-            size="sm"
-            value={search}
-            onChange={setSearch}
-            suggestions={searchSuggestions}
-            storageKey="owncore-search-admin-servers"
-            placeholder="搜索名称、主机、分组、标签..."
-            ariaLabel="搜索被监控服务器"
-            className="w-60"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <SearchSuggestInput
+              size="sm"
+              value={search}
+              onChange={setSearch}
+              suggestions={searchSuggestions}
+              storageKey="owncore-search-admin-servers"
+              placeholder="搜索名称、主机、分组、标签..."
+              ariaLabel="搜索被监控服务器"
+              className="w-60"
+            />
+            <SegmentedControl<VisibilityFilter>
+              size="xs"
+              value={visibilityFilter}
+              onChange={setVisibilityFilter}
+              options={[
+                { value: 'all', label: '全部', badge: visibilityCounts.all },
+                {
+                  value: 'public',
+                  label: '公开可见',
+                  badge: visibilityCounts.public,
+                },
+                {
+                  value: 'hidden',
+                  label: '仅登录可见',
+                  icon: <Lock className="h-3 w-3" />,
+                  badge: visibilityCounts.hidden,
+                },
+              ]}
+            />
+          </div>
           <span className="num-tabular text-[11.5px] text-zinc-500">
             共 {filtered.length} 台服务器
           </span>
@@ -392,7 +458,7 @@ export function AdminServersPage({
 
         {loading ? (
           <div className="py-12 text-center text-xs text-zinc-400">加载中...</div>
-        ) : filtered.length === 0 ? (
+        ) : servers.length === 0 ? (
           <div className="p-6">
             <EmptyState
               icon={<Server className="h-5 w-5" />}
@@ -406,9 +472,23 @@ export function AdminServersPage({
               }
             />
           </div>
+        ) : filtered.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 py-12 text-xs text-zinc-400 dark:text-zinc-500">
+            <span>当前筛选条件下没有匹配的服务器</span>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setSearch('')
+                setVisibilityFilter('all')
+              }}
+            >
+              重置筛选
+            </Button>
+          </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[900px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[1040px] border-collapse text-left text-xs">
               <thead className="bg-[#F4F4F6]/90 dark:bg-[#141418]/90">
                 <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
                   <th className="px-4 py-2">名称 / 分组</th>
@@ -416,6 +496,7 @@ export function AdminServersPage({
                   <th className="px-3 py-2">探测能力</th>
                   <th className="px-3 py-2">探测范围</th>
                   <th className="px-3 py-2">绑定主机 Agent</th>
+                  <th className="px-3 py-2">可见性</th>
                   <th className="px-3 py-2">状态</th>
                   <th className="px-4 py-2 text-right">操作</th>
                 </tr>
@@ -500,12 +581,52 @@ export function AdminServersPage({
                         )}
                       </td>
                       <td className="px-3 py-2.5">
+                        {srv.hidden ? (
+                          <Badge
+                            tone="violet"
+                            size="xs"
+                            title="仅管理员登录后可见，未登录访客不可见"
+                          >
+                            <Lock className="h-3 w-3" />
+                            <span>仅登录可见</span>
+                          </Badge>
+                        ) : (
+                          <Badge tone="neutral" size="xs">
+                            公开
+                          </Badge>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5">
                         <Badge tone={srv.enabled ? 'emerald' : 'neutral'} dot size="xs">
                           {srv.enabled ? '启用' : '停用'}
                         </Badge>
                       </td>
                       <td className="px-4 py-2.5">
                         <div className="flex items-center justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            loading={togglingHiddenId === srv.id}
+                            title={
+                              srv.hidden
+                                ? '点击恢复为公开可见（未登录访客可见）'
+                                : '点击设为仅登录可见（对未登录访客隐藏）'
+                            }
+                            onClick={() => void handleToggleHidden(srv)}
+                            className={
+                              srv.hidden
+                                ? 'text-violet-600 hover:bg-violet-500/10 hover:text-violet-700 dark:text-violet-400 dark:hover:text-violet-300'
+                                : undefined
+                            }
+                          >
+                            {togglingHiddenId !== srv.id &&
+                              (srv.hidden ? (
+                                <Eye className="h-3.5 w-3.5" />
+                              ) : (
+                                <Lock className="h-3.5 w-3.5" />
+                              ))}
+                            <span>{srv.hidden ? '公开' : '隐藏'}</span>
+                          </Button>
                           <Button
                             variant="ghost"
                             size="xs"
@@ -705,12 +826,30 @@ export function AdminServersPage({
             </div>
           </div>
 
-          <ToggleSwitch
-            label="启用此监控目标"
-            description="停用后将暂停对该目标的新采样，保留历史数据"
-            checked={draft.enabled}
-            onChange={(v) => setDraft({ ...draft, enabled: v })}
-          />
+          <div className="space-y-3 rounded-xl border border-zinc-200/80 bg-[#F4F4F6]/50 p-3 dark:border-white/[0.07] dark:bg-[#18181C]/60">
+            <ToggleSwitch
+              label="启用此监控目标"
+              description="停用后将暂停对该目标的新采样，保留历史数据"
+              checked={draft.enabled}
+              onChange={(v) => setDraft({ ...draft, enabled: v })}
+            />
+            <div className="border-t border-zinc-200/70 pt-3 dark:border-white/[0.06]">
+              <ToggleSwitch
+                label="隐藏服务器（仅登录后可见）"
+                description="开启后，未登录访客在路由拓扑、实时监控、汇报归档及实时流中均不可见此服务器；专属绑定的主机 Agent 也将同步隐藏，后台探测与告警不受影响"
+                badge={
+                  draft.hidden ? (
+                    <Badge tone="violet" size="xs">
+                      <Lock className="h-2.5 w-2.5" />
+                      <span>仅登录可见</span>
+                    </Badge>
+                  ) : undefined
+                }
+                checked={Boolean(draft.hidden)}
+                onChange={(v) => setDraft({ ...draft, hidden: v })}
+              />
+            </div>
+          </div>
         </div>
       </ModalDialog>
 

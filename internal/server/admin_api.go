@@ -1009,6 +1009,10 @@ func (s *Server) notifyConfigUpdated(ctx interface{ Done() <-chan struct{} }) {
 	defer cancel()
 	if s.hub != nil {
 		_ = s.hub.BroadcastConfig(bgCtx)
+		s.hub.BroadcastSSE("probe_update", map[string]any{
+			"reason": "config_updated",
+			"tsUnix": time.Now().UTC().Unix(),
+		})
 	}
 	if s.scheduler != nil {
 		s.scheduler.NotifyConfigChanged()

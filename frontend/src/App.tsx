@@ -373,6 +373,10 @@ export function App() {
     } catch {
       // ignore logout network error
     }
+    setServers([])
+    setAgents([])
+    setExtServerId(null)
+    setExtAgentId(null)
     notify('info', '已退出管理员登录')
     await loadBootstrap()
     navigate({ area: 'dashboard', dashboardTab: 'topology', adminTab: 'control' })
@@ -614,6 +618,7 @@ export function App() {
                 probeId={activeProbeId}
                 theme={theme}
                 refreshNonce={refreshNonce}
+                authenticated={authenticated}
                 onOpenReport={() =>
                   navigate({
                     area: 'dashboard',
@@ -646,6 +651,7 @@ export function App() {
               <StabilityReportView
                 probeId={activeProbeId}
                 theme={theme}
+                authenticated={authenticated}
                 onNotify={notify}
               />
             )}

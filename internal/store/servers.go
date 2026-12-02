@@ -16,7 +16,7 @@ func (s *Store) ListServers(ctx context.Context, onlyEnabled bool) ([]model.Serv
 	query := `
 SELECT id, name, group_name, host, tcp_port, http_url,
        enable_tcp, enable_icmp, enable_trace, enable_http,
-       probe_node_ids_json, bound_agent_id, enabled, sort_order, tags_json,
+       probe_node_ids_json, bound_agent_id, enabled, hidden, sort_order, tags_json,
        created_at, updated_at
 FROM servers`
 	if onlyEnabled {
@@ -39,6 +39,39 @@ FROM servers`
 		out = append(out, srv)
 	}
 	return out, rows.Err()
+}
+
+// ListHiddenAccessScope returns:
+//   - hiddenServerIDs: all server IDs configured with Hidden=true (enabled or disabled).
+//   - hiddenAgentIDs: all boundAgentIds referenced by at least one hidden server and NOT referenced by any non-hidden server.
+func (s *Store) ListHiddenAccessScope(ctx context.Context) (hiddenServerIDs map[string]struct{}, hiddenAgentIDs map[string]struct{}, err error) {
+	servers, err := s.ListServers(ctx, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	hiddenServerIDs = make(map[string]struct{})
+	hiddenBoundAgents := make(map[string]struct{})
+	publicBoundAgents := make(map[string]struct{})
+
+	for _, srv := range servers {
+		agentID := strings.TrimSpace(srv.BoundAgentID)
+		if srv.Hidden {
+			hiddenServerIDs[srv.ID] = struct{}{}
+			if agentID != "" {
+				hiddenBoundAgents[agentID] = struct{}{}
+			}
+		} else if agentID != "" {
+			publicBoundAgents[agentID] = struct{}{}
+		}
+	}
+
+	hiddenAgentIDs = make(map[string]struct{}, len(hiddenBoundAgents))
+	for agentID := range hiddenBoundAgents {
+		if _, sharedWithPublic := publicBoundAgents[agentID]; !sharedWithPublic {
+			hiddenAgentIDs[agentID] = struct{}{}
+		}
+	}
+	return hiddenServerIDs, hiddenAgentIDs, nil
 }
 
 // ListServersForProbe returns all enabled targets assigned to probeNodeID (or with empty probeNodeIds = all probes).
@@ -68,7 +101,7 @@ func (s *Store) GetServer(ctx context.Context, id string) (*model.ServerTarget, 
 	row := s.readDB.QueryRowContext(ctx, `
 SELECT id, name, group_name, host, tcp_port, http_url,
        enable_tcp, enable_icmp, enable_trace, enable_http,
-       probe_node_ids_json, bound_agent_id, enabled, sort_order, tags_json,
+       probe_node_ids_json, bound_agent_id, enabled, hidden, sort_order, tags_json,
        created_at, updated_at
 FROM servers WHERE id = ?`, id)
 
@@ -176,7 +209,7 @@ func (s *Store) UpdateServer(ctx context.Context, srv model.ServerTarget) (model
 UPDATE servers
 SET name = ?, group_name = ?, host = ?, tcp_port = ?, http_url = ?,
     enable_tcp = ?, enable_icmp = ?, enable_trace = ?, enable_http = ?,
-    probe_node_ids_json = ?, bound_agent_id = ?, enabled = ?, sort_order = ?, tags_json = ?,
+    probe_node_ids_json = ?, bound_agent_id = ?, enabled = ?, hidden = ?, sort_order = ?, tags_json = ?,
     updated_at = ?
 WHERE id = ?`,
 		srv.Name, srv.GroupName, srv.Host, srv.TCPPort, srv.HTTPURL,
@@ -184,6 +217,7 @@ WHERE id = ?`,
 		marshalJSONOrDefault(srv.ProbeNodeIDs, "[]"),
 		nullIfEmpty(srv.BoundAgentID),
 		boolToInt(srv.Enabled),
+		boolToInt(srv.Hidden),
 		srv.SortOrder,
 		marshalJSONOrDefault(srv.Tags, "[]"),
 		srv.UpdatedAt,
@@ -220,14 +254,15 @@ func insertServerTx(ctx context.Context, ex sqlExecer, srv model.ServerTarget) e
 INSERT INTO servers (
 	id, name, group_name, host, tcp_port, http_url,
 	enable_tcp, enable_icmp, enable_trace, enable_http,
-	probe_node_ids_json, bound_agent_id, enabled, sort_order, tags_json,
+	probe_node_ids_json, bound_agent_id, enabled, hidden, sort_order, tags_json,
 	created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		srv.ID, srv.Name, srv.GroupName, srv.Host, srv.TCPPort, srv.HTTPURL,
 		boolToInt(srv.EnableTCP), boolToInt(srv.EnableICMP), boolToInt(srv.EnableTrace), boolToInt(srv.EnableHTTP),
 		marshalJSONOrDefault(srv.ProbeNodeIDs, "[]"),
 		nullIfEmpty(srv.BoundAgentID),
 		boolToInt(srv.Enabled),
+		boolToInt(srv.Hidden),
 		srv.SortOrder,
 		marshalJSONOrDefault(srv.Tags, "[]"),
 		srv.CreatedAt, srv.UpdatedAt,
@@ -259,14 +294,14 @@ func normalizeServerTarget(srv model.ServerTarget) model.ServerTarget {
 
 func scanServerTarget(sc rowScanner) (model.ServerTarget, error) {
 	var srv model.ServerTarget
-	var enableTCP, enableICMP, enableTrace, enableHTTP, enabled int
+	var enableTCP, enableICMP, enableTrace, enableHTTP, enabled, hidden int
 	var probeIDsJSON, tagsJSON string
 	var boundAgent sql.NullString
 
 	if err := sc.Scan(
 		&srv.ID, &srv.Name, &srv.GroupName, &srv.Host, &srv.TCPPort, &srv.HTTPURL,
 		&enableTCP, &enableICMP, &enableTrace, &enableHTTP,
-		&probeIDsJSON, &boundAgent, &enabled, &srv.SortOrder, &tagsJSON,
+		&probeIDsJSON, &boundAgent, &enabled, &hidden, &srv.SortOrder, &tagsJSON,
 		&srv.CreatedAt, &srv.UpdatedAt,
 	); err != nil {
 		return model.ServerTarget{}, err
@@ -276,6 +311,7 @@ func scanServerTarget(sc rowScanner) (model.ServerTarget, error) {
 	srv.EnableTrace = intToBool(enableTrace)
 	srv.EnableHTTP = intToBool(enableHTTP)
 	srv.Enabled = intToBool(enabled)
+	srv.Hidden = intToBool(hidden)
 	if boundAgent.Valid {
 		srv.BoundAgentID = boundAgent.String
 	}

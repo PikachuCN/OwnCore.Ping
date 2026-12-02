@@ -306,11 +306,12 @@ func scanReportTimeWindow(sc rowScanner) (model.ReportTimeWindow, error) {
 
 // TimeWindowAnalysisQuery specifies filters for real-time time-window ping comparison.
 type TimeWindowAnalysisQuery struct {
-	ProbeNodeID string
-	Range       string
-	DayType     string
-	GroupName   string
-	ServerID    string
+	ProbeNodeID   string
+	Range         string
+	DayType       string
+	GroupName     string
+	ServerID      string
+	IncludeHidden bool
 }
 
 type windowStatAccum struct {
@@ -728,6 +729,15 @@ func (s *Store) BuildTimeWindowAnalysis(ctx context.Context, q TimeWindowAnalysi
 	if err != nil {
 		return nil, err
 	}
+	if !q.IncludeHidden {
+		visible := make([]model.ServerTarget, 0, len(allEnabledServers))
+		for _, srv := range allEnabledServers {
+			if !srv.Hidden {
+				visible = append(visible, srv)
+			}
+		}
+		allEnabledServers = visible
+	}
 
 	groupSet := make(map[string]struct{})
 	for _, srv := range allEnabledServers {
@@ -753,7 +763,9 @@ func (s *Store) BuildTimeWindowAnalysis(ctx context.Context, q TimeWindowAnalysi
 		}
 		if !found {
 			if srv, gErr := s.GetServer(ctx, serverID); gErr == nil && srv != nil {
-				selectedServers = append(selectedServers, *srv)
+				if q.IncludeHidden || !srv.Hidden {
+					selectedServers = append(selectedServers, *srv)
+				}
 			}
 		}
 	} else {
@@ -1005,6 +1017,7 @@ func (s *Store) BuildTimeWindowAnalysis(ctx context.Context, q TimeWindowAnalysi
 			ServerID:         srv.ID,
 			ServerName:       srv.Name,
 			GroupName:        srv.GroupName,
+			Hidden:           q.IncludeHidden && srv.Hidden,
 			Host:             srv.Host,
 			ResolvedIP:       srvResolvedIP[srv.ID],
 			TCPPort:          srv.TCPPort,
@@ -2176,14 +2189,17 @@ WHERE window_id = ? AND report_date = ? AND probe_node_id = ?`,
 
 // WindowReportListFilter narrows archived window report queries.
 type WindowReportListFilter struct {
-	ProbeNodeID string
-	WindowID    string
-	DateFrom    string
-	DateTo      string
-	Limit       int
+	ProbeNodeID    string
+	WindowID       string
+	DateFrom       string
+	DateTo         string
+	Limit          int
+	IncludeServers bool
+	NoLimit        bool
 }
 
-// ListWindowReports returns compact archived window reports (excluding heavy timeline & server arrays) and total count.
+// ListWindowReports returns compact archived window reports (excluding heavy timeline & server arrays
+// unless filter.IncludeServers is set) and total count.
 func (s *Store) ListWindowReports(ctx context.Context, filter WindowReportListFilter) ([]model.WindowReport, int, error) {
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 5)
@@ -2223,6 +2239,10 @@ func (s *Store) ListWindowReports(ctx context.Context, filter WindowReportListFi
 		limit = 500
 	}
 
+	serversCol := ""
+	if filter.IncludeServers {
+		serversCol = ", servers_json"
+	}
 	query := `
 SELECT id, window_id, window_name, window_slug, start_time, end_time, timezone,
        report_date, is_weekend, probe_node_id, probe_node_name, from_unix, to_unix,
@@ -2231,9 +2251,13 @@ SELECT id, window_id, window_name, window_slug, start_time, end_time, timezone,
        overall_jitter_ms, overall_loss_pct, total_outages, total_route_changes,
        stability_score, stability_grade, vs_baseline_json, vs_yesterday_json, vs_7d_avg_json,
        worst_server_id, worst_server_name, worst_delta_ms, worst_delta_pct,
-       summary, recommendations_json, created_at, updated_at
-FROM window_reports` + whereClause + ` ORDER BY report_date DESC, to_unix DESC, created_at DESC LIMIT ?`
-	queryArgs := append(append([]any{}, args...), limit)
+       summary, recommendations_json` + serversCol + `, created_at, updated_at
+FROM window_reports` + whereClause + ` ORDER BY report_date DESC, to_unix DESC, created_at DESC`
+	queryArgs := append([]any{}, args...)
+	if !filter.NoLimit {
+		query += ` LIMIT ?`
+		queryArgs = append(queryArgs, limit)
+	}
 
 	rows, err := s.readDB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
@@ -2243,13 +2267,274 @@ FROM window_reports` + whereClause + ` ORDER BY report_date DESC, to_unix DESC, 
 
 	out := make([]model.WindowReport, 0)
 	for rows.Next() {
-		rep, scanErr := scanWindowReportCompact(rows)
+		var rep model.WindowReport
+		var scanErr error
+		if filter.IncludeServers {
+			rep, scanErr = scanWindowReportWithServers(rows)
+		} else {
+			rep, scanErr = scanWindowReportCompact(rows)
+		}
 		if scanErr != nil {
 			return nil, 0, scanErr
 		}
 		out = append(out, rep)
 	}
 	return out, total, rows.Err()
+}
+
+// PruneHiddenServersFromWindowReport removes hidden servers from an archived WindowReport
+// and recomputes all aggregate metrics, deltas, worst server, summary, recommendations, and
+// (when rebuildTimeline is true) the timeline strictly from remaining visible servers.
+// If the original report had servers and zero visible servers remain, returns (nil, false).
+func (s *Store) PruneHiddenServersFromWindowReport(
+	ctx context.Context,
+	rep *model.WindowReport,
+	hiddenServerIDs map[string]struct{},
+	rebuildTimeline bool,
+) (*model.WindowReport, bool) {
+	if rep == nil {
+		return nil, false
+	}
+	cp := *rep
+	if len(rep.Recommendations) > 0 {
+		cp.Recommendations = append([]string(nil), rep.Recommendations...)
+	}
+	if len(rep.Servers) > 0 {
+		cp.Servers = append([]model.WindowReportServerStat(nil), rep.Servers...)
+	}
+	if len(rep.Timeline) > 0 {
+		cp.Timeline = append([]model.TimelinePoint(nil), rep.Timeline...)
+	}
+	if len(hiddenServerIDs) == 0 {
+		return &cp, true
+	}
+
+	if len(cp.Servers) == 0 {
+		if cp.WorstDegradedServerID != "" {
+			if _, hidden := hiddenServerIDs[cp.WorstDegradedServerID]; hidden {
+				return nil, false
+			}
+		}
+		if !rebuildTimeline {
+			cp.Timeline = nil
+		}
+		return &cp, true
+	}
+
+	kept := make([]model.WindowReportServerStat, 0, len(cp.Servers))
+	visibleIDs := make([]string, 0, len(cp.Servers))
+	removed := 0
+	for _, st := range cp.Servers {
+		if _, hidden := hiddenServerIDs[st.ServerID]; hidden {
+			removed++
+			continue
+		}
+		st.Hidden = false
+		kept = append(kept, st)
+		if st.ServerID != "" {
+			visibleIDs = append(visibleIDs, st.ServerID)
+		}
+	}
+
+	if len(kept) == 0 {
+		return nil, false
+	}
+
+	timelineEnd := cp.ToUnix - 1
+	if timelineEnd <= cp.FromUnix {
+		timelineEnd = cp.ToUnix
+	}
+
+	if removed == 0 {
+		if rebuildTimeline && len(visibleIDs) > 0 {
+			if tl, err := s.QueryTimelineForServers(ctx, visibleIDs, cp.ProbeNodeID, cp.FromUnix, timelineEnd, 72); err == nil && len(tl) > 0 {
+				cp.Timeline = tl
+			}
+		} else if !rebuildTimeline {
+			cp.Timeline = nil
+		}
+		return &cp, true
+	}
+
+	cp.Servers = kept
+
+	var (
+		totalSamples, totalOk, totalOutages, totalRoutes int
+		maxMs                                            float64
+		sumAvg, sumP95, sumJit, sumLoss, sumScore        float64
+		latServers, p95Servers, activeServers            int
+	)
+	for _, st := range kept {
+		totalSamples += st.SampleCount
+		totalOk += st.OkCount
+		totalOutages += st.OutageCount
+		totalRoutes += st.RouteChangeCount
+		if st.LatencyMaxMs > maxMs {
+			maxMs = st.LatencyMaxMs
+		}
+		if st.LatencyAvgMs > 0 {
+			sumAvg += st.LatencyAvgMs
+			latServers++
+		}
+		if st.LatencyP95Ms > 0 {
+			sumP95 += st.LatencyP95Ms
+			p95Servers++
+		}
+		if st.SampleCount > 0 {
+			sumJit += st.JitterAvgMs
+			sumLoss += st.LossAvgPct
+			sumScore += st.StabilityScore
+			activeServers++
+		}
+	}
+
+	cp.ServerCount = len(kept)
+	cp.TotalSamples = totalSamples
+	cp.TotalOutages = totalOutages
+	cp.TotalRouteChanges = totalRoutes
+	cp.OverallMaxLatencyMs = round2(maxMs)
+
+	if totalSamples > 0 {
+		cp.OverallUptimePct = round2((float64(totalOk) / float64(totalSamples)) * 100.0)
+	} else {
+		cp.OverallUptimePct = 0
+	}
+	if latServers > 0 {
+		cp.OverallAvgLatencyMs = round2(sumAvg / float64(latServers))
+	} else {
+		cp.OverallAvgLatencyMs = 0
+	}
+	if p95Servers > 0 {
+		cp.OverallP95LatencyMs = round2(sumP95 / float64(p95Servers))
+	} else {
+		cp.OverallP95LatencyMs = 0
+	}
+	if activeServers > 0 {
+		cp.OverallJitterMs = round2(sumJit / float64(activeServers))
+		cp.OverallAvgLossPct = round2(sumLoss / float64(activeServers))
+		cp.StabilityScore = round1(sumScore / float64(activeServers))
+		cp.StabilityGrade = model.GradeForScore(cp.StabilityScore)
+	} else {
+		cp.OverallJitterMs = 0
+		cp.OverallAvgLossPct = 0
+		cp.StabilityScore = 0
+		cp.StabilityGrade = model.GradePoor
+	}
+
+	cp.VsBaseline = aggregateServerMetricDelta(
+		kept, rep.VsBaseline.ReferenceLabel, cp.TotalSamples,
+		cp.OverallAvgLatencyMs, cp.OverallP95LatencyMs, cp.OverallJitterMs, cp.OverallAvgLossPct, cp.OverallUptimePct, cp.StabilityScore,
+		func(st model.WindowReportServerStat) model.MetricDelta { return st.VsBaseline },
+	)
+	cp.VsYesterday = aggregateServerMetricDelta(
+		kept, rep.VsYesterday.ReferenceLabel, cp.TotalSamples,
+		cp.OverallAvgLatencyMs, cp.OverallP95LatencyMs, cp.OverallJitterMs, cp.OverallAvgLossPct, cp.OverallUptimePct, cp.StabilityScore,
+		func(st model.WindowReportServerStat) model.MetricDelta { return st.VsYesterday },
+	)
+	cp.Vs7dAvg = aggregateServerMetricDelta(
+		kept, rep.Vs7dAvg.ReferenceLabel, cp.TotalSamples,
+		cp.OverallAvgLatencyMs, cp.OverallP95LatencyMs, cp.OverallJitterMs, cp.OverallAvgLossPct, cp.OverallUptimePct, cp.StabilityScore,
+		func(st model.WindowReportServerStat) model.MetricDelta { return st.Vs7dAvg },
+	)
+
+	var worstSrv *model.WindowReportServerStat
+	for i := range kept {
+		st := &kept[i]
+		if st.SampleCount == 0 || !st.VsBaseline.Available {
+			continue
+		}
+		if worstSrv == nil || isMoreDegradedDelta(st.VsBaseline, worstSrv.VsBaseline) {
+			worstSrv = st
+		}
+	}
+	cp.WorstDegradedServerID = ""
+	cp.WorstDegradedServerName = ""
+	cp.WorstDegradedDeltaMs = 0
+	cp.WorstDegradedDeltaPct = 0
+	if worstSrv != nil {
+		cp.WorstDegradedServerID = worstSrv.ServerID
+		cp.WorstDegradedServerName = worstSrv.ServerName
+		cp.WorstDegradedDeltaMs = worstSrv.VsBaseline.AvgMsDelta
+		cp.WorstDegradedDeltaPct = worstSrv.VsBaseline.AvgMsPct
+	}
+
+	cp.Summary, cp.Recommendations = buildWindowReportNarrative(&cp)
+
+	if rebuildTimeline {
+		tl, err := s.QueryTimelineForServers(ctx, visibleIDs, cp.ProbeNodeID, cp.FromUnix, timelineEnd, 72)
+		if err != nil || tl == nil {
+			cp.Timeline = []model.TimelinePoint{}
+		} else {
+			cp.Timeline = tl
+		}
+	} else {
+		cp.Timeline = nil
+	}
+
+	return &cp, true
+}
+
+func aggregateServerMetricDelta(
+	kept []model.WindowReportServerStat,
+	fallbackLabel string,
+	curSamples int,
+	curAvg, curP95, curJit, curLoss, curUptime, curScore float64,
+	pick func(model.WindowReportServerStat) model.MetricDelta,
+) model.MetricDelta {
+	label := fallbackLabel
+	var (
+		refCount, avgCount, p95Count                                         int
+		sumRefAvg, sumRefP95, sumRefJit, sumRefLoss, sumRefUp, sumRefScore   float64
+	)
+	for _, st := range kept {
+		d := pick(st)
+		if label == "" && d.ReferenceLabel != "" {
+			label = d.ReferenceLabel
+		}
+		if !d.Available {
+			continue
+		}
+		if d.ReferenceLabel != "" {
+			label = d.ReferenceLabel
+		}
+		refCount++
+		if d.RefAvgMs > 0 {
+			sumRefAvg += d.RefAvgMs
+			avgCount++
+		}
+		if d.RefP95Ms > 0 {
+			sumRefP95 += d.RefP95Ms
+			p95Count++
+		}
+		sumRefJit += d.RefJitterMs
+		sumRefLoss += d.RefLossPct
+		sumRefUp += d.RefUptimePct
+		sumRefScore += d.RefScore
+	}
+	if curSamples <= 0 || refCount == 0 {
+		return model.MetricDelta{
+			Available:      false,
+			ReferenceLabel: label,
+			Severity:       model.DeltaSeverityStable,
+		}
+	}
+	var refAvg, refP95 float64
+	if avgCount > 0 {
+		refAvg = sumRefAvg / float64(avgCount)
+	}
+	if p95Count > 0 {
+		refP95 = sumRefP95 / float64(p95Count)
+	}
+	return model.ComputeMetricDelta(
+		label,
+		curAvg, curP95, curJit, curLoss, curUptime, curScore,
+		refAvg, refP95,
+		sumRefJit/float64(refCount),
+		sumRefLoss/float64(refCount),
+		sumRefUp/float64(refCount),
+		sumRefScore/float64(refCount),
+		refCount,
+	)
 }
 
 // GetWindowReport loads a complete archived window report including Timeline and Servers details.
@@ -2367,6 +2652,34 @@ func scanWindowReportCompact(sc rowScanner) (model.WindowReport, error) {
 	}
 	r.IsWeekend = intToBool(isWeekend)
 	decodeWindowReportDeltas(&r, baseJSON, yestJSON, avg7JSON, recsJSON)
+	return r, nil
+}
+
+func scanWindowReportWithServers(sc rowScanner) (model.WindowReport, error) {
+	var r model.WindowReport
+	var isWeekend int
+	var baseJSON, yestJSON, avg7JSON, recsJSON, serversJSON string
+	if err := sc.Scan(
+		&r.ID, &r.WindowID, &r.WindowName, &r.WindowSlug, &r.StartTime, &r.EndTime, &r.Timezone,
+		&r.ReportDate, &isWeekend, &r.ProbeNodeID, &r.ProbeNodeName, &r.FromUnix, &r.ToUnix,
+		&r.TriggerSource, &r.NotifyStatus, &r.NotifyError, &r.ServerCount, &r.TotalSamples,
+		&r.OverallUptimePct, &r.OverallAvgLatencyMs, &r.OverallP95LatencyMs, &r.OverallMaxLatencyMs,
+		&r.OverallJitterMs, &r.OverallAvgLossPct, &r.TotalOutages, &r.TotalRouteChanges,
+		&r.StabilityScore, &r.StabilityGrade, &baseJSON, &yestJSON, &avg7JSON,
+		&r.WorstDegradedServerID, &r.WorstDegradedServerName, &r.WorstDegradedDeltaMs, &r.WorstDegradedDeltaPct,
+		&r.Summary, &recsJSON, &serversJSON, &r.CreatedAt, &r.UpdatedAt,
+	); err != nil {
+		return model.WindowReport{}, err
+	}
+	r.IsWeekend = intToBool(isWeekend)
+	decodeWindowReportDeltas(&r, baseJSON, yestJSON, avg7JSON, recsJSON)
+	r.Servers = []model.WindowReportServerStat{}
+	if serversJSON != "" {
+		_ = json.Unmarshal([]byte(serversJSON), &r.Servers)
+	}
+	if r.Servers == nil {
+		r.Servers = []model.WindowReportServerStat{}
+	}
 	return r, nil
 }
 

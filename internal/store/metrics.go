@@ -1123,7 +1123,15 @@ WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
 
 // ListAggregatedServers constructs the dashboard server list for either "all" vantage points
 // or a single specific probeNodeID, including 24h uptime, sparklines, route info, and bound agent info.
+// Includes hidden servers for backward compatibility with internal callers and admin views.
 func (s *Store) ListAggregatedServers(ctx context.Context, probeNodeID string) ([]model.AggregatedServerView, error) {
+	return s.ListAggregatedServersWithOptions(ctx, probeNodeID, true)
+}
+
+// ListAggregatedServersWithOptions constructs the dashboard server list for either "all" vantage points
+// or a single specific probeNodeID. When includeHidden is false, servers marked Hidden=true are excluded
+// prior to aggregation and ranking.
+func (s *Store) ListAggregatedServersWithOptions(ctx context.Context, probeNodeID string, includeHidden bool) ([]model.AggregatedServerView, error) {
 	probeNodeID = strings.TrimSpace(probeNodeID)
 	if probeNodeID == "" {
 		probeNodeID = "all"
@@ -1132,6 +1140,18 @@ func (s *Store) ListAggregatedServers(ctx context.Context, probeNodeID string) (
 	servers, err := s.ListServers(ctx, true)
 	if err != nil {
 		return nil, err
+	}
+	if !includeHidden {
+		visible := make([]model.ServerTarget, 0, len(servers))
+		for _, srv := range servers {
+			if !srv.Hidden {
+				visible = append(visible, srv)
+			}
+		}
+		servers = visible
+	}
+	if len(servers) == 0 {
+		return []model.AggregatedServerView{}, nil
 	}
 	nodes, err := s.ListNodes(ctx, "all")
 	if err != nil {
@@ -1293,7 +1313,16 @@ func (s *Store) GetServerDetail(ctx context.Context, serverID, probeNodeID, rang
 
 // BuildStabilityReport computes comprehensive per-server and overall stability statistics
 // over a report window ("24h", "7d", "30d", "90d") for all probes or one probeNodeID.
+// Includes hidden servers for backward compatibility with internal callers and admin views.
 func (s *Store) BuildStabilityReport(ctx context.Context, probeNodeID, rangeStr string) (*model.StabilitySummary, error) {
+	return s.BuildStabilityReportWithOptions(ctx, probeNodeID, rangeStr, true)
+}
+
+// BuildStabilityReportWithOptions computes comprehensive per-server and overall stability statistics
+// over a report window ("24h", "7d", "30d", "90d") for all probes or one probeNodeID.
+// When includeHidden is false, hidden servers, their samples in the global timeline, and alert events
+// targeting hidden servers or exclusively-hidden bound agents are strictly excluded.
+func (s *Store) BuildStabilityReportWithOptions(ctx context.Context, probeNodeID, rangeStr string, includeHidden bool) (*model.StabilitySummary, error) {
 	probeNodeID = strings.TrimSpace(probeNodeID)
 	if probeNodeID == "" {
 		probeNodeID = "all"
@@ -1317,17 +1346,62 @@ func (s *Store) BuildStabilityReport(ctx context.Context, probeNodeID, rangeStr 
 		return nil, err
 	}
 
+	var hiddenServerIDs, hiddenAgentIDs map[string]struct{}
+	if !includeHidden {
+		hiddenServerIDs, hiddenAgentIDs, err = s.ListHiddenAccessScope(ctx)
+		if err != nil {
+			return nil, err
+		}
+		visible := make([]model.ServerTarget, 0, len(servers))
+		for _, srv := range servers {
+			if !srv.Hidden {
+				visible = append(visible, srv)
+			}
+		}
+		servers = visible
+	}
+
 	traceStats, err := s.loadTraceWindowStats(ctx, probeNodeID, fromUnix, toUnix)
 	if err != nil {
 		return nil, err
 	}
 
-	recentEvents, err := s.ListAlertEvents(ctx, 100, "", fromUnix)
-	if err != nil {
-		return nil, err
+	var recentEvents []model.AlertEvent
+	if !includeHidden {
+		rawEvents, evErr := s.ListAlertEvents(ctx, 300, "", fromUnix)
+		if evErr != nil {
+			return nil, evErr
+		}
+		recentEvents = make([]model.AlertEvent, 0, len(rawEvents))
+		for _, ev := range rawEvents {
+			if _, hidden := hiddenServerIDs[ev.TargetID]; hidden {
+				continue
+			}
+			if _, hidden := hiddenAgentIDs[ev.TargetID]; hidden {
+				continue
+			}
+			recentEvents = append(recentEvents, ev)
+			if len(recentEvents) >= 100 {
+				break
+			}
+		}
+	} else {
+		recentEvents, err = s.ListAlertEvents(ctx, 100, "", fromUnix)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	globalTimeline, err := s.QueryTimeline(ctx, "", probeNodeID, fromUnix, toUnix, 96)
+	var globalTimeline []model.TimelinePoint
+	if !includeHidden {
+		visibleIDs := make([]string, 0, len(servers))
+		for _, srv := range servers {
+			visibleIDs = append(visibleIDs, srv.ID)
+		}
+		globalTimeline, err = s.QueryTimelineForServers(ctx, visibleIDs, probeNodeID, fromUnix, toUnix, 96)
+	} else {
+		globalTimeline, err = s.QueryTimeline(ctx, "", probeNodeID, fromUnix, toUnix, 96)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1427,6 +1501,9 @@ func (s *Store) BuildStabilityReport(ctx context.Context, probeNodeID, rangeStr 
 		tl, tlErr := s.QueryTimeline(ctx, srv.ID, probeNodeID, fromUnix, toUnix, 48)
 		if tlErr == nil {
 			st.Timeline = tl
+		}
+		if includeHidden {
+			st.Hidden = srv.Hidden
 		}
 
 		serverStats = append(serverStats, st)

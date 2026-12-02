@@ -9,6 +9,7 @@ import {
   Copy,
   FileJson,
   FileText,
+  Lock,
   RefreshCw,
   Server,
   ShieldAlert,
@@ -76,6 +77,7 @@ import {
 interface WindowArchivesPanelProps {
   probeId: string
   theme: ThemeMode
+  authenticated?: boolean
   onNotify: (
     type: 'info' | 'success' | 'warning' | 'error',
     title: string,
@@ -363,6 +365,7 @@ function buildArchiveMarkdown(
 export function WindowArchivesPanel({
   probeId,
   theme,
+  authenticated = false,
   onNotify,
 }: WindowArchivesPanelProps) {
   const { maskHost, maskIP, maskIpPort, maskText, privacyMode } = usePrivacy()
@@ -418,7 +421,7 @@ export function WindowArchivesPanel({
     } finally {
       setLoadingList(false)
     }
-  }, [probeId, windowFilter, dateFrom, dateTo, privacyMode, onNotify])
+  }, [probeId, windowFilter, dateFrom, dateTo, privacyMode, authenticated, onNotify])
 
   useEffect(() => {
     void fetchArchives()
@@ -447,7 +450,7 @@ export function WindowArchivesPanel({
     return () => {
       cancelled = true
     }
-  }, [selectedId, privacyMode, onNotify])
+  }, [selectedId, privacyMode, authenticated, onNotify])
 
   const windowFilterOptions = useMemo(
     () => [
@@ -749,6 +752,16 @@ export function WindowArchivesPanel({
             <span className="max-w-[140px] truncate font-medium text-zinc-900 dark:text-zinc-100">
               {maskText(s.serverName)}
             </span>
+            {authenticated && s.hidden && (
+              <Badge
+                tone="violet"
+                size="xs"
+                title="仅管理员登录后可见，未登录访客不可见"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                <span>私密</span>
+              </Badge>
+            )}
             {s.primaryCarrier && (
               <Badge tone="neutral" size="xs">
                 {s.primaryCarrier}

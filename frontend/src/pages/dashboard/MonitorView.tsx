@@ -14,6 +14,7 @@ import {
   Globe,
   LayoutGrid,
   List,
+  Lock,
   Radio,
   Server,
   ShieldCheck,
@@ -77,6 +78,7 @@ interface MonitorViewProps {
   probeId: string
   theme: ThemeMode
   refreshNonce: number
+  authenticated?: boolean
   onOpenReport: () => void
   onNotify: (
     type: 'info' | 'success' | 'warning' | 'error',
@@ -94,6 +96,7 @@ export function MonitorView({
   probeId,
   theme,
   refreshNonce,
+  authenticated = false,
   onOpenReport,
   onNotify,
 }: MonitorViewProps) {
@@ -140,7 +143,7 @@ export function MonitorView({
     return () => {
       cancelled = true
     }
-  }, [probeId, range, focusedServerId, countryParam, refreshNonce, onNotify])
+  }, [probeId, range, focusedServerId, countryParam, refreshNonce, authenticated, onNotify])
 
   const allServers = data?.servers ?? []
 
@@ -473,16 +476,26 @@ export function MonitorView({
         )}
       >
         <td className="px-3 py-1.5">
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <span
               className={cn(
                 'h-2 w-2 shrink-0 rounded-full',
                 s.reachable ? 'bg-emerald-500' : 'bg-rose-500',
               )}
             />
-            <span className="max-w-[175px] truncate font-medium text-zinc-900 dark:text-zinc-100">
+            <span className="max-w-[160px] truncate font-medium text-zinc-900 dark:text-zinc-100">
               {maskText(s.server.name)}
             </span>
+            {authenticated && s.server.hidden && (
+              <Badge
+                tone="violet"
+                size="xs"
+                title="仅管理员登录后可见，未登录访客不可见"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                <span>私密</span>
+              </Badge>
+            )}
           </div>
           <div className="truncate pl-3.5 font-mono-code text-[10px] text-zinc-400 dark:text-zinc-500">
             {maskHost(s.server.host)}
@@ -633,6 +646,16 @@ export function MonitorView({
               <h3 className="truncate text-[12.5px] font-semibold text-zinc-950 dark:text-zinc-50">
                 {maskText(s.server.name)}
               </h3>
+              {authenticated && s.server.hidden && (
+                <Badge
+                  tone="violet"
+                  size="xs"
+                  title="仅管理员登录后可见，未登录访客不可见"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  <span>私密</span>
+                </Badge>
+              )}
               {active && (
                 <Badge tone="accent" size="xs">
                   曲线聚焦
@@ -1056,6 +1079,16 @@ export function MonitorView({
                     ? `${activeRegionBucket.label} · 延迟与丢包聚合曲线 (${range})`
                     : `全局平均/P95 延迟与丢包复合曲线 (${range})`}
               </span>
+              {authenticated && focusedServer?.server.hidden && (
+                <Badge
+                  tone="violet"
+                  size="xs"
+                  title="仅管理员登录后可见，未登录访客不可见"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  <span>私密</span>
+                </Badge>
+              )}
               {activeRegionBucket && (
                 <Badge tone="accent" dot size="xs" className="num-tabular">
                   地区聚合：{activeRegionBucket.label} ({activeRegionBucket.count} 台)

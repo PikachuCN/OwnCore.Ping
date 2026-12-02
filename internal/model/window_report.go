@@ -422,6 +422,7 @@ type ServerWindowBreakdown struct {
 	ServerID         string                  `json:"serverId"`
 	ServerName       string                  `json:"serverName"`
 	GroupName        string                  `json:"groupName,omitempty"`
+	Hidden           bool                    `json:"hidden,omitempty"`
 	Host             string                  `json:"host"`
 	ResolvedIP       string                  `json:"resolvedIp,omitempty"`
 	TCPPort          int                     `json:"tcpPort"`
@@ -471,6 +472,7 @@ type WindowReportServerStat struct {
 	ServerID         string      `json:"serverId"`
 	ServerName       string      `json:"serverName"`
 	GroupName        string      `json:"groupName,omitempty"`
+	Hidden           bool        `json:"hidden,omitempty"`
 	Host             string      `json:"host"`
 	ResolvedIP       string      `json:"resolvedIp,omitempty"`
 	TCPPort          int         `json:"tcpPort"`

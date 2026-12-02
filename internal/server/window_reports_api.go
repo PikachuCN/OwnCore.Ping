@@ -61,6 +61,7 @@ func (s *Server) handleDashboardListReportWindows(w http.ResponseWriter, r *http
 func (s *Server) handleDashboardWindowAnalysis(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := parseWindowAnalysisQuery(r)
+	q.IncludeHidden = isAdminAuthenticated(ctx)
 	analysis, err := s.store.BuildTimeWindowAnalysis(ctx, q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成分时段对比分析失败")
@@ -77,6 +78,7 @@ func (s *Server) handleDashboardWindowAnalysis(w http.ResponseWriter, r *http.Re
 func (s *Server) handleDashboardWindowAnalysisExport(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := parseWindowAnalysisQuery(r)
+	q.IncludeHidden = isAdminAuthenticated(ctx)
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
 		format = "md"
@@ -117,20 +119,102 @@ func (s *Server) handleDashboardWindowAnalysisExport(w http.ResponseWriter, r *h
 	_, _ = w.Write([]byte(md))
 }
 
+func stampWindowReportServerVisibility(rep *model.WindowReport, hiddenServerIDs map[string]struct{}) {
+	if rep == nil || len(rep.Servers) == 0 {
+		return
+	}
+	for i := range rep.Servers {
+		_, rep.Servers[i].Hidden = hiddenServerIDs[rep.Servers[i].ServerID]
+	}
+}
+
+func filterNonHiddenServers(servers []model.ServerTarget) []model.ServerTarget {
+	if len(servers) == 0 {
+		return servers
+	}
+	out := make([]model.ServerTarget, 0, len(servers))
+	for _, srv := range servers {
+		if !srv.Hidden {
+			out = append(out, srv)
+		}
+	}
+	return out
+}
+
 func (s *Server) handleDashboardListWindowArchives(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
+	privacy := isPrivacyEnforced(ctx)
 	filter := parseWindowArchiveFilter(r)
+
+	if !authed {
+		hiddenServerIDs, _, scopeErr := s.store.ListHiddenAccessScope(ctx)
+		if scopeErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取服务器可见范围失败")
+			return
+		}
+		if len(hiddenServerIDs) > 0 {
+			fullFilter := filter
+			fullFilter.IncludeServers = true
+			fullFilter.NoLimit = true
+			rawReports, _, err := s.store.ListWindowReports(ctx, fullFilter)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "查询归档时段报告失败")
+				return
+			}
+			limit := filter.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			if limit > 500 {
+				limit = 500
+			}
+			var knownServers []model.ServerTarget
+			if privacy {
+				allKnown, _ := s.store.ListServers(ctx, false)
+				knownServers = filterNonHiddenServers(allKnown)
+			}
+			visibleReports := make([]model.WindowReport, 0, limit)
+			visibleTotal := 0
+			for i := range rawReports {
+				pruned, ok := s.store.PruneHiddenServersFromWindowReport(ctx, &rawReports[i], hiddenServerIDs, false)
+				if !ok || pruned == nil {
+					continue
+				}
+				visibleTotal++
+				if len(visibleReports) < limit {
+					if privacy {
+						pruned = maskWindowReportWithServers(pruned, knownServers)
+					} else {
+						pruned.PrivacyEnforced = false
+					}
+					pruned.Servers = nil
+					pruned.Timeline = nil
+					visibleReports = append(visibleReports, *pruned)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"reports":         visibleReports,
+				"total":           visibleTotal,
+				"privacyEnforced": privacy,
+			})
+			return
+		}
+	}
+
 	reports, total, err := s.store.ListWindowReports(ctx, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "查询归档时段报告失败")
 		return
 	}
-	privacy := isPrivacyEnforced(ctx)
 	if reports == nil {
 		reports = []model.WindowReport{}
 	}
 	if privacy {
 		knownServers, _ := s.store.ListServers(ctx, false)
+		if !authed {
+			knownServers = filterNonHiddenServers(knownServers)
+		}
 		masked := make([]model.WindowReport, len(reports))
 		for i := range reports {
 			masked[i] = *maskWindowReportWithServers(&reports[i], knownServers)
@@ -150,6 +234,7 @@ func (s *Server) handleDashboardListWindowArchives(w http.ResponseWriter, r *htt
 
 func (s *Server) handleDashboardGetWindowArchive(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "缺少归档报告 ID")
@@ -164,8 +249,28 @@ func (s *Server) handleDashboardGetWindowArchive(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusInternalServerError, "读取归档时段报告失败")
 		return
 	}
+	hiddenServerIDs, _, scopeErr := s.store.ListHiddenAccessScope(ctx)
+	if scopeErr != nil {
+		writeError(w, http.StatusInternalServerError, "读取服务器可见范围失败")
+		return
+	}
+	if !authed {
+		if len(hiddenServerIDs) > 0 {
+			pruned, ok := s.store.PruneHiddenServersFromWindowReport(ctx, rep, hiddenServerIDs, true)
+			if !ok || pruned == nil {
+				writeError(w, http.StatusNotFound, "未找到归档时段报告")
+				return
+			}
+			rep = pruned
+		}
+	} else {
+		stampWindowReportServerVisibility(rep, hiddenServerIDs)
+	}
 	if isPrivacyEnforced(ctx) {
 		knownServers, _ := s.store.ListServers(ctx, false)
+		if !authed {
+			knownServers = filterNonHiddenServers(knownServers)
+		}
 		rep = maskWindowReportWithServers(rep, knownServers)
 	} else {
 		rep.PrivacyEnforced = false
@@ -175,6 +280,7 @@ func (s *Server) handleDashboardGetWindowArchive(w http.ResponseWriter, r *http.
 
 func (s *Server) handleDashboardExportWindowArchive(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	authed := isAdminAuthenticated(ctx)
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "缺少归档报告 ID")
@@ -194,8 +300,28 @@ func (s *Server) handleDashboardExportWindowArchive(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusInternalServerError, "导出归档时段报告失败")
 		return
 	}
+	hiddenServerIDs, _, scopeErr := s.store.ListHiddenAccessScope(ctx)
+	if scopeErr != nil {
+		writeError(w, http.StatusInternalServerError, "读取服务器可见范围失败")
+		return
+	}
+	if !authed {
+		if len(hiddenServerIDs) > 0 {
+			pruned, ok := s.store.PruneHiddenServersFromWindowReport(ctx, rep, hiddenServerIDs, true)
+			if !ok || pruned == nil {
+				writeError(w, http.StatusNotFound, "未找到归档时段报告")
+				return
+			}
+			rep = pruned
+		}
+	} else {
+		stampWindowReportServerVisibility(rep, hiddenServerIDs)
+	}
 	if isPrivacyEnforced(ctx) {
 		knownServers, _ := s.store.ListServers(ctx, false)
+		if !authed {
+			knownServers = filterNonHiddenServers(knownServers)
+		}
 		rep = maskWindowReportWithServers(rep, knownServers)
 	} else {
 		rep.PrivacyEnforced = false

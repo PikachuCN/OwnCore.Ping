@@ -17,6 +17,7 @@ import {
   FileJson,
   FileText,
   Globe,
+  Lock,
   Route,
   Server,
   ShieldAlert,
@@ -88,6 +89,7 @@ import { WindowArchivesPanel } from './WindowArchivesPanel'
 interface StabilityReportViewProps {
   probeId: string
   theme: ThemeMode
+  authenticated?: boolean
   onNotify: (
     type: 'info' | 'success' | 'warning' | 'error',
     title: string,
@@ -213,6 +215,7 @@ function buildReportMarkdown(
 export function StabilityReportView({
   probeId,
   theme,
+  authenticated = false,
   onNotify,
 }: StabilityReportViewProps) {
   const { maskHost, maskIP, maskIpPort, maskText, privacyMode } = usePrivacy()
@@ -261,7 +264,7 @@ export function StabilityReportView({
     return () => {
       cancelled = true
     }
-  }, [probeId, range, privacyMode, onNotify])
+  }, [probeId, range, privacyMode, authenticated, onNotify])
 
   const servers = report?.servers ?? []
 
@@ -800,7 +803,12 @@ export function StabilityReportView({
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
         {modeHeader}
-        <WindowAnalysisPanel probeId={probeId} theme={theme} onNotify={onNotify} />
+        <WindowAnalysisPanel
+          probeId={probeId}
+          theme={theme}
+          authenticated={authenticated}
+          onNotify={onNotify}
+        />
       </div>
     )
   }
@@ -809,7 +817,12 @@ export function StabilityReportView({
     return (
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
         {modeHeader}
-        <WindowArchivesPanel probeId={probeId} theme={theme} onNotify={onNotify} />
+        <WindowArchivesPanel
+          probeId={probeId}
+          theme={theme}
+          authenticated={authenticated}
+          onNotify={onNotify}
+        />
       </div>
     )
   }
@@ -901,6 +914,16 @@ export function StabilityReportView({
             <span className="max-w-[140px] truncate font-medium text-zinc-900 dark:text-zinc-100">
               {maskText(s.serverName)}
             </span>
+            {authenticated && s.hidden && (
+              <Badge
+                tone="violet"
+                size="xs"
+                title="仅管理员登录后可见，未登录访客不可见"
+              >
+                <Lock className="h-2.5 w-2.5" />
+                <span>私密</span>
+              </Badge>
+            )}
             {s.primaryCarrier && (
               <Badge tone="neutral" size="xs">
                 {s.primaryCarrier}
@@ -1697,6 +1720,16 @@ export function StabilityReportView({
                   <span className="truncate text-[12px] font-semibold text-zinc-900 dark:text-zinc-50">
                     {maskText(bestServer.serverName)}
                   </span>
+                  {authenticated && bestServer.hidden && (
+                    <Badge
+                      tone="violet"
+                      size="xs"
+                      title="仅管理员登录后可见，未登录访客不可见"
+                    >
+                      <Lock className="h-2.5 w-2.5" />
+                      <span>私密</span>
+                    </Badge>
+                  )}
                 </div>
                 <div className="num-tabular mt-1 flex flex-wrap items-center gap-x-2.5 text-[11px] text-zinc-500">
                   <span>可用率 {bestServer.uptimePct.toFixed(2)}%</span>
@@ -1758,6 +1791,16 @@ export function StabilityReportView({
                   <span className="truncate text-[12px] font-semibold text-zinc-900 dark:text-zinc-50">
                     {maskText(worstServer.serverName)}
                   </span>
+                  {authenticated && worstServer.hidden && (
+                    <Badge
+                      tone="violet"
+                      size="xs"
+                      title="仅管理员登录后可见，未登录访客不可见"
+                    >
+                      <Lock className="h-2.5 w-2.5" />
+                      <span>私密</span>
+                    </Badge>
+                  )}
                 </div>
                 <div className="num-tabular mt-1 flex flex-wrap items-center gap-x-2.5 text-[11px] text-zinc-500">
                   <span>可用率 {worstServer.uptimePct.toFixed(2)}%</span>

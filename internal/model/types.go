@@ -317,6 +317,7 @@ type ServerTarget struct {
 	ProbeNodeIDs []string `json:"probeNodeIds"` // empty means all active probe nodes
 	BoundAgentID string   `json:"boundAgentId,omitempty"`
 	Enabled      bool     `json:"enabled"`
+	Hidden       bool     `json:"hidden"`
 	SortOrder    int      `json:"sortOrder"`
 	Tags         []string `json:"tags"`
 	CreatedAt    string   `json:"createdAt,omitempty"`
@@ -514,6 +515,7 @@ type ServerStabilityStat struct {
 	ServerID           string          `json:"serverId"`
 	ServerName         string          `json:"serverName"`
 	GroupName          string          `json:"groupName,omitempty"`
+	Hidden             bool            `json:"hidden,omitempty"`
 	Host               string          `json:"host"`
 	ResolvedIP         string          `json:"resolvedIp,omitempty"`
 	TCPPort            int             `json:"tcpPort"`
