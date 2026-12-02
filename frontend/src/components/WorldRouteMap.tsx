@@ -13,7 +13,7 @@ import {
   geoPath,
   type GeoPermissibleObjects,
 } from 'd3-geo'
-import { feature } from 'topojson-client'
+import { feature, merge } from 'topojson-client'
 import worldAtlas from 'world-atlas/countries-110m.json'
 import {
   AlertTriangle,
@@ -123,16 +123,57 @@ interface AtlasCountryCollection {
 const MAP_W = 1060
 const MAP_H = 385
 
+// China landmass plate includes Mainland China (156), Taiwan (158), Hong Kong (344), and Macao (446).
+const CHINA_PLATE_NUMERIC_IDS = new Set(['156', '158', '344', '446'])
+
+function toMapPlateIso(iso: string): string {
+  if (iso === 'TW' || iso === 'HK' || iso === 'MO') return 'CN'
+  return iso
+}
+
+type AtlasTopology = Parameters<typeof feature>[0] & {
+  objects: {
+    countries: Parameters<typeof feature>[1] & {
+      geometries: Array<
+        { id?: string | number; properties?: { name?: string } } & Record<string, unknown>
+      >
+    }
+  }
+}
+
+const typedWorldAtlas = worldAtlas as unknown as AtlasTopology
+
 const rawAtlasCollection = feature(
-  worldAtlas as unknown as Parameters<typeof feature>[0],
-  (worldAtlas as unknown as { objects: { countries: Parameters<typeof feature>[1] } }).objects.countries,
+  typedWorldAtlas,
+  typedWorldAtlas.objects.countries,
 ) as unknown as AtlasCountryCollection
+
+const chinaPlateGeometries = typedWorldAtlas.objects.countries.geometries.filter(
+  (g) => CHINA_PLATE_NUMERIC_IDS.has(String(g.id ?? '').padStart(3, '0')),
+)
+
+const unifiedChinaFeature: AtlasCountryFeature | null =
+  chinaPlateGeometries.length > 0
+    ? {
+        id: '156',
+        type: 'Feature',
+        properties: { name: 'China' },
+        geometry: merge(
+          typedWorldAtlas,
+          chinaPlateGeometries as unknown as Parameters<typeof merge>[1],
+        ) as unknown as GeoPermissibleObjects,
+      }
+    : null
 
 const inhabitedCollection: AtlasCountryCollection = {
   type: 'FeatureCollection',
-  features: rawAtlasCollection.features.filter(
-    (f) => String(f.id ?? '').padStart(3, '0') !== '010',
-  ),
+  features: [
+    ...rawAtlasCollection.features.filter((f) => {
+      const numId = String(f.id ?? '').padStart(3, '0')
+      return numId !== '010' && !CHINA_PLATE_NUMERIC_IDS.has(numId)
+    }),
+    ...(unifiedChinaFeature ? [unifiedChinaFeature] : []),
+  ],
 }
 
 const projection = geoNaturalEarth1()
@@ -152,7 +193,7 @@ const precomputedCountries = inhabitedCollection.features.map((f, idx) => {
   const numId = String(f.id ?? '').padStart(3, '0')
   return {
     id: `${numId}-${idx}`,
-    iso: NUMERIC_TO_ISO[numId] ?? '',
+    iso: CHINA_PLATE_NUMERIC_IDS.has(numId) ? 'CN' : (NUMERIC_TO_ISO[numId] ?? ''),
     name: f.properties?.name ?? '',
     d: pathGenerator(f as unknown as GeoPermissibleObjects) ?? '',
   }
@@ -179,8 +220,8 @@ function clampTransform(t: ViewTransform): ViewTransform {
 function fixedPresetTransform(preset: Exclude<RegionPreset, 'auto'>): ViewTransform {
   switch (preset) {
     case 'china': {
-      const center = projection([106.8, 34.0])
-      const scale = 4.6
+      const center = projection([105.5, 36.0])
+      const scale = 3.55
       if (center) {
         return clampTransform({
           scale,
@@ -188,7 +229,7 @@ function fixedPresetTransform(preset: Exclude<RegionPreset, 'auto'>): ViewTransf
           ty: MAP_H / 2 - center[1] * scale,
         })
       }
-      return clampTransform({ scale: 4.4, tx: -1280, ty: -420 })
+      return clampTransform({ scale: 3.55, tx: -920, ty: -300 })
     }
     case 'apac':
       return clampTransform({ scale: 2.35, tx: -395, ty: -230 })
@@ -859,6 +900,27 @@ export function WorldRouteMap({
     return set
   }, [activeRenderedRoute])
 
+  const activeDestPlateIso = useMemo(
+    () => (activeDestCountryCode ? toMapPlateIso(activeDestCountryCode) : ''),
+    [activeDestCountryCode],
+  )
+
+  const activeRoutePlateCountries = useMemo(() => {
+    const set = new Set<string>()
+    for (const cc of activeRouteCountries) {
+      if (cc) set.add(toMapPlateIso(cc))
+    }
+    return set
+  }, [activeRouteCountries])
+
+  const traversedPlateCountries = useMemo(() => {
+    const set = new Set<string>()
+    for (const cc of traversedCountries) {
+      if (cc) set.add(toMapPlateIso(cc))
+    }
+    return set
+  }, [traversedCountries])
+
   const orderedHubs = useMemo(() => {
     if (!activeRouteKey) return hubs
     const others: HubNode[] = []
@@ -1172,9 +1234,9 @@ export function WorldRouteMap({
             {/* Countries */}
             <g>
               {precomputedCountries.map((c) => {
-                const isDestActive = c.iso !== '' && c.iso === activeDestCountryCode
-                const isInActive = c.iso !== '' && activeRouteCountries.has(c.iso)
-                const isTraversed = c.iso !== '' && traversedCountries.has(c.iso)
+                const isDestActive = c.iso !== '' && c.iso === activeDestPlateIso
+                const isInActive = c.iso !== '' && activeRoutePlateCountries.has(c.iso)
+                const isTraversed = c.iso !== '' && traversedPlateCountries.has(c.iso)
                 const fill = isDestActive
                   ? isDark
                     ? '#23508a'
