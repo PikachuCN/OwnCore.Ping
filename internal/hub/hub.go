@@ -178,6 +178,19 @@ func (h *Hub) BroadcastSettings(settings model.SystemSettings) {
 	})
 }
 
+// BroadcastAppearance publishes a public-safe ResolvedAppearanceState update over SSE.
+// Local server filesystem paths are stripped before broadcast.
+func (h *Hub) BroadcastAppearance(state model.ResolvedAppearanceState) {
+	state.SkinsDir = ""
+	state.WallpapersDir = ""
+	if state.ActiveSkin != nil {
+		cp := *state.ActiveSkin
+		cp.DirPath = ""
+		state.ActiveSkin = &cp
+	}
+	h.BroadcastSSE("appearance_update", state)
+}
+
 // IsNodeConnected reports whether nodeID currently holds an active WebSocket connection.
 func (h *Hub) IsNodeConnected(nodeID string) bool {
 	h.mu.RLock()

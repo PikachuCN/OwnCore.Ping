@@ -17,22 +17,35 @@ import type {
   DayTypeFilter,
   DBStats,
   GeoDBStatus,
+  GlassTuning,
   MonitorNode,
   ReportRange,
   ReportTimeWindow,
   ReportWindowsResponse,
+  ResolvedAppearanceState,
   RestoreMode,
   RotateTokenResponse,
   ServerDetailView,
   ServerTarget,
+  SkinExportRequest,
+  SkinPackage,
   SSEEventPayload,
   StabilitySummary,
+  SurfaceMaterial,
   SystemSettings,
   TimeRange,
   TimeWindowAnalysis,
   WindowArchivesResponse,
   WindowReport,
 } from '../types/api'
+import {
+  BUILTIN_SKIN_PACKAGES,
+  createInitialAppearanceState,
+  DEFAULT_SKIN_ID,
+  normalizeGlassTuning,
+  normalizeSurfaceMaterial,
+  toSkinSummary,
+} from '../utils/appearance'
 import { isPrivateIPv4OrV6, normalizeCountryCode } from '../utils/geoCoords'
 import {
   buildDemoWindowArchives,
@@ -190,6 +203,92 @@ let demoBackups: BackupRecord[] = [
   },
 ]
 
+let demoAppearancePackages: SkinPackage[] = BUILTIN_SKIN_PACKAGES.map((p) => ({
+  ...p,
+  manifest: {
+    ...p.manifest,
+    dark: p.manifest.dark ? { ...p.manifest.dark } : undefined,
+    light: p.manifest.light ? { ...p.manifest.light } : undefined,
+  },
+}))
+let demoAppearanceState: ResolvedAppearanceState = {
+  ...createInitialAppearanceState(DEFAULT_SKIN_ID, 'solid'),
+  skinsDir: './data/skins (演示模式)',
+  wallpapersDir: './data/wallpapers (演示模式)',
+}
+
+function syncDemoAppearanceState(): ResolvedAppearanceState {
+  const activeId = demoAppearanceState.settings.activeSkinId || DEFAULT_SKIN_ID
+  const matched =
+    demoAppearancePackages.find((p) => p.manifest.id === activeId) ??
+    demoAppearancePackages[0]
+  demoAppearanceState = {
+    ...demoAppearanceState,
+    settings: {
+      ...demoAppearanceState.settings,
+      activeSkinId: matched.manifest.id,
+      surfaceMaterial: normalizeSurfaceMaterial(
+        demoAppearanceState.settings.surfaceMaterial,
+      ),
+      customWallpaper: {
+        shared: demoAppearanceState.settings.customWallpaper?.shared ?? '',
+        dark: demoAppearanceState.settings.customWallpaper?.dark ?? '',
+        light: demoAppearanceState.settings.customWallpaper?.light ?? '',
+        separateByTheme: Boolean(
+          demoAppearanceState.settings.customWallpaper?.separateByTheme,
+        ),
+      },
+      glass: normalizeGlassTuning(demoAppearanceState.settings.glass),
+    },
+    skins: demoAppearancePackages.map(toSkinSummary),
+    activeSkin: matched,
+  }
+  return {
+    ...demoAppearanceState,
+    settings: {
+      ...demoAppearanceState.settings,
+      customWallpaper: { ...demoAppearanceState.settings.customWallpaper },
+      glass: demoAppearanceState.settings.glass
+        ? { ...demoAppearanceState.settings.glass }
+        : undefined,
+    },
+    skins: [...demoAppearanceState.skins],
+  }
+}
+
+function parseFilenameFromDisposition(
+  header: string | null,
+  fallback: string,
+): string {
+  if (!header) return fallback
+  const utf8Match = /filename\*=UTF-8''([^;\r\n]+)/i.exec(header)
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim())
+    } catch {
+      return utf8Match[1].trim()
+    }
+  }
+  const plainMatch = /filename="([^"]+)"/i.exec(header) || /filename=([^;\r\n]+)/i.exec(header)
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim()
+  }
+  return fallback
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return
+  const href = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = href
+  link.download = filename
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  window.setTimeout(() => URL.revokeObjectURL(href), 1500)
+}
+
 export const api = {
   /* ------------------------------ Public APIs ------------------------------ */
 
@@ -212,6 +311,7 @@ export const api = {
         probes: demoNodes.filter((n) => n.role !== 'agent'),
         agentCount: agents.length,
         onlineAgentCount: agents.filter((a) => a.status === 'online').length,
+        appearance: syncDemoAppearanceState(),
       }
     }
     return request<BootstrapResponse>('/api/bootstrap')
@@ -1545,6 +1645,441 @@ export const api = {
       body: fd,
     })
   },
+
+  /* ----------------------- Admin Appearance & Skins ---------------------- */
+
+  async getAdminAppearance(): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>('/api/admin/appearance')
+  },
+
+  async updateSurfaceMaterial(
+    surfaceMaterial: SurfaceMaterial,
+  ): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      demoAppearanceState = {
+        ...demoAppearanceState,
+        settings: {
+          ...demoAppearanceState.settings,
+          surfaceMaterial: normalizeSurfaceMaterial(surfaceMaterial),
+        },
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>('/api/admin/appearance/material', {
+      method: 'PUT',
+      body: JSON.stringify({ surfaceMaterial }),
+    })
+  },
+
+  async updateGlassTuning(
+    tuning: GlassTuning,
+  ): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      demoAppearanceState = {
+        ...demoAppearanceState,
+        settings: {
+          ...demoAppearanceState.settings,
+          glass: normalizeGlassTuning(tuning),
+        },
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>('/api/admin/appearance/glass', {
+      method: 'PUT',
+      body: JSON.stringify(tuning),
+    })
+  },
+
+  async selectSkin(
+    skinId: string,
+    clearCustomWallpaper = true,
+  ): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      const id = skinId.trim() || DEFAULT_SKIN_ID
+      const pkg = demoAppearancePackages.find((p) => p.manifest.id === id)
+      if (!pkg) {
+        throw new ApiError(404, `未找到指定皮肤 "${id}"`)
+      }
+      const nextSettings = { ...demoAppearanceState.settings }
+      nextSettings.activeSkinId = pkg.manifest.id
+      if (clearCustomWallpaper) {
+        nextSettings.useCustomWallpaper = false
+      }
+      if (!nextSettings.useCustomWallpaper) {
+        const skinGlass = pkg.manifest.dark?.glass ?? pkg.manifest.light?.glass
+        if (skinGlass) {
+          nextSettings.glass = normalizeGlassTuning(skinGlass)
+        }
+      }
+      if (
+        pkg.manifest.id !== DEFAULT_SKIN_ID &&
+        normalizeSurfaceMaterial(nextSettings.surfaceMaterial) === 'solid'
+      ) {
+        const pref = normalizeSurfaceMaterial(pkg.manifest.preferredMaterial)
+        nextSettings.surfaceMaterial = pref === 'solid' ? 'glass' : pref
+      }
+      demoAppearanceState = {
+        ...demoAppearanceState,
+        settings: nextSettings,
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>('/api/admin/appearance/skin/select', {
+      method: 'POST',
+      body: JSON.stringify({ skinId, clearCustomWallpaper }),
+    })
+  },
+
+  async uploadWallpaper(
+    slot: 'shared' | 'dark' | 'light',
+    file: File,
+  ): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      const objUrl = URL.createObjectURL(file)
+      const wp = {
+        shared: demoAppearanceState.settings.customWallpaper?.shared ?? '',
+        dark: demoAppearanceState.settings.customWallpaper?.dark ?? '',
+        light: demoAppearanceState.settings.customWallpaper?.light ?? '',
+        separateByTheme: Boolean(
+          demoAppearanceState.settings.customWallpaper?.separateByTheme,
+        ),
+      }
+      let sharedUrl = demoAppearanceState.customWallpaperSharedUrl
+      let darkUrl = demoAppearanceState.customWallpaperDarkUrl
+      let lightUrl = demoAppearanceState.customWallpaperLightUrl
+      if (slot === 'dark') {
+        wp.dark = file.name
+        wp.separateByTheme = true
+        darkUrl = objUrl
+      } else if (slot === 'light') {
+        wp.light = file.name
+        wp.separateByTheme = true
+        lightUrl = objUrl
+      } else {
+        wp.shared = file.name
+        wp.separateByTheme = false
+        sharedUrl = objUrl
+      }
+      const currentMat = normalizeSurfaceMaterial(
+        demoAppearanceState.settings.surfaceMaterial,
+      )
+      demoAppearanceState = {
+        ...demoAppearanceState,
+        settings: {
+          ...demoAppearanceState.settings,
+          customWallpaper: wp,
+          useCustomWallpaper: true,
+          surfaceMaterial: currentMat === 'solid' ? 'glass' : currentMat,
+        },
+        customWallpaperSharedUrl: sharedUrl,
+        customWallpaperDarkUrl: darkUrl,
+        customWallpaperLightUrl: lightUrl,
+      }
+      return syncDemoAppearanceState()
+    }
+    const fd = new FormData()
+    fd.append('slot', slot)
+    fd.append('file', file)
+    return request<ResolvedAppearanceState>('/api/admin/appearance/wallpaper', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  async clearWallpaper(
+    slot: 'all' | 'shared' | 'dark' | 'light',
+  ): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      const wp = {
+        shared: demoAppearanceState.settings.customWallpaper?.shared ?? '',
+        dark: demoAppearanceState.settings.customWallpaper?.dark ?? '',
+        light: demoAppearanceState.settings.customWallpaper?.light ?? '',
+        separateByTheme: Boolean(
+          demoAppearanceState.settings.customWallpaper?.separateByTheme,
+        ),
+      }
+      let sharedUrl = demoAppearanceState.customWallpaperSharedUrl
+      let darkUrl = demoAppearanceState.customWallpaperDarkUrl
+      let lightUrl = demoAppearanceState.customWallpaperLightUrl
+      if (slot === 'shared') {
+        wp.shared = ''
+        sharedUrl = undefined
+      } else if (slot === 'dark') {
+        wp.dark = ''
+        darkUrl = undefined
+      } else if (slot === 'light') {
+        wp.light = ''
+        lightUrl = undefined
+      } else {
+        wp.shared = ''
+        wp.dark = ''
+        wp.light = ''
+        sharedUrl = undefined
+        darkUrl = undefined
+        lightUrl = undefined
+      }
+      const hasAny = Boolean(wp.shared || wp.dark || wp.light)
+      demoAppearanceState = {
+        ...demoAppearanceState,
+        settings: {
+          ...demoAppearanceState.settings,
+          customWallpaper: wp,
+          useCustomWallpaper: hasAny
+            ? demoAppearanceState.settings.useCustomWallpaper
+            : false,
+        },
+        customWallpaperSharedUrl: sharedUrl,
+        customWallpaperDarkUrl: darkUrl,
+        customWallpaperLightUrl: lightUrl,
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>(
+      `/api/admin/appearance/wallpaper?slot=${encodeURIComponent(slot)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async setSeparateThemeWallpapers(
+    separateByTheme: boolean,
+  ): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      const wp = {
+        shared: demoAppearanceState.settings.customWallpaper?.shared ?? '',
+        dark: demoAppearanceState.settings.customWallpaper?.dark ?? '',
+        light: demoAppearanceState.settings.customWallpaper?.light ?? '',
+        separateByTheme,
+      }
+      let sharedUrl = demoAppearanceState.customWallpaperSharedUrl
+      let darkUrl = demoAppearanceState.customWallpaperDarkUrl
+      let lightUrl = demoAppearanceState.customWallpaperLightUrl
+      if (separateByTheme && wp.shared) {
+        if (!wp.dark) {
+          wp.dark = wp.shared
+          darkUrl = sharedUrl
+        }
+        if (!wp.light) {
+          wp.light = wp.shared
+          lightUrl = sharedUrl
+        }
+      }
+      if (!separateByTheme && !wp.shared) {
+        if (wp.dark) {
+          wp.shared = wp.dark
+          sharedUrl = darkUrl
+        } else if (wp.light) {
+          wp.shared = wp.light
+          sharedUrl = lightUrl
+        }
+      }
+      demoAppearanceState = {
+        ...demoAppearanceState,
+        settings: {
+          ...demoAppearanceState.settings,
+          customWallpaper: wp,
+        },
+        customWallpaperSharedUrl: sharedUrl,
+        customWallpaperDarkUrl: darkUrl,
+        customWallpaperLightUrl: lightUrl,
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>(
+      '/api/admin/appearance/wallpaper/separate',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ separateByTheme }),
+      },
+    )
+  },
+
+  async reloadSkins(): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>('/api/admin/appearance/skins/reload', {
+      method: 'POST',
+    })
+  },
+
+  async importSkinZip(file: File): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      if (!file.name.toLowerCase().endsWith('.zip')) {
+        throw new ApiError(400, '仅支持导入 .zip 格式的皮肤插件包')
+      }
+      const slug =
+        file.name
+          .replace(/\.zip$/i, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || `imported-${Date.now().toString(36)}`
+      const pkg: SkinPackage = {
+        builtin: false,
+        hasCustomCss: true,
+        installedAt: new Date().toISOString(),
+        manifest: {
+          schemaVersion: 1,
+          id: slug,
+          name: file.name.replace(/\.zip$/i, '') || '导入皮肤包',
+          version: '1.0.0',
+          author: '演示导入',
+          description: '在演示模式下模拟导入的外部皮肤插件包。',
+          preferredTheme: 'auto',
+          preferredMaterial: 'glass',
+          dark: {
+            accentColor: '#6366f1',
+            backdropCss:
+              'radial-gradient(ellipse 65% 55% at 18% 16%, rgba(99, 102, 241, 0.42) 0%, transparent 70%), radial-gradient(ellipse 60% 52% at 84% 82%, rgba(236, 72, 153, 0.28) 0%, transparent 72%), linear-gradient(155deg, #0b0a18 0%, #110f24 100%)',
+          },
+          light: {
+            accentColor: '#4f46e5',
+            backdropCss:
+              'radial-gradient(ellipse 65% 55% at 18% 16%, rgba(129, 140, 248, 0.36) 0%, transparent 70%), radial-gradient(ellipse 60% 52% at 84% 82%, rgba(244, 114, 182, 0.24) 0%, transparent 72%), linear-gradient(155deg, #f5f3ff 0%, #eef2ff 100%)',
+          },
+        },
+      }
+      demoAppearancePackages = [
+        ...demoAppearancePackages.filter((p) => p.manifest.id !== slug),
+        pkg,
+      ]
+      return api.selectSkin(slug, true)
+    }
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<ResolvedAppearanceState>('/api/admin/appearance/skins/import', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
+  async exportCurrentAsSkin(
+    req: SkinExportRequest,
+  ): Promise<{ filename: string; blob: Blob }> {
+    const safeSlug =
+      (req.id || req.name || 'owncore-skin')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'owncore-skin'
+    const fallbackName = `${safeSlug}.zip`
+
+    if (isDemoMode()) {
+      const payload = JSON.stringify(
+        {
+          note: '演示模式导出的皮肤配置清单预览',
+          request: req,
+          settings: demoAppearanceState.settings,
+        },
+        null,
+        2,
+      )
+      const blob = new Blob([payload], { type: 'application/json' })
+      triggerBlobDownload(blob, `${safeSlug}-demo-manifest.json`)
+      return { filename: `${safeSlug}-demo-manifest.json`, blob }
+    }
+
+    const resp = await fetch('/api/admin/appearance/skins/export', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+    if (!resp.ok) {
+      const text = await resp.text()
+      let msg = `导出皮肤包失败 (${resp.status})`
+      if (text) {
+        try {
+          const obj = JSON.parse(text) as { error?: unknown }
+          if (obj?.error) msg = String(obj.error)
+        } catch {
+          if (text.trim()) msg = text.trim()
+        }
+      }
+      throw new ApiError(resp.status, msg)
+    }
+    const blob = await resp.blob()
+    const filename = parseFilenameFromDisposition(
+      resp.headers.get('Content-Disposition'),
+      fallbackName,
+    )
+    triggerBlobDownload(blob, filename)
+    return { filename, blob }
+  },
+
+  async createSampleSkinTemplate(): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      const sampleId = 'sample-liquid-skin'
+      if (!demoAppearancePackages.some((p) => p.manifest.id === sampleId)) {
+        demoAppearancePackages = [
+          ...demoAppearancePackages,
+          {
+            builtin: false,
+            hasCustomCss: true,
+            installedAt: new Date().toISOString(),
+            manifest: {
+              schemaVersion: 1,
+              id: sampleId,
+              name: '液态蓝雾示例皮肤',
+              version: '1.0.0',
+              author: 'OwnCore.Ping Template',
+              description:
+                '可编辑的声明式皮肤插件示例模板，包含 skin.json 与受沙箱净化的 theme.css。',
+              preferredTheme: 'auto',
+              preferredMaterial: 'glass',
+              dark: {
+                accentColor: '#38bdf8',
+                cardRadiusPx: 18,
+                backdropCss:
+                  'radial-gradient(ellipse 68% 54% at 15% 15%, rgba(56, 189, 248, 0.36) 0%, transparent 70%), radial-gradient(ellipse 58% 52% at 85% 84%, rgba(99, 102, 241, 0.32) 0%, transparent 72%), linear-gradient(160deg, #060c18 0%, #0a1426 100%)',
+              },
+              light: {
+                accentColor: '#0284c7',
+                cardRadiusPx: 18,
+                backdropCss:
+                  'radial-gradient(ellipse 68% 54% at 15% 15%, rgba(125, 211, 252, 0.42) 0%, transparent 70%), radial-gradient(ellipse 58% 52% at 85% 84%, rgba(165, 180, 252, 0.36) 0%, transparent 72%), linear-gradient(160deg, #f0f9ff 0%, #e0f2fe 100%)',
+              },
+            },
+          },
+        ]
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>('/api/admin/appearance/skins/sample', {
+      method: 'POST',
+    })
+  },
+
+  async deleteSkin(skinId: string): Promise<ResolvedAppearanceState> {
+    if (isDemoMode()) {
+      const target = demoAppearancePackages.find((p) => p.manifest.id === skinId)
+      if (!target) {
+        throw new ApiError(404, '未找到已安装的外部皮肤')
+      }
+      if (target.builtin) {
+        throw new ApiError(400, '内置皮肤不可卸载')
+      }
+      demoAppearancePackages = demoAppearancePackages.filter(
+        (p) => p.manifest.id !== skinId,
+      )
+      if (demoAppearanceState.settings.activeSkinId === skinId) {
+        demoAppearanceState = {
+          ...demoAppearanceState,
+          settings: {
+            ...demoAppearanceState.settings,
+            activeSkinId: DEFAULT_SKIN_ID,
+          },
+        }
+      }
+      return syncDemoAppearanceState()
+    }
+    return request<ResolvedAppearanceState>(
+      `/api/admin/appearance/skins/${encodeURIComponent(skinId)}`,
+      { method: 'DELETE' },
+    )
+  },
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1608,6 +2143,7 @@ export function subscribeLiveStream(
       'node_status',
       'alert_event',
       'settings_update',
+      'appearance_update',
     ]
     for (const et of eventTypes) {
       es.addEventListener(et, handleNamed(et) as EventListener)

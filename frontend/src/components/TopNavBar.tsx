@@ -90,7 +90,7 @@ export function TopNavBar({
     : ''
 
   return (
-    <header className="flex h-13 shrink-0 items-center justify-between gap-1.5 border-b border-zinc-200/90 bg-white/95 px-2.5 backdrop-blur-md sm:gap-2 sm:px-3 xl:gap-3 xl:px-4 dark:border-white/[0.08] dark:bg-[#0C0C0F]/95">
+    <header className="liquid-glass-topbar flex h-13 shrink-0 items-center justify-between gap-1.5 border-b px-2.5 sm:gap-2 sm:px-3 xl:gap-3 xl:px-4">
       {/* Left: Brand + Version + Live Status Pill + Vantage Point Switcher */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2 xl:gap-2.5 lg:flex-none">
         <button
@@ -161,7 +161,7 @@ export function TopNavBar({
               'flex h-8 w-full max-w-[104px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-medium transition sm:max-w-[175px] sm:gap-2 sm:px-2.5 sm:text-[12px] md:max-w-[190px] lg:max-w-[120px] xl:max-w-[235px]',
               probeMenuOpen
                 ? 'border-blue-500/50 bg-blue-500/[0.06] text-zinc-950 dark:border-blue-400/45 dark:bg-blue-500/[0.1] dark:text-zinc-50'
-                : 'border-zinc-200/90 bg-[#FBFBFD] text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-200 dark:hover:border-white/[0.16] dark:hover:bg-[#18181D]',
+                : 'liquid-glass-inset text-zinc-700 hover:text-zinc-950 dark:text-zinc-200 dark:hover:text-white',
             )}
           >
             {selectedProbe ? (
@@ -198,7 +198,7 @@ export function TopNavBar({
           </button>
 
           {probeMenuOpen && (
-            <div className="modal-enter absolute left-0 top-full z-40 mt-1.5 w-72 overflow-hidden rounded-xl border border-zinc-200/90 bg-white p-1.5 shadow-[0_18px_42px_-12px_rgba(15,23,42,0.2)] dark:border-white/[0.1] dark:bg-[#141418] dark:shadow-[0_24px_56px_-12px_rgba(0,0,0,0.85)]">
+            <div className="modal-enter liquid-glass-modal absolute left-0 top-full z-40 mt-1.5 w-72 overflow-hidden rounded-xl border p-1.5">
               <div className="px-2 py-1 text-[10.5px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
                 切换探测点视角
               </div>
@@ -334,11 +334,11 @@ export function TopNavBar({
           type="button"
           onClick={onOpenCommandPalette}
           title="快捷检索服务器、探针与主机 (Ctrl+K)"
-          className="flex h-8 w-8 cursor-pointer items-center justify-center gap-2 rounded-lg border border-zinc-200/90 bg-[#FBFBFD] text-[12px] text-zinc-500 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:w-auto sm:px-2.5 lg:w-8 lg:px-0 xl:w-auto xl:px-2.5 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-400 dark:hover:border-white/[0.16] dark:hover:text-zinc-100"
+          className="liquid-glass-inset flex h-8 w-8 cursor-pointer items-center justify-center gap-2 rounded-lg border text-[12px] text-zinc-500 transition hover:text-zinc-900 sm:w-auto sm:px-2.5 lg:w-8 lg:px-0 xl:w-auto xl:px-2.5 dark:text-zinc-400 dark:hover:text-zinc-100"
         >
           <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
           <span className="hidden xl:inline">检索</span>
-          <kbd className="hidden rounded border border-zinc-200/90 bg-white px-1 py-px font-mono-code text-[10px] text-zinc-400 sm:inline lg:hidden xl:inline dark:border-white/[0.08] dark:bg-white/[0.05]">
+          <kbd className="hidden rounded border border-zinc-200/90 bg-white/80 px-1 py-px font-mono-code text-[10px] text-zinc-400 sm:inline lg:hidden xl:inline dark:border-white/[0.08] dark:bg-white/[0.05]">
             Ctrl K
           </kbd>
         </button>
@@ -360,7 +360,7 @@ export function TopNavBar({
             enforced ? 'cursor-default' : 'cursor-pointer',
             privacyMode
               ? 'border-violet-500/35 bg-violet-500/10 text-violet-700 dark:border-violet-400/30 dark:bg-violet-500/15 dark:text-violet-300'
-              : 'border-zinc-200/90 bg-white text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:text-zinc-100',
+              : 'liquid-glass-inset text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-100',
           )}
         >
           {enforced ? (
@@ -380,7 +380,7 @@ export function TopNavBar({
           onClick={onToggleTheme}
           title={theme === 'dark' ? '切换至浅色模式' : '切换至深色模式'}
           aria-label="切换明暗主题"
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-zinc-200/90 bg-white text-zinc-600 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-300 dark:hover:border-white/[0.16] dark:hover:text-white"
+          className="liquid-glass-inset flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border text-zinc-600 transition hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white"
         >
           {theme === 'dark' ? (
             <Sun className="h-3.5 w-3.5 text-amber-400" strokeWidth={1.75} />
@@ -393,7 +393,7 @@ export function TopNavBar({
           type="button"
           onClick={onOpenAdmin}
           title="管理后台"
-          className="flex h-8 w-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white text-[12px] font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 sm:w-auto sm:px-2.5 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-200 dark:hover:border-white/[0.16] dark:hover:bg-[#1A1A20] dark:hover:text-white"
+          className="liquid-glass-inset flex h-8 w-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border text-[12px] font-medium text-zinc-700 transition hover:text-zinc-950 sm:w-auto sm:px-2.5 dark:text-zinc-200 dark:hover:text-white"
         >
           <Shield
             className={cn(

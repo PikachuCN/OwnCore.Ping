@@ -46,7 +46,7 @@ export function AdminLoginPage({
   }
 
   return (
-    <div className="relative flex h-full w-full flex-col items-center justify-center bg-[#FBFBFD] px-4 dark:bg-[#09090B]">
+    <div className="relative flex h-full w-full flex-col items-center justify-center bg-transparent px-4">
       {/* Subtle top-right theme toggle */}
       <div className="fixed right-4 top-4 flex items-center gap-2">
         {!requireLogin && onBackToDashboard && (
@@ -59,7 +59,7 @@ export function AdminLoginPage({
           type="button"
           onClick={onToggleTheme}
           title={theme === 'dark' ? '切换浅色模式' : '切换深色模式'}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-zinc-200/90 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/[0.09] dark:bg-[#141418] dark:text-zinc-300"
+          className="liquid-glass-inset flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border text-zinc-600 transition hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white"
         >
           {theme === 'dark' ? (
             <Sun className="h-3.5 w-3.5 text-amber-400" />

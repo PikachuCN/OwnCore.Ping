@@ -28,6 +28,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	username, authed := s.authenticateRequest(r)
 	privacyEnforced := !authed && settings.GuestPrivacyMode
 	privacyMasked := privacyEnforced || clientRequestedPrivacy(r)
+	appearance := s.resolveAppearanceState(ctx, authed)
 
 	if settings.RequireLogin && !authed {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -49,6 +50,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"agentCount":         0,
 			"onlineAgentCount":   0,
 			"geoStatus":          nil,
+			"appearance":         appearance,
 		})
 		return
 	}
@@ -107,6 +109,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"agentCount":         len(agents),
 		"onlineAgentCount":   onlineAgents,
 		"geoStatus":          geoStatus,
+		"appearance":         appearance,
 	})
 }
 

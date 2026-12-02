@@ -7,6 +7,7 @@ import {
   Database,
   LogOut,
   Moon,
+  Palette,
   Server,
   Shield,
   SlidersHorizontal,
@@ -100,6 +101,11 @@ export function AdminLayout({
       icon: CalendarClock,
     },
     {
+      id: 'appearance',
+      label: '外观与皮肤',
+      icon: Palette,
+    },
+    {
       id: 'system',
       label: '安全与 GeoIP',
       icon: Shield,
@@ -117,9 +123,9 @@ export function AdminLayout({
   }
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[#FBFBFD] dark:bg-[#09090B]">
-      {/* Classic 228px Left Sidebar matching ClashTest */}
-      <aside className="flex h-full w-[228px] shrink-0 select-none flex-col border-r border-zinc-200/85 bg-[#F6F6F8]/95 dark:border-white/[0.07] dark:bg-[#0C0C0F]">
+    <div className="flex h-full w-full overflow-hidden bg-transparent">
+      {/* Classic 228px Left Sidebar */}
+      <aside className="liquid-glass-sidebar flex h-full w-[228px] shrink-0 select-none flex-col border-r">
         {/* Brand Header */}
         <div className="flex items-center gap-2.5 px-3.5 pb-3 pt-4">
           <BrandLogo className="h-8 w-8" />
@@ -148,14 +154,14 @@ export function AdminLayout({
           <button
             type="button"
             onClick={onBackToDashboard}
-            className="flex w-full cursor-pointer items-center gap-2 rounded-xl border border-zinc-200/90 bg-white px-2.5 py-1.5 text-[12px] font-medium text-zinc-700 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-950 active:scale-[0.99] dark:border-white/[0.08] dark:bg-[#141418] dark:text-zinc-300 dark:hover:border-white/[0.15] dark:hover:text-white"
+            className="liquid-glass-inset flex w-full cursor-pointer items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:text-zinc-950 active:scale-[0.99] dark:text-zinc-300 dark:hover:text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
             <span className="truncate">返回前台监控大屏</span>
           </button>
         </div>
 
-        {/* 6 Admin Module Links */}
+        {/* 7 Admin Module Links */}
         <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-1">
           <div className="mx-1.5 mb-1.5 flex items-center gap-2">
             <div className="h-px flex-1 bg-zinc-200/80 dark:bg-white/[0.06]" />
@@ -214,7 +220,7 @@ export function AdminLayout({
             type="button"
             onClick={() => onSelectTab('system')}
             title={geoStatus.message || '管理离线 GeoIP2 / ASN 与纯真国内 IP 库'}
-            className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-zinc-200/90 bg-white px-2.5 py-2 text-left transition hover:border-zinc-300 hover:bg-zinc-50 dark:border-white/[0.08] dark:bg-[#141418] dark:hover:border-white/[0.15]"
+            className="liquid-glass-inset flex w-full cursor-pointer items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition"
           >
             <Database
               strokeWidth={1.75}
@@ -291,7 +297,7 @@ export function AdminLayout({
             <button
               type="button"
               onClick={onToggleTheme}
-              className="flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2 py-1.5 text-[11.5px] font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900 dark:border-white/[0.08] dark:bg-[#141418] dark:text-zinc-300 dark:hover:bg-[#1A1A20]"
+              className="liquid-glass-inset flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11.5px] font-medium text-zinc-600 transition hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white"
             >
               {theme === 'dark' ? (
                 <>
@@ -308,7 +314,7 @@ export function AdminLayout({
             <button
               type="button"
               onClick={onLogout}
-              className="flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white px-2 py-1.5 text-[11.5px] font-medium text-zinc-600 transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-700 dark:border-white/[0.08] dark:bg-[#141418] dark:text-zinc-300 dark:hover:text-rose-300"
+              className="liquid-glass-inset flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11.5px] font-medium text-zinc-600 transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-700 dark:text-zinc-300 dark:hover:text-rose-300"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span>退出</span>

@@ -212,7 +212,7 @@ export function AdminSystemPage({
   return (
     <div className="page-enter space-y-4 pb-6">
       <PageHeader
-        step="05"
+        step="07"
         title="安全访问控制与离线 GeoIP 数据库"
         description="控制全站公开/私有访问边界、游客隐私脱敏策略、管理员凭证以及 MaxMind MMDB 与纯真国内离线 IP 库"
         actions={

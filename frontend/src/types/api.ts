@@ -7,6 +7,7 @@ export type AdminTab =
   | 'nodes'
   | 'alerts'
   | 'window-reports'
+  | 'appearance'
   | 'system'
 export type TimeRange = '1h' | '6h' | '24h' | '7d' | '30d'
 export type ReportRange = '24h' | '7d' | '30d'
@@ -773,6 +774,111 @@ export interface WindowArchivesResponse {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Appearance, Custom Wallpaper & Declarative Skin Plugin System              */
+/* -------------------------------------------------------------------------- */
+
+export type SurfaceMaterial = 'solid' | 'glass' | 'mica'
+
+export interface WallpaperSlotConfig {
+  shared?: string
+  dark?: string
+  light?: string
+  separateByTheme?: boolean
+}
+
+export interface GlassTuning {
+  preset?: 'clear' | 'balanced' | 'frosted' | 'custom' | string
+  wallpaperBlurPx: number
+  scrimOpacity: number
+  glassTransparency: number
+  fit?: 'cover' | 'contain' | string
+}
+
+export interface AppearanceSettings {
+  activeSkinId?: string
+  surfaceMaterial?: SurfaceMaterial
+  customWallpaper?: WallpaperSlotConfig
+  useCustomWallpaper?: boolean
+  glass?: GlassTuning
+}
+
+export interface SkinThemeTokens {
+  accentColor?: string
+  wallpaper?: string
+  backdropCss?: string
+  cardRadiusPx?: number
+  glass?: GlassTuning
+}
+
+export interface SkinManifest {
+  schemaVersion: number
+  id: string
+  name: string
+  version: string
+  author?: string
+  description?: string
+  preview?: string
+  preferredTheme?: 'auto' | 'dark' | 'light' | string
+  preferredMaterial?: SurfaceMaterial | string
+  customCssFile?: string
+  dark?: SkinThemeTokens
+  light?: SkinThemeTokens
+}
+
+export interface SkinSummary {
+  id: string
+  name: string
+  version: string
+  author?: string
+  description?: string
+  builtin: boolean
+  preferredTheme?: string
+  preferredMaterial?: string
+  previewUrl?: string
+  darkWallpaperUrl?: string
+  lightWallpaperUrl?: string
+  darkBackdropCss?: string
+  lightBackdropCss?: string
+  darkAccentColor?: string
+  lightAccentColor?: string
+  hasCustomCss: boolean
+  cssWarnings?: string[]
+  installedAt?: string
+}
+
+export interface SkinPackage {
+  manifest: SkinManifest
+  builtin: boolean
+  dirPath?: string
+  previewUrl?: string
+  darkWallpaperUrl?: string
+  lightWallpaperUrl?: string
+  hasCustomCss: boolean
+  sanitizedCss?: string
+  cssWarnings?: string[]
+  installedAt?: string
+}
+
+export interface SkinExportRequest {
+  id?: string
+  name: string
+  version?: string
+  author?: string
+  description?: string
+}
+
+export interface ResolvedAppearanceState {
+  settings: AppearanceSettings
+  skins: SkinSummary[]
+  activeSkin?: SkinPackage
+  customWallpaperSharedUrl?: string
+  customWallpaperDarkUrl?: string
+  customWallpaperLightUrl?: string
+  skinsDir?: string
+  wallpapersDir?: string
+}
+
+/* -------------------------------------------------------------------------- */
 /* HTTP API Payload Envelopes (Aligned 1:1 with @center-core #9)              */
 /* -------------------------------------------------------------------------- */
 
@@ -794,6 +900,7 @@ export interface BootstrapResponse {
   agentCount?: number
   onlineAgentCount?: number
   geoStatus: GeoDBStatus
+  appearance?: ResolvedAppearanceState
 }
 
 export interface DashboardOverviewResponse {

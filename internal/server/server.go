@@ -15,6 +15,7 @@ import (
 	"owncore.ping/internal/geo"
 	"owncore.ping/internal/hub"
 	"owncore.ping/internal/scheduler"
+	"owncore.ping/internal/skin"
 	"owncore.ping/internal/store"
 	"owncore.ping/internal/version"
 )
@@ -26,6 +27,7 @@ type Options struct {
 	AlertEngine  *alert.Engine
 	Geo          *geo.Resolver
 	Scheduler    *scheduler.Scheduler
+	Skins        *skin.Manager
 	WebFS        fs.FS
 	DownloadsDir string
 	Version      string
@@ -39,6 +41,7 @@ type Server struct {
 	alertEngine  *alert.Engine
 	geo          *geo.Resolver
 	scheduler    *scheduler.Scheduler
+	skins        *skin.Manager
 	webFS        fs.FS
 	downloadsDir string
 	version      string
@@ -51,12 +54,20 @@ func New(opts Options) *Server {
 	if ver == "" {
 		ver = version.Default
 	}
+	skinMgr := opts.Skins
+	if skinMgr == nil {
+		skinMgr = skin.NewManager(
+			filepath.Join(os.TempDir(), "owncore-ping-skins"),
+			filepath.Join(os.TempDir(), "owncore-ping-wallpapers"),
+		)
+	}
 	s := &Server{
 		store:        opts.Store,
 		hub:          opts.Hub,
 		alertEngine:  opts.AlertEngine,
 		geo:          opts.Geo,
 		scheduler:    opts.Scheduler,
+		skins:        skinMgr,
 		webFS:        opts.WebFS,
 		downloadsDir: strings.TrimSpace(opts.DownloadsDir),
 		version:      ver,
@@ -84,6 +95,8 @@ func (s *Server) registerRoutes() {
 
 	// Public & Dashboard API
 	s.mux.HandleFunc("GET /api/bootstrap", s.handleBootstrap)
+	s.mux.HandleFunc("GET /api/appearance/wallpapers/{filename}", s.handleServeWallpaper)
+	s.mux.HandleFunc("GET /api/appearance/skins/{skinId}/{path...}", s.handleServeSkinAsset)
 	s.mux.HandleFunc("GET /api/dashboard/overview", s.requireDashboardAccess(s.handleDashboardOverview))
 	s.mux.HandleFunc("GET /api/dashboard/server/{id}/detail", s.requireDashboardAccess(s.handleDashboardServerDetail))
 	s.mux.HandleFunc("GET /api/dashboard/monitor", s.requireDashboardAccess(s.handleDashboardMonitor))
@@ -116,6 +129,20 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/settings", s.requireAdmin(s.handleAdminGetSettings))
 	s.mux.HandleFunc("PUT /api/admin/settings", s.requireAdmin(s.handleAdminUpdateSettings))
 	s.mux.HandleFunc("POST /api/admin/monitoring/toggle", s.requireAdmin(s.handleAdminToggleMonitoring))
+
+	// Admin Appearance & Skins
+	s.mux.HandleFunc("GET /api/admin/appearance", s.requireAdmin(s.handleAdminGetAppearance))
+	s.mux.HandleFunc("PUT /api/admin/appearance/material", s.requireAdmin(s.handleAdminUpdateMaterial))
+	s.mux.HandleFunc("PUT /api/admin/appearance/glass", s.requireAdmin(s.handleAdminUpdateGlass))
+	s.mux.HandleFunc("POST /api/admin/appearance/skin/select", s.requireAdmin(s.handleAdminSelectSkin))
+	s.mux.HandleFunc("POST /api/admin/appearance/wallpaper", s.requireAdmin(s.handleAdminUploadWallpaper))
+	s.mux.HandleFunc("DELETE /api/admin/appearance/wallpaper", s.requireAdmin(s.handleAdminClearWallpaper))
+	s.mux.HandleFunc("PUT /api/admin/appearance/wallpaper/separate", s.requireAdmin(s.handleAdminSetSeparateWallpapers))
+	s.mux.HandleFunc("POST /api/admin/appearance/skins/reload", s.requireAdmin(s.handleAdminReloadSkins))
+	s.mux.HandleFunc("POST /api/admin/appearance/skins/import", s.requireAdmin(s.handleAdminImportSkin))
+	s.mux.HandleFunc("POST /api/admin/appearance/skins/export", s.requireAdmin(s.handleAdminExportSkin))
+	s.mux.HandleFunc("POST /api/admin/appearance/skins/sample", s.requireAdmin(s.handleAdminCreateSampleSkin))
+	s.mux.HandleFunc("DELETE /api/admin/appearance/skins/{id}", s.requireAdmin(s.handleAdminDeleteSkin))
 
 	// Admin Servers
 	s.mux.HandleFunc("GET /api/admin/servers", s.requireAdmin(s.handleAdminListServers))

@@ -98,21 +98,6 @@ const SURFACE_PADDING: Record<SurfacePadding, string> = {
   lg: 'p-5',
 }
 
-const SURFACE_TONE: Record<SurfaceTone, string> = {
-  default:
-    'border-zinc-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-white/[0.08] dark:bg-[#111114] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]',
-  subtle:
-    'border-zinc-200/75 bg-[#F4F4F6]/90 dark:border-white/[0.06] dark:bg-[#18181C]/90',
-  accent:
-    'border-blue-200/85 bg-blue-50/45 shadow-[0_1px_2px_rgba(37,99,235,0.05)] dark:border-blue-500/25 dark:bg-blue-500/[0.06] dark:shadow-[inset_0_1px_0_rgba(96,165,250,0.08)]',
-  success:
-    'border-emerald-200/85 bg-emerald-50/45 shadow-[0_1px_2px_rgba(16,185,129,0.04)] dark:border-emerald-500/25 dark:bg-emerald-500/[0.06]',
-  warning:
-    'border-amber-200/90 bg-amber-50/55 shadow-[0_1px_2px_rgba(245,158,11,0.05)] dark:border-amber-500/25 dark:bg-amber-500/[0.06]',
-  danger:
-    'border-rose-200/85 bg-rose-50/45 shadow-[0_1px_2px_rgba(244,63,94,0.05)] dark:border-rose-500/25 dark:bg-rose-500/[0.06]',
-}
-
 export const SurfaceCard = forwardRef<HTMLDivElement, SurfaceCardProps>(
   function SurfaceCard(
     {
@@ -128,9 +113,9 @@ export const SurfaceCard = forwardRef<HTMLDivElement, SurfaceCardProps>(
     return (
       <div
         ref={ref}
+        data-surface-tone={tone}
         className={cn(
-          'rounded-2xl border',
-          SURFACE_TONE[tone],
+          'liquid-glass-card rounded-2xl border',
           SURFACE_PADDING[padding],
           interactive && 'card-interactive cursor-pointer',
           className,
@@ -445,7 +430,7 @@ export function SegmentedControl<T extends string>({
     <div
       role="tablist"
       className={cn(
-        'inline-flex items-center gap-0.5 rounded-lg border border-zinc-200/80 bg-zinc-100/90 p-0.5 dark:border-white/[0.06] dark:bg-[#18181C]',
+        'inline-flex items-center gap-0.5 rounded-lg border border-zinc-200/80 bg-zinc-200/55 p-0.5 dark:border-white/[0.08] dark:bg-white/[0.05]',
         fullWidth && 'flex w-full',
         className,
       )}
@@ -467,8 +452,8 @@ export function SegmentedControl<T extends string>({
                 : 'h-7 px-2.5 text-[12px]',
               fullWidth && 'flex-1',
               active
-                ? 'bg-white text-zinc-950 shadow-[0_1px_2px_rgba(15,23,42,0.08)] dark:bg-[#27272D] dark:text-zinc-50 dark:shadow-[0_1px_2px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.07)]'
-                : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200',
+                ? 'bg-white/95 text-zinc-950 shadow-[0_1px_2px_rgba(15,23,42,0.08)] dark:bg-white/[0.14] dark:text-zinc-50 dark:shadow-[0_1px_2px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.1)]'
+                : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100',
             )}
           >
             {opt.icon && <span className="shrink-0">{opt.icon}</span>}
@@ -772,7 +757,7 @@ export function KpiTile({
     <div
       onClick={onClick}
       className={cn(
-        'flex flex-col justify-between rounded-xl border border-zinc-200/90 bg-white px-3.5 py-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-white/[0.08] dark:bg-[#111114] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]',
+        'liquid-glass-card flex flex-col justify-between rounded-xl border px-3.5 py-3',
         onClick && 'card-interactive cursor-pointer',
         className,
       )}
@@ -1073,7 +1058,7 @@ export function ModalDialog({
       <div
         onClick={(e) => e.stopPropagation()}
         className={cn(
-          'modal-enter flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl border border-zinc-200/90 bg-white shadow-[0_24px_64px_-16px_rgba(15,23,42,0.28)] dark:border-white/[0.1] dark:bg-[#141418] dark:shadow-[0_28px_72px_-16px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.06)]',
+          'modal-enter liquid-glass-modal flex max-h-[88vh] w-full flex-col overflow-hidden rounded-2xl border',
           maxWidthClass,
         )}
       >
@@ -1104,7 +1089,7 @@ export function ModalDialog({
         </div>
 
         {footer && (
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-zinc-200/80 bg-[#FBFBFD] px-5 py-3 dark:border-white/[0.07] dark:bg-[#0F0F12]">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-zinc-200/80 bg-zinc-50/70 px-5 py-3 dark:border-white/[0.07] dark:bg-black/25">
             {footer}
           </div>
         )}

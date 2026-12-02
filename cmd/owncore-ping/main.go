@@ -23,6 +23,7 @@ import (
 	"owncore.ping/internal/network"
 	"owncore.ping/internal/scheduler"
 	"owncore.ping/internal/server"
+	"owncore.ping/internal/skin"
 	"owncore.ping/internal/store"
 	"owncore.ping/internal/version"
 )
@@ -165,6 +166,9 @@ func main() {
 		LocalCapabilities: &localCaps,
 	})
 
+	skinMgr := skin.NewManager(filepath.Join(*dataDir, "skins"), filepath.Join(*dataDir, "wallpapers"))
+	log.Printf("Skin manager initialized: %d skins loaded (skins=%s)", len(skinMgr.ListSummaries()), skinMgr.SkinsDir())
+
 	webFS, err := owncoreping.WebDistFS()
 	if err != nil {
 		log.Fatalf("load embedded frontend/dist failed: %v", err)
@@ -176,6 +180,7 @@ func main() {
 		AlertEngine:  alertEngine,
 		Geo:          geoResolver,
 		Scheduler:    sched,
+		Skins:        skinMgr,
 		WebFS:        webFS,
 		DownloadsDir: *downloadsDir,
 		Version:      Version,

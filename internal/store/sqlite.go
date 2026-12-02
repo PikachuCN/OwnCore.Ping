@@ -21,6 +21,7 @@ import (
 
 const (
 	settingsKeySystem              = "system_settings"
+	settingsKeyAppearance          = "appearance_settings"
 	settingsKeySessionSecret       = "auth_session_secret"
 	settingsKeyReportWindowsSeeded = "report_windows_seeded"
 )
