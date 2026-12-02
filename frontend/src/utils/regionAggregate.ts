@@ -217,12 +217,13 @@ export function aggregateByRegion<T>(
 
 export function buildRegionSelectOptions<T = unknown>(
   buckets: ReadonlyArray<RegionBucket<T>>,
-): Array<{ value: string; label: string }> {
+): Array<{ value: string; label: string; badge?: number }> {
   return [
     { value: 'ALL', label: '全部地区' },
     ...buckets.map((b) => ({
       value: b.key,
-      label: `${b.label} (${b.count})`,
+      label: b.label,
+      badge: b.count,
     })),
   ]
 }

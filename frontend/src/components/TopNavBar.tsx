@@ -73,8 +73,17 @@ export function TopNavBar({
         setProbeMenuOpen(false)
       }
     }
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setProbeMenuOpen(false)
+      }
+    }
     window.addEventListener('mousedown', handleOutside)
-    return () => window.removeEventListener('mousedown', handleOutside)
+    window.addEventListener('keydown', handleKey)
+    return () => {
+      window.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('keydown', handleKey)
+    }
   }, [probeMenuOpen])
 
   const onlineProbes = probes.filter((p) => p.status === 'online').length
@@ -194,7 +203,12 @@ export function TopNavBar({
                 </span>
               </>
             )}
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+            <ChevronDown
+              className={cn(
+                'h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-150',
+                probeMenuOpen && 'rotate-180 text-blue-500 dark:text-blue-400',
+              )}
+            />
           </button>
 
           {probeMenuOpen && (

@@ -315,10 +315,11 @@ export function TopologyView({
           value: cc,
           label:
             cc === 'UNKNOWN'
-              ? `未识别 (${cnt})`
+              ? '未识别'
               : cc === 'PRIVATE'
-                ? `内网 (${cnt})`
-                : `${getCountryNameZh(cc)} (${cnt})`,
+                ? '内网'
+                : getCountryNameZh(cc),
+          badge: cnt,
         })),
     ]
   }, [normalizedRows])
@@ -1170,7 +1171,7 @@ export function TopologyView({
                   value={countryFilter}
                   onChange={setCountryFilter}
                   options={countrySelectOptions}
-                  className="w-28"
+                  className="w-32"
                 />
                 <FieldSelect
                   size="sm"

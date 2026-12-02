@@ -138,6 +138,38 @@ body {
   animation: modal-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes dropdown-enter-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dropdown-enter-down {
+  transform-origin: top center;
+  animation: dropdown-enter-down 145ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dropdown-enter-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dropdown-enter-up {
+  transform-origin: bottom center;
+  animation: dropdown-enter-up 145ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @keyframes backdrop-enter {
   from {
     opacity: 0;
@@ -239,6 +271,8 @@ body {
   .page-enter,
   .stagger-item,
   .modal-enter,
+  .dropdown-enter-down,
+  .dropdown-enter-up,
   .backdrop-enter,
   .drawer-enter,
   .toast-enter,
@@ -790,6 +824,104 @@ body {
       0 28px 72px -16px rgba(0, 0, 0, 0.85),
       inset 0 1px 0 rgba(255, 255, 255, 0.06);
   }
+
+  /* 6. Interactive Field Control Surface (.liquid-glass-control) */
+  .liquid-glass-control {
+    background: rgba(255, 255, 255, 0.74);
+    border-color: rgba(15, 23, 42, 0.1);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.86),
+      0 1px 2px rgba(15, 23, 42, 0.035);
+  }
+
+  .liquid-glass-control:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.92);
+    border-color: rgba(15, 23, 42, 0.16);
+  }
+
+  .dark .liquid-glass-control {
+    background: rgba(255, 255, 255, 0.055);
+    border-color: rgba(255, 255, 255, 0.1);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  }
+
+  .dark .liquid-glass-control:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.17);
+  }
+
+  html[data-window-material="solid"] .liquid-glass-control {
+    background: #ffffff;
+    border-color: rgba(228, 228, 231, 0.95);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+
+  html[data-window-material="solid"] .liquid-glass-control:hover:not(:disabled) {
+    background: #fafafa;
+    border-color: rgba(212, 212, 216, 1);
+  }
+
+  html.dark[data-window-material="solid"] .liquid-glass-control {
+    background: #18181c;
+    border-color: rgba(255, 255, 255, 0.095);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+
+  html.dark[data-window-material="solid"] .liquid-glass-control:hover:not(:disabled) {
+    background: #1f1f25;
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  /* 7. Portaled Select & Suggest Popover (.liquid-glass-popover) */
+  .liquid-glass-popover {
+    background: rgba(255, 255, 255, 0.9);
+    -webkit-backdrop-filter: blur(26px) saturate(1.65);
+    backdrop-filter: blur(26px) saturate(1.65);
+    border-color: rgba(15, 23, 42, 0.11);
+    box-shadow:
+      0 18px 46px -12px rgba(15, 23, 42, 0.2),
+      0 4px 12px -4px rgba(15, 23, 42, 0.08),
+      inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  }
+
+  .dark .liquid-glass-popover {
+    background: rgba(18, 20, 28, 0.88);
+    border-color: rgba(255, 255, 255, 0.12);
+    box-shadow:
+      0 22px 54px -12px rgba(0, 0, 0, 0.82),
+      0 6px 16px -6px rgba(0, 0, 0, 0.52),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+
+  html[data-window-material="mica"] .liquid-glass-popover {
+    background: rgba(255, 255, 255, 0.93);
+    -webkit-backdrop-filter: blur(20px) saturate(1.35);
+    backdrop-filter: blur(20px) saturate(1.35);
+  }
+
+  html.dark[data-window-material="mica"] .liquid-glass-popover {
+    background: rgba(19, 20, 26, 0.92);
+  }
+
+  html[data-window-material="solid"] .liquid-glass-popover {
+    background: #ffffff;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: rgba(228, 228, 231, 0.95);
+    box-shadow:
+      0 18px 46px -12px rgba(15, 23, 42, 0.2),
+      0 4px 12px -4px rgba(15, 23, 42, 0.08);
+  }
+
+  html.dark[data-window-material="solid"] .liquid-glass-popover {
+    background: #16161b;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: rgba(255, 255, 255, 0.11);
+    box-shadow:
+      0 22px 54px -12px rgba(0, 0, 0, 0.85),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
 }
 
 /* Specular hover elevation for interactive glass cards */
@@ -981,6 +1113,28 @@ html.dark[data-has-wallpaper="true"]:not([data-window-material="solid"]) .liquid
   background: rgba(18, 20, 28, 0.96);
 }
 
+html[data-has-wallpaper="true"]:not([data-window-material="solid"]) .liquid-glass-control {
+  background: rgba(255, 255, 255, 0.66);
+  border-color: rgba(15, 23, 42, 0.11);
+}
+
+html.dark[data-has-wallpaper="true"]:not([data-window-material="solid"]) .liquid-glass-control {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.115);
+}
+
+html[data-has-wallpaper="true"]:not([data-window-material="solid"]) .liquid-glass-popover {
+  background: rgba(255, 255, 255, 0.88);
+  -webkit-backdrop-filter: blur(var(--glass-blur-modal)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur-modal)) saturate(var(--glass-saturate));
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html.dark[data-has-wallpaper="true"]:not([data-window-material="solid"]) .liquid-glass-popover {
+  background: rgba(16, 18, 26, 0.88);
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
 /* Optional card corner radius override from skin plugins */
 html[data-skin-custom-radius="true"] .liquid-glass-card {
   border-radius: var(--skin-card-radius);
@@ -1094,12 +1248,26 @@ html[data-skin-custom-radius="true"] .liquid-glass-card {
     backdrop-filter: none !important;
   }
 
-  .liquid-glass-inset {
+  .liquid-glass-inset,
+  .liquid-glass-control {
     background: #ffffff !important;
   }
 
-  .dark .liquid-glass-inset {
-    background: #141418 !important;
+  .dark .liquid-glass-inset,
+  .dark .liquid-glass-control {
+    background: #18181c !important;
+  }
+
+  .liquid-glass-popover {
+    background: #ffffff !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  .dark .liquid-glass-popover {
+    background: #16161b !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 
   [data-wallpaper-backdrop] {

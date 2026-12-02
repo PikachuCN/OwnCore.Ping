@@ -341,7 +341,7 @@ export function SearchSuggestInput({
         onKeyDown={handleKeyDown}
         placeholder={placeholder}
         className={cn(
-          'w-full rounded-lg border border-zinc-200/90 bg-white text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-blue-500/80 dark:focus:ring-blue-500/20',
+          'liquid-glass-control w-full rounded-lg border text-zinc-900 outline-none transition placeholder:text-zinc-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/18 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-blue-400/80 dark:focus:ring-blue-500/22',
           isXs ? 'h-7 pl-7 text-[11.5px]' : 'h-8 pl-8 text-[12px]',
           value ? (isXs ? 'pr-6' : 'pr-7') : 'pr-2.5',
           inputClassName,
@@ -380,7 +380,12 @@ export function SearchSuggestInput({
               width: coords.width,
               maxHeight: coords.popoverMaxHeight,
             }}
-            className="modal-enter fixed z-40 flex flex-col overflow-hidden rounded-xl border border-zinc-200/90 bg-white shadow-[0_18px_48px_-12px_rgba(15,23,42,0.22)] dark:border-white/[0.1] dark:bg-[#141418] dark:shadow-[0_22px_56px_-12px_rgba(0,0,0,0.82),inset_0_1px_0_rgba(255,255,255,0.06)]"
+            className={cn(
+              'liquid-glass-popover fixed z-[65] flex flex-col overflow-hidden rounded-xl border',
+              coords.bottom !== undefined
+                ? 'dropdown-enter-up'
+                : 'dropdown-enter-down',
+            )}
           >
             <div
               ref={listRef}
@@ -509,7 +514,7 @@ export function SearchSuggestInput({
             </div>
 
             {flatItems.length > 0 && (
-              <div className="flex shrink-0 items-center justify-between border-t border-zinc-200/75 bg-[#FBFBFD] px-2.5 py-1.5 text-[10px] text-zinc-400 dark:border-white/[0.06] dark:bg-[#0F0F12] dark:text-zinc-500">
+              <div className="flex shrink-0 items-center justify-between border-t border-zinc-200/75 bg-zinc-50/70 px-2.5 py-1.5 text-[10px] text-zinc-400 dark:border-white/[0.07] dark:bg-black/20 dark:text-zinc-500">
                 <div className="flex items-center gap-2">
                   <span>↑↓ 切换</span>
                   <span>Enter 选择</span>

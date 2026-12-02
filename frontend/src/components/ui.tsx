@@ -1,10 +1,16 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
   type ButtonHTMLAttributes,
   type HTMLAttributes,
   type InputHTMLAttributes,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from 'react'
@@ -645,11 +651,15 @@ export function NumberField({
 export interface SelectOption {
   value: string
   label: string
+  badge?: string | number
+  description?: string
+  disabled?: boolean
 }
 
 export interface FieldSelectProps {
   label?: string
   hint?: string
+  placeholder?: string
   value: string
   onChange: (value: string) => void
   options: SelectOption[]
@@ -658,9 +668,20 @@ export interface FieldSelectProps {
   className?: string
 }
 
+interface SelectMenuCoords {
+  top?: number
+  bottom?: number
+  left: number
+  minWidth: number
+  maxWidth: number
+  maxHeight: number
+  placement: 'down' | 'up'
+}
+
 export function FieldSelect({
   label,
   hint,
+  placeholder,
   value,
   onChange,
   options,
@@ -669,11 +690,328 @@ export function FieldSelect({
   className,
 }: FieldSelectProps) {
   const id = useId()
+  const labelId = `${id}-label`
+  const listboxId = `${id}-listbox`
+
+  const [open, setOpen] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [coords, setCoords] = useState<SelectMenuCoords | null>(null)
+
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const typeaheadRef = useRef<{ buffer: string; timer: number | null }>({
+    buffer: '',
+    timer: null,
+  })
+
+  const selectedIndex = useMemo(
+    () => options.findIndex((opt) => opt.value === value),
+    [options, value],
+  )
+  const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : undefined
+
+  const findNextEnabledIndex = useCallback(
+    (start: number, delta: 1 | -1): number => {
+      if (options.length === 0) return -1
+      for (let step = 0; step < options.length; step++) {
+        const idx = (start + delta * step + options.length) % options.length
+        if (!options[idx]?.disabled) return idx
+      }
+      return -1
+    },
+    [options],
+  )
+
+  const findBoundaryEnabledIndex = useCallback(
+    (edge: 'first' | 'last'): number => {
+      if (options.length === 0) return -1
+      if (edge === 'first') {
+        return options.findIndex((o) => !o.disabled)
+      }
+      for (let i = options.length - 1; i >= 0; i--) {
+        if (!options[i]?.disabled) return i
+      }
+      return -1
+    },
+    [options],
+  )
+
+  const updatePosition = useCallback(() => {
+    const trigger = triggerRef.current
+    if (!trigger || typeof window === 'undefined') return
+    const rect = trigger.getBoundingClientRect()
+    const margin = 8
+    const gap = 6
+    const maxViewportW = Math.max(120, window.innerWidth - margin * 2)
+    const minWidth = Math.min(Math.max(rect.width, 136), maxViewportW)
+    const maxWidth = Math.max(minWidth, Math.min(360, maxViewportW))
+
+    const measuredW = menuRef.current?.offsetWidth ?? minWidth
+    const effectiveW = Math.min(maxWidth, Math.max(minWidth, measuredW))
+    const left = Math.max(
+      margin,
+      Math.min(rect.left, window.innerWidth - effectiveW - margin),
+    )
+
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - margin - gap)
+    const spaceAbove = Math.max(0, rect.top - margin - gap)
+    const menuChromeY = 10 // border (2px) + p-1 vertical padding (8px)
+    const estimatedHeight = Math.min(280, Math.max(46, options.length * 34 + menuChromeY))
+    const openUpward =
+      spaceBelow < Math.min(220, estimatedHeight) && spaceAbove > spaceBelow
+    const availableSpace = openUpward ? spaceAbove : spaceBelow
+    const maxHeight = Math.max(
+      88,
+      Math.min(272, Math.floor(availableSpace - menuChromeY)),
+    )
+
+    const next: SelectMenuCoords = openUpward
+      ? {
+          bottom: Math.max(margin, window.innerHeight - rect.top + gap),
+          left,
+          minWidth,
+          maxWidth,
+          maxHeight,
+          placement: 'up',
+        }
+      : {
+          top: rect.bottom + gap,
+          left,
+          minWidth,
+          maxWidth,
+          maxHeight,
+          placement: 'down',
+        }
+
+    setCoords((prev) => {
+      if (
+        prev &&
+        prev.placement === next.placement &&
+        prev.top === next.top &&
+        prev.bottom === next.bottom &&
+        Math.abs(prev.left - next.left) < 0.5 &&
+        Math.abs(prev.minWidth - next.minWidth) < 0.5 &&
+        Math.abs(prev.maxWidth - next.maxWidth) < 0.5 &&
+        Math.abs(prev.maxHeight - next.maxHeight) < 0.5
+      ) {
+        return prev
+      }
+      return next
+    })
+  }, [options.length])
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false)
+    }
+  }, [disabled, open])
+
+  useEffect(() => {
+    return () => {
+      if (typeaheadRef.current.timer !== null) {
+        window.clearTimeout(typeaheadRef.current.timer)
+      }
+    }
+  }, [])
+
+  const openMenu = useCallback(
+    (preferredIndex?: number) => {
+      if (disabled) return
+      const initial =
+        preferredIndex !== undefined &&
+        preferredIndex >= 0 &&
+        !options[preferredIndex]?.disabled
+          ? preferredIndex
+          : selectedIndex >= 0 && !options[selectedIndex]?.disabled
+            ? selectedIndex
+            : findBoundaryEnabledIndex('first')
+      setActiveIndex(Math.max(0, initial))
+      setOpen(true)
+    },
+    [disabled, findBoundaryEnabledIndex, options, selectedIndex],
+  )
+
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+  }, [open, updatePosition, options])
+
+  // Re-clamp horizontal alignment once the portaled menu measures its true content width.
+  useLayoutEffect(() => {
+    if (!open || !coords) return
+    updatePosition()
+  }, [open, coords?.placement, updatePosition])
+
+  useEffect(() => {
+    if (!open) return
+
+    const handleOutside = (e: globalThis.MouseEvent) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (
+        triggerRef.current?.contains(target) ||
+        menuRef.current?.contains(target)
+      ) {
+        return
+      }
+      setOpen(false)
+    }
+
+    const handleKeyCapture = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setOpen(false)
+        triggerRef.current?.focus()
+      } else if (e.key === 'Tab') {
+        setOpen(false)
+      }
+    }
+
+    const handleResize = () => updatePosition()
+
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null
+      if (target && menuRef.current?.contains(target)) {
+        return
+      }
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (
+        rect &&
+        (rect.bottom < 0 ||
+          rect.top > window.innerHeight ||
+          rect.right < 0 ||
+          rect.left > window.innerWidth)
+      ) {
+        setOpen(false)
+        return
+      }
+      updatePosition()
+    }
+
+    window.addEventListener('mousedown', handleOutside)
+    window.addEventListener('keydown', handleKeyCapture, true)
+    window.addEventListener('resize', handleResize)
+    window.addEventListener('scroll', handleScroll, true)
+    return () => {
+      window.removeEventListener('mousedown', handleOutside)
+      window.removeEventListener('keydown', handleKeyCapture, true)
+      window.removeEventListener('resize', handleResize)
+      window.removeEventListener('scroll', handleScroll, true)
+    }
+  }, [open, updatePosition])
+
+  useEffect(() => {
+    if (!open || !listRef.current) return
+    const el = listRef.current.querySelector<HTMLElement>(
+      `[data-select-option-idx="${activeIndex}"]`,
+    )
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeIndex])
+
+  const handleSelect = useCallback(
+    (nextVal: string) => {
+      if (nextVal !== value) {
+        onChange(nextVal)
+      }
+      setOpen(false)
+      triggerRef.current?.focus()
+    },
+    [onChange, value],
+  )
+
+  const handleTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      if (!open) {
+        openMenu()
+        return
+      }
+      const next = findNextEnabledIndex(activeIndex + 1, 1)
+      if (next >= 0) setActiveIndex(next)
+      return
+    }
+
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (!open) {
+        openMenu()
+        return
+      }
+      const prev = findNextEnabledIndex(activeIndex - 1, -1)
+      if (prev >= 0) setActiveIndex(prev)
+      return
+    }
+
+    if (e.key === 'Home' && open) {
+      e.preventDefault()
+      const first = findBoundaryEnabledIndex('first')
+      if (first >= 0) setActiveIndex(first)
+      return
+    }
+
+    if (e.key === 'End' && open) {
+      e.preventDefault()
+      const last = findBoundaryEnabledIndex('last')
+      if (last >= 0) setActiveIndex(last)
+      return
+    }
+
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      if (!open) {
+        openMenu()
+        return
+      }
+      const targetOpt = options[activeIndex]
+      if (targetOpt && !targetOpt.disabled) {
+        handleSelect(targetOpt.value)
+      } else {
+        setOpen(false)
+      }
+      return
+    }
+
+    // Typeahead quick jump for printable single keys
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (typeaheadRef.current.timer !== null) {
+        window.clearTimeout(typeaheadRef.current.timer)
+      }
+      const nextBuffer = (typeaheadRef.current.buffer + e.key).toLowerCase()
+      typeaheadRef.current.buffer = nextBuffer
+      typeaheadRef.current.timer = window.setTimeout(() => {
+        typeaheadRef.current.buffer = ''
+        typeaheadRef.current.timer = null
+      }, 500)
+
+      const matchIdx =
+        options.findIndex(
+          (o) => !o.disabled && o.label.toLowerCase().startsWith(nextBuffer),
+        ) !== -1
+          ? options.findIndex(
+              (o) => !o.disabled && o.label.toLowerCase().startsWith(nextBuffer),
+            )
+          : options.findIndex(
+              (o) => !o.disabled && o.label.toLowerCase().includes(nextBuffer),
+            )
+
+      if (matchIdx >= 0) {
+        setActiveIndex(matchIdx)
+        if (!open) {
+          onChange(options[matchIdx].value)
+        }
+      }
+    }
+  }
 
   return (
     <div className={cn('flex flex-col gap-1', className)}>
       {label && (
         <label
+          id={labelId}
           htmlFor={id}
           className="text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300"
         >
@@ -681,27 +1019,161 @@ export function FieldSelect({
         </label>
       )}
       <div className="relative">
-        <select
+        <button
+          ref={triggerRef}
           id={id}
-          value={value}
+          type="button"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={open ? listboxId : undefined}
+          aria-labelledby={label ? labelId : undefined}
           disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
+          onClick={() => {
+            if (open) {
+              setOpen(false)
+            } else {
+              openMenu()
+            }
+          }}
+          onKeyDown={handleTriggerKeyDown}
           className={cn(
-            'w-full cursor-pointer appearance-none truncate whitespace-nowrap rounded-lg border border-zinc-200/90 bg-white pl-2.5 pr-8 text-[12.5px] text-zinc-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.09] dark:bg-[#18181C] dark:text-zinc-100 dark:focus:border-blue-500/80 dark:focus:ring-blue-500/20',
+            'liquid-glass-control group flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-left text-[12.5px] text-zinc-900 outline-none transition-all duration-150 focus-visible:border-blue-500 focus-visible:ring-2 focus-visible:ring-blue-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:text-zinc-100 dark:focus-visible:border-blue-400/80 dark:focus-visible:ring-blue-500/25',
             size === 'md' ? 'h-9' : 'h-8',
+            open &&
+              '!border-blue-500/65 ring-2 ring-blue-500/18 dark:!border-blue-400/60 dark:ring-blue-500/22',
           )}
         >
-          {options.map((opt) => (
-            <option
-              key={opt.value}
-              value={opt.value}
-              className="bg-white text-zinc-900 dark:bg-[#18181C] dark:text-zinc-100"
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span
+              className={cn(
+                'num-tabular truncate',
+                !selectedOption && 'text-zinc-400 dark:text-zinc-500',
+              )}
             >
-              {opt.label}
-            </option>
-          ))}
-        </select>
-        <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400 dark:text-zinc-500" />
+              {selectedOption ? selectedOption.label : placeholder ?? ''}
+            </span>
+            {selectedOption?.badge !== undefined && (
+              <span className="num-tabular shrink-0 rounded-md bg-zinc-200/75 px-1.5 py-[1px] font-mono-code text-[10px] font-medium leading-tight text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300">
+                {selectedOption.badge}
+              </span>
+            )}
+          </span>
+          <ChevronDown
+            className={cn(
+              'h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-150 group-hover:text-zinc-600 dark:text-zinc-500 dark:group-hover:text-zinc-300',
+              open && 'rotate-180 !text-blue-500 dark:!text-blue-400',
+            )}
+            strokeWidth={1.8}
+          />
+        </button>
+
+        {open &&
+          coords &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              ref={menuRef}
+              id={listboxId}
+              role="listbox"
+              aria-labelledby={label ? labelId : undefined}
+              onClick={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              style={{
+                top: coords.top,
+                bottom: coords.bottom,
+                left: coords.left,
+                minWidth: coords.minWidth,
+                maxWidth: coords.maxWidth,
+              }}
+              className={cn(
+                'liquid-glass-popover fixed z-[70] flex flex-col overflow-hidden rounded-xl border p-1',
+                coords.placement === 'up'
+                  ? 'dropdown-enter-up'
+                  : 'dropdown-enter-down',
+              )}
+            >
+              <div
+                ref={listRef}
+                style={{ maxHeight: coords.maxHeight }}
+                className="flex flex-col gap-0.5 overflow-y-auto overscroll-contain"
+              >
+                {options.length === 0 ? (
+                  <div className="px-2.5 py-3 text-center text-[11.5px] text-zinc-400 dark:text-zinc-500">
+                    暂无可选项
+                  </div>
+                ) : (
+                  options.map((opt, idx) => {
+                    const selected = opt.value === value
+                    const highlighted = idx === activeIndex
+                    return (
+                      <button
+                        key={`${opt.value}::${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        disabled={opt.disabled}
+                        data-select-option-idx={idx}
+                        title={opt.label}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onMouseEnter={() => {
+                          if (!opt.disabled) setActiveIndex(idx)
+                        }}
+                        onClick={() => {
+                          if (opt.disabled) return
+                          handleSelect(opt.value)
+                        }}
+                        className={cn(
+                          'flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-45',
+                          selected
+                            ? highlighted
+                              ? 'bg-blue-500/[0.15] font-medium text-blue-700 dark:bg-blue-500/[0.22] dark:text-blue-200'
+                              : 'bg-blue-500/[0.1] font-medium text-blue-700 dark:bg-blue-500/[0.15] dark:text-blue-300'
+                            : highlighted
+                              ? 'bg-zinc-900/[0.06] text-zinc-950 dark:bg-white/[0.08] dark:text-white'
+                              : 'text-zinc-700 hover:bg-zinc-900/[0.05] hover:text-zinc-950 dark:text-zinc-200 dark:hover:bg-white/[0.07] dark:hover:text-white',
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="num-tabular truncate leading-snug">
+                            {opt.label}
+                          </div>
+                          {opt.description && (
+                            <div className="mt-0.5 truncate text-[10.5px] font-normal text-zinc-400 dark:text-zinc-500">
+                              {opt.description}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {opt.badge !== undefined && (
+                            <span
+                              className={cn(
+                                'num-tabular rounded-md px-1.5 py-[1px] font-mono-code text-[10.5px] font-medium leading-tight',
+                                selected
+                                  ? 'bg-blue-500/15 text-blue-700 dark:bg-blue-400/20 dark:text-blue-200'
+                                  : 'bg-zinc-200/75 text-zinc-500 dark:bg-white/[0.08] dark:text-zinc-400',
+                              )}
+                            >
+                              {opt.badge}
+                            </span>
+                          )}
+                          <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                            {selected && (
+                              <Check
+                                className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400"
+                                strokeWidth={2.25}
+                              />
+                            )}
+                          </span>
+                        </div>
+                      </button>
+                    )
+                  })
+                )}
+              </div>
+            </div>,
+            document.body,
+          )}
       </div>
       {hint && (
         <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">

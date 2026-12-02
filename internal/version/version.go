@@ -4,4 +4,4 @@ package version
 // Release builds may also override main.Version at link time via:
 //
 //	-ldflags "-X main.Version=<semver>"
-const Default = "1.0.11"
+const Default = "1.0.12"
