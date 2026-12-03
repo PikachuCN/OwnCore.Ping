@@ -331,6 +331,9 @@ func (s *Scheduler) ForceRefreshTopology(ctx context.Context) (serverCount int, 
 
 		sem := make(chan struct{}, concurrency)
 		var wg sync.WaitGroup
+		var resMu sync.Mutex
+		batchSamples := make([]model.ProbeSample, 0, len(snapshotTargets))
+		batchTraces := make([]model.TracerouteSnapshot, 0, len(snapshotTargets))
 		for _, srv := range snapshotTargets {
 			if sweepCtx.Err() != nil {
 				break
@@ -355,12 +358,21 @@ func (s *Scheduler) ForceRefreshTopology(ctx context.Context) (serverCount int, 
 					MaxTraceHops:    settings.MaxTraceHops,
 					RunTrace:        target.EnableTrace,
 				})
-				if err := s.hub.EmitLocalProbeResult(pCtx, centerNode, &sample, trace); err != nil {
-					log.Printf("[scheduler] force refresh local probe result for %s failed: %v", target.ID, err)
+				resMu.Lock()
+				batchSamples = append(batchSamples, sample)
+				if trace != nil {
+					batchTraces = append(batchTraces, *trace)
 				}
+				resMu.Unlock()
 			}()
 		}
 		wg.Wait()
+
+		if len(batchSamples) > 0 || len(batchTraces) > 0 {
+			if err := s.hub.EmitLocalProbeBatch(sweepCtx, centerNode, batchSamples, batchTraces); err != nil {
+				log.Printf("[scheduler] force refresh local probe batch failed: %v", err)
+			}
+		}
 	}()
 
 	return len(targets), true
@@ -380,7 +392,7 @@ func (s *Scheduler) RunProbeRoundOnce(ctx context.Context) error {
 	}
 
 	nowUnix := time.Now().UTC().Unix()
-	_ = s.store.UpdateNodeHeartbeat(ctx, model.DefaultCenterNodeID, model.NodeStatusOnline, "center", s.CenterPublicIP(), s.opts.LocalCapabilities, nil, nowUnix)
+	_ = s.store.RecordNodeHeartbeat(ctx, model.DefaultCenterNodeID, model.NodeStatusOnline, "", "", s.opts.LocalCapabilities, nil, nowUnix)
 
 	targets, err := s.store.ListServersForProbe(ctx, model.DefaultCenterNodeID)
 	if err != nil {
@@ -401,6 +413,9 @@ func (s *Scheduler) RunProbeRoundOnce(ctx context.Context) error {
 
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
+	var resMu sync.Mutex
+	batchSamples := make([]model.ProbeSample, 0, len(targets))
+	batchTraces := make([]model.TracerouteSnapshot, 0)
 	for _, srv := range targets {
 		if ctx.Err() != nil {
 			break
@@ -436,12 +451,21 @@ func (s *Scheduler) RunProbeRoundOnce(ctx context.Context) error {
 				MaxTraceHops:    settings.MaxTraceHops,
 				RunTrace:        runTrace,
 			})
-			if err := s.hub.EmitLocalProbeResult(pCtx, centerNode, &sample, trace); err != nil {
-				log.Printf("[scheduler] persist local probe result for %s failed: %v", target.ID, err)
+			resMu.Lock()
+			batchSamples = append(batchSamples, sample)
+			if trace != nil {
+				batchTraces = append(batchTraces, *trace)
 			}
+			resMu.Unlock()
 		}()
 	}
 	wg.Wait()
+
+	if len(batchSamples) > 0 || len(batchTraces) > 0 {
+		if err := s.hub.EmitLocalProbeBatch(ctx, centerNode, batchSamples, batchTraces); err != nil {
+			log.Printf("[scheduler] persist local probe batch failed: %v", err)
+		}
+	}
 	return nil
 }
 

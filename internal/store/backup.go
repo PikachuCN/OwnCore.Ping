@@ -305,7 +305,8 @@ func (s *Store) buildBackupArchive(ctx context.Context, destPath, id string, cre
 
 	snapPath := filepath.Join(tmpDir, "snapshot.db")
 
-	// Step 1: Take a consistent point-in-time snapshot via SQLite VACUUM INTO under writeMu.
+	// Step 1: Flush buffered writes and take a consistent point-in-time snapshot via SQLite VACUUM INTO under writeMu.
+	s.FlushPendingWrites(ctx)
 	s.writeMu.Lock()
 	vacuumSQL := fmt.Sprintf("VACUUM INTO '%s'", escapeSQLiteString(filepath.ToSlash(snapPath)))
 	_, err = s.writeDB.ExecContext(ctx, vacuumSQL)
@@ -814,6 +815,7 @@ func (s *Store) RestoreFromReader(ctx context.Context, r io.Reader, opts Restore
 	_ = conn.Close()
 	conn = nil
 
+	s.wb.resetAll()
 	s.cache.invalidateAll()
 
 	// Re-verify platform invariants (session secret, default settings, center node, report windows).

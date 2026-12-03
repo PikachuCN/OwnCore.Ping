@@ -496,7 +496,7 @@ func (h *Hub) handleHeartbeat(ctx context.Context, nc *nodeConn, env protocol.En
 		}
 	}
 
-	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", ipUpdate, &caps, nil, nowUnix)
+	_ = h.store.RecordNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", ipUpdate, &caps, nil, nowUnix)
 	if network.IsPublicIP(ipUpdate) {
 		if h.autoLocateNodeFromIP(ctx, nc.nodeID, ipUpdate) {
 			if fresh, getErr := h.store.GetNode(ctx, nc.nodeID); getErr == nil && fresh != nil {
@@ -572,7 +572,7 @@ func (h *Hub) handleProbeBatch(ctx context.Context, nc *nodeConn, env protocol.E
 	h.sendEnvelope(nc, protocol.MsgBatchAck, env.RequestID, ack)
 
 	nowUnix := time.Now().UTC().Unix()
-	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", "", nil, nil, nowUnix)
+	_ = h.store.RecordNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", "", nil, nil, nowUnix)
 
 	if err != nil || duplicate || !inserted {
 		return
@@ -622,12 +622,12 @@ func (h *Hub) handleHostMetric(ctx context.Context, nc *nodeConn, env protocol.E
 		metric.Timestamp = time.Unix(metric.TsUnix, 0).UTC().Format(time.RFC3339)
 	}
 
-	if err := h.store.InsertHostMetric(ctx, metric); err != nil {
-		log.Printf("[hub] insert host metric for %s failed: %v", nc.nodeID, err)
+	if err := h.store.EnqueueHostMetric(ctx, metric); err != nil {
+		log.Printf("[hub] enqueue host metric for %s failed: %v", nc.nodeID, err)
 		return
 	}
 	nowUnix := time.Now().UTC().Unix()
-	_ = h.store.UpdateNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", "", nil, nil, nowUnix)
+	_ = h.store.RecordNodeHeartbeat(ctx, nc.nodeID, model.NodeStatusOnline, "", "", nil, nil, nowUnix)
 
 	if eng := h.getAlertEngine(); eng != nil {
 		eng.EvaluateHostMetric(ctx, nc.node, metric)
@@ -673,40 +673,55 @@ func (h *Hub) handleTraceResult(ctx context.Context, nc *nodeConn, env protocol.
 	})
 }
 
-// EmitLocalProbeResult persists and broadcasts a sample and/or traceroute collected by Center's local probe.
+// EmitLocalProbeResult persists and broadcasts a single sample and/or traceroute collected by Center's local probe.
 func (h *Hub) EmitLocalProbeResult(ctx context.Context, probeNode model.MonitorNode, sample *model.ProbeSample, trace *model.TracerouteSnapshot) error {
 	var samples []model.ProbeSample
 	var traces []model.TracerouteSnapshot
-	var serverID string
-
 	if sample != nil {
-		smp := *sample
+		samples = []model.ProbeSample{*sample}
+	}
+	if trace != nil {
+		traces = []model.TracerouteSnapshot{*trace}
+	}
+	return h.EmitLocalProbeBatch(ctx, probeNode, samples, traces)
+}
+
+// EmitLocalProbeBatch persists and broadcasts a full round of samples and/or traceroutes collected by Center's
+// local probe in a single SQLite transaction and a single SSE broadcast.
+func (h *Hub) EmitLocalProbeBatch(ctx context.Context, probeNode model.MonitorNode, rawSamples []model.ProbeSample, rawTraces []model.TracerouteSnapshot) error {
+	if len(rawSamples) == 0 && len(rawTraces) == 0 {
+		return nil
+	}
+
+	nowUnix := time.Now().UTC().Unix()
+	samples := make([]model.ProbeSample, 0, len(rawSamples))
+	traces := make([]model.TracerouteSnapshot, 0, len(rawTraces))
+	serverSet := make(map[string]struct{}, len(rawSamples)+len(rawTraces))
+
+	for _, smp := range rawSamples {
 		if smp.ProbeNodeID == "" {
 			smp.ProbeNodeID = probeNode.ID
 		}
 		if smp.TsUnix <= 0 {
-			smp.TsUnix = time.Now().UTC().Unix()
+			smp.TsUnix = nowUnix
 		}
-		serverID = smp.ServerID
+		if smp.ServerID != "" {
+			serverSet[smp.ServerID] = struct{}{}
+		}
 		samples = append(samples, smp)
 	}
-	if trace != nil {
-		tr := *trace
+	for _, tr := range rawTraces {
 		if tr.ProbeNodeID == "" {
 			tr.ProbeNodeID = probeNode.ID
 		}
 		if tr.TsUnix <= 0 {
-			tr.TsUnix = time.Now().UTC().Unix()
+			tr.TsUnix = nowUnix
 		}
 		h.EnrichTraceroute(&tr, probeNode.RegionCode)
-		if serverID == "" {
-			serverID = tr.ServerID
+		if tr.ServerID != "" {
+			serverSet[tr.ServerID] = struct{}{}
 		}
 		traces = append(traces, tr)
-	}
-
-	if len(samples) == 0 && len(traces) == 0 {
-		return nil
 	}
 
 	if _, _, err := h.store.IngestProbeBatch(ctx, probeNode.ID, "", samples, traces); err != nil {
@@ -722,9 +737,9 @@ func (h *Hub) EmitLocalProbeResult(ctx context.Context, probeNode model.MonitorN
 		})
 	}
 
-	serverIDs := []string{}
-	if serverID != "" {
-		serverIDs = []string{serverID}
+	serverIDs := make([]string, 0, len(serverSet))
+	for id := range serverSet {
+		serverIDs = append(serverIDs, id)
 	}
 	h.BroadcastSSE("probe_update", map[string]any{
 		"probeNodeId": probeNode.ID,

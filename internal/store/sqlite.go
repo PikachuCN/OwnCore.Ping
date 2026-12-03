@@ -40,7 +40,7 @@ var (
 )
 
 // Store wraps pure-Go SQLite persistence with serialized writes, concurrent WAL reads,
-// and tightly-bounded in-memory read caches.
+// tightly-bounded in-memory read caches, and coalesced micro-batch writers.
 type Store struct {
 	path          string
 	backupDir     string
@@ -50,6 +50,7 @@ type Store struct {
 	secretMu      sync.RWMutex
 	sessionSecret []byte
 	cache         *storeCache
+	wb            *writeBuffer
 }
 
 // Open initializes SQLite at path (or ":memory:" for tests), runs migrations,
@@ -135,6 +136,7 @@ func Open(path string) (*Store, error) {
 	}
 
 	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA optimize`)
+	s.wb = newWriteBuffer(s)
 
 	return s, nil
 }
@@ -152,8 +154,12 @@ func buildReadDSN(path string) string {
 	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8192)", cleaned)
 }
 
-// Close flushes WAL checkpoints and closes all SQLite connections.
+// Close flushes buffered writes, runs PRAGMA optimize + WAL checkpoint, and closes all SQLite connections.
 func (s *Store) Close() error {
+	if s.wb != nil {
+		s.wb.stopAndFlush()
+	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -482,6 +488,7 @@ func (s *Store) CompactAndCheckpoint(ctx context.Context, mode string) (model.DB
 	}
 
 	started := time.Now()
+	s.FlushPendingWrites(ctx)
 	beforeStats, err := s.GetDBStats(ctx)
 	if err != nil {
 		return model.DBCompactResult{}, err

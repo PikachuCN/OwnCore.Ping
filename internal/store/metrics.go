@@ -18,6 +18,8 @@ import (
 // ErrInvalidHistoryScope is returned when ClearHistoricalData receives an unsupported scope.
 var ErrInvalidHistoryScope = errors.New("invalid historical data scope")
 
+var errHostMetricNodeRequired = errors.New("host metric nodeId is required")
+
 // ParseRangeDuration parses dashboard/report range strings ("1h","6h","24h","48h","7d","14d","30d","90d").
 func ParseRangeDuration(rangeStr string) (time.Duration, string) {
 	switch strings.ToLower(strings.TrimSpace(rangeStr)) {
@@ -214,6 +216,21 @@ INSERT INTO traceroute_snapshots (
 		}
 		defer traceStmt.Close()
 
+		sigLookupStmt, err := tx.PrepareContext(ctx, `
+SELECT ts_unix, resolved_ip, path_signature, is_detour, hop_count
+FROM latest_traceroutes
+WHERE server_id = ? AND probe_node_id = ?`)
+		if err != nil {
+			return false, false, fmt.Errorf("prepare latest trace sig lookup: %w", err)
+		}
+		defer sigLookupStmt.Close()
+
+		// Track per-pair latest signature inside this transaction so unchanged consecutive traces
+		// store lightweight metadata rows (hops_json = '[]') in traceroute_snapshots while
+		// latest_traceroutes always retains full hops_json.
+		prevSigs := make(map[samplePairKey]traceSigSummary)
+		prevFound := make(map[samplePairKey]bool)
+
 		for _, tr := range traces {
 			if _, ok := validServers[tr.ServerID]; !ok {
 				continue
@@ -234,10 +251,48 @@ INSERT INTO traceroute_snapshots (
 			countryJSON := marshalJSONOrDefault(tr.CountryPath, "[]")
 			carrierJSON := marshalJSONOrDefault(tr.CarrierTags, "[]")
 
+			pk := samplePairKey{serverID: tr.ServerID, probeNodeID: pNode}
+			prevSig, hasPrev := prevSigs[pk]
+			if _, checked := prevFound[pk]; !checked {
+				if cachedSig, hit := s.cache.getLatestTraceSig(pk); hit {
+					prevSig = cachedSig
+					hasPrev = true
+				} else {
+					var dbTs int64
+					var dbIP, dbPathSig string
+					var dbDetour, dbHopCount int
+					if scanErr := sigLookupStmt.QueryRowContext(ctx, tr.ServerID, pNode).Scan(&dbTs, &dbIP, &dbPathSig, &dbDetour, &dbHopCount); scanErr == nil {
+						prevSig = traceSigSummary{
+							tsUnix:        dbTs,
+							resolvedIP:    dbIP,
+							pathSignature: dbPathSig,
+							isDetour:      intToBool(dbDetour),
+							hopCount:      dbHopCount,
+						}
+						hasPrev = true
+					}
+				}
+				prevFound[pk] = hasPrev
+				if hasPrev {
+					prevSigs[pk] = prevSig
+				}
+			}
+
+			historyHopsJSON := hopsJSON
+			if hasPrev &&
+				tr.PathSignature != "" &&
+				ts >= prevSig.tsUnix &&
+				tr.PathSignature == prevSig.pathSignature &&
+				tr.ResolvedIP == prevSig.resolvedIP &&
+				tr.IsDetour == prevSig.isDetour &&
+				hopCount == prevSig.hopCount {
+				historyHopsJSON = "[]"
+			}
+
 			res, execErr := traceStmt.ExecContext(ctx,
 				tr.ServerID, pNode, ts, tr.ResolvedIP,
 				tr.EntryCountry, tr.EntryCountryName, tr.EntryCity, tr.EntryASN, tr.EntryOrg,
-				hopCount, hopsJSON, countryJSON, carrierJSON,
+				hopCount, historyHopsJSON, countryJSON, carrierJSON,
 				tr.PrimaryCarrier, boolToInt(tr.IsDetour), tr.DetourReason, tr.PathSignature,
 			)
 			if execErr != nil {
@@ -249,7 +304,17 @@ INSERT INTO traceroute_snapshots (
 			tr.TsUnix = ts
 			tr.HopCount = hopCount
 
-			pk := samplePairKey{serverID: tr.ServerID, probeNodeID: pNode}
+			if !hasPrev || ts >= prevSig.tsUnix {
+				prevSigs[pk] = traceSigSummary{
+					tsUnix:        ts,
+					resolvedIP:    tr.ResolvedIP,
+					pathSignature: tr.PathSignature,
+					isDetour:      tr.IsDetour,
+					hopCount:      hopCount,
+				}
+				prevFound[pk] = true
+			}
+
 			if cur, exists := latestTraces[pk]; !exists || ts >= cur.tr.TsUnix {
 				latestTraces[pk] = tracePayload{
 					tr:          tr,
@@ -364,13 +429,17 @@ func (s *Store) InsertHostMetric(ctx context.Context, m model.HostMetric) error 
 // InsertHostMetricsBatch persists a batch of Agent host telemetry snapshots in one transaction
 // and upserts the newest snapshot per node into latest_host_metrics.
 func (s *Store) InsertHostMetricsBatch(ctx context.Context, metrics []model.HostMetric) error {
+	return s.insertHostMetricsBatchInternal(ctx, metrics, false)
+}
+
+func (s *Store) insertHostMetricsBatchInternal(ctx context.Context, metrics []model.HostMetric, skipDeletedNodes bool) error {
 	if len(metrics) == 0 {
 		return nil
 	}
 	nowUnix := time.Now().UTC().Unix()
 	for i := range metrics {
 		if metrics[i].NodeID == "" {
-			return errors.New("host metric nodeId is required")
+			return errHostMetricNodeRequired
 		}
 		if metrics[i].TsUnix <= 0 {
 			metrics[i].TsUnix = nowUnix
@@ -386,6 +455,22 @@ func (s *Store) InsertHostMetricsBatch(ctx context.Context, metrics []model.Host
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var validNodes map[string]struct{}
+	if skipDeletedNodes {
+		validNodes = make(map[string]struct{})
+		nRows, nErr := tx.QueryContext(ctx, `SELECT id FROM monitor_nodes`)
+		if nErr != nil {
+			return fmt.Errorf("load valid node ids: %w", nErr)
+		}
+		for nRows.Next() {
+			var id string
+			if sErr := nRows.Scan(&id); sErr == nil {
+				validNodes[id] = struct{}{}
+			}
+		}
+		nRows.Close()
+	}
+
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO host_metrics (
 	node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
@@ -400,6 +485,11 @@ INSERT INTO host_metrics (
 
 	latestByNode := make(map[string]model.HostMetric, len(metrics))
 	for _, m := range metrics {
+		if validNodes != nil {
+			if _, ok := validNodes[m.NodeID]; !ok {
+				continue
+			}
+		}
 		res, execErr := stmt.ExecContext(ctx,
 			m.NodeID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
 			int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
@@ -411,12 +501,16 @@ INSERT INTO host_metrics (
 		}
 		id, _ := res.LastInsertId()
 		m.ID = id
+		if m.Timestamp == "" {
+			m.Timestamp = unixToRFC3339(m.TsUnix)
+		}
 		if cur, ok := latestByNode[m.NodeID]; !ok || m.TsUnix >= cur.TsUnix {
 			latestByNode[m.NodeID] = m
 		}
 	}
 
-	latestStmt, err := tx.PrepareContext(ctx, `
+	if len(latestByNode) > 0 {
+		latestStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO latest_host_metrics (
 	node_id, metric_id, ts_unix, cpu_pct, load_1, load_5, load_15,
 	mem_used, mem_total, swap_used, swap_total,
@@ -443,30 +537,40 @@ ON CONFLICT(node_id) DO UPDATE SET
 	tcp_conns = excluded.tcp_conns,
 	uptime_sec = excluded.uptime_sec
 WHERE excluded.ts_unix >= latest_host_metrics.ts_unix`)
-	if err != nil {
-		return fmt.Errorf("prepare latest_host_metrics upsert: %w", err)
-	}
-	defer latestStmt.Close()
+		if err != nil {
+			return fmt.Errorf("prepare latest_host_metrics upsert: %w", err)
+		}
+		defer latestStmt.Close()
 
-	for _, m := range latestByNode {
-		if _, execErr := latestStmt.ExecContext(ctx,
-			m.NodeID, m.ID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
-			int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
-			int64(m.DiskUsed), int64(m.DiskTotal), int64(m.NetRxBps), int64(m.NetTxBps),
-			int64(m.NetRxTotal), int64(m.NetTxTotal), m.TCPConns, int64(m.UptimeSec),
-		); execErr != nil {
-			return fmt.Errorf("upsert latest host metric (%s): %w", m.NodeID, execErr)
+		for _, m := range latestByNode {
+			if _, execErr := latestStmt.ExecContext(ctx,
+				m.NodeID, m.ID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
+				int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
+				int64(m.DiskUsed), int64(m.DiskTotal), int64(m.NetRxBps), int64(m.NetTxBps),
+				int64(m.NetRxTotal), int64(m.NetTxTotal), m.TCPConns, int64(m.UptimeSec),
+			); execErr != nil {
+				return fmt.Errorf("upsert latest host metric (%s): %w", m.NodeID, execErr)
+			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit host_metrics batch: %w", err)
 	}
+	if !skipDeletedNodes && s.wb != nil && len(latestByNode) > 0 {
+		committed := make([]model.HostMetric, 0, len(latestByNode))
+		for _, m := range latestByNode {
+			committed = append(committed, m)
+		}
+		s.wb.recordLatestHostOverlay(committed)
+	}
 	return nil
 }
 
-// GetLatestHostMetric returns the most recent HostMetric for nodeID in O(1) via latest_host_metrics.
+// GetLatestHostMetric returns the most recent HostMetric for nodeID in O(1) via memory overlay + latest_host_metrics.
 func (s *Store) GetLatestHostMetric(ctx context.Context, nodeID string) (*model.HostMetric, error) {
+	overlay, hasOverlay := s.wb.getLatestHostOverlay(nodeID)
+
 	row := s.readDB.QueryRowContext(ctx, `
 SELECT metric_id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
        mem_used, mem_total, swap_used, swap_total,
@@ -477,10 +581,18 @@ WHERE node_id = ?`, nodeID)
 
 	m, err := scanHostMetric(row)
 	if errors.Is(err, sql.ErrNoRows) {
+		if hasOverlay {
+			cp := overlay
+			return &cp, nil
+		}
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get latest host metric (%s): %w", nodeID, err)
+	}
+	if hasOverlay && overlay.TsUnix >= m.TsUnix {
+		cp := overlay
+		return &cp, nil
 	}
 	return &m, nil
 }
@@ -505,12 +617,25 @@ FROM latest_host_metrics`)
 		}
 		res[m.NodeID] = m
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if overlays := s.wb.copyLatestHostOverlay(); len(overlays) > 0 {
+		for nodeID, ov := range overlays {
+			if cur, ok := res[nodeID]; !ok || ov.TsUnix >= cur.TsUnix {
+				res[nodeID] = ov
+			}
+		}
+	}
+	return res, nil
 }
 
 // ListHostMetricHistory returns time-ordered host metrics for nodeID, using SQL-side time-bucket
 // aggregation on wider ranges so SQLite never streams tens of thousands of raw rows into Go memory.
 func (s *Store) ListHostMetricHistory(ctx context.Context, nodeID string, fromUnix, toUnix int64, maxPoints int) ([]model.HostMetric, error) {
+	if s.wb != nil && s.wb.hasPendingHostMetricsForNode(nodeID) {
+		s.wb.flushHostMetrics(ctx)
+	}
 	if maxPoints <= 0 {
 		maxPoints = 180
 	}
@@ -1135,6 +1260,10 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 		return nil, fmt.Errorf("%w: %q", ErrInvalidHistoryScope, scope)
 	}
 
+	if norm == "all" || norm == "host_metrics" {
+		s.wb.clearHostMetrics()
+	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -1175,154 +1304,250 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 	if norm == "all" || norm == "traces" {
 		s.cache.invalidateLatestTraceSigs()
 	}
+	if norm == "all" || norm == "host_metrics" {
+		s.wb.clearHostMetrics()
+	}
 
 	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum`)
 	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return deleted, nil
 }
 
-// ReenrichTracerouteSnapshots re-evaluates all stored traceroute snapshots against the current GeoResolver
-// (MaxMind Country/ASN + QQWry) and probe node origin countries, updating persisted geo/route columns in place.
+// ReenrichTracerouteSnapshots re-evaluates stored traceroute snapshots in bounded chunks against
+// the current GeoResolver (MaxMind Country/ASN + QQWry) and probe node origin countries,
+// keeping both latest_traceroutes (full hops) and traceroute_snapshots (full or slim rows) synchronized.
 func (s *Store) ReenrichTracerouteSnapshots(
 	ctx context.Context,
 	resolver network.GeoResolver,
 	nodeRegionByID map[string]string,
 ) (int, error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	const chunkSize = 500
 
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("begin reenrich traceroutes tx: %w", err)
+	// 1. Re-enrich latest_traceroutes first (always carries full hops_json).
+	latestEnriched := make(map[samplePairKey]model.TracerouteSnapshot)
+	{
+		rows, err := s.readDB.QueryContext(ctx, `
+SELECT trace_id, server_id, probe_node_id, ts_unix, resolved_ip,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+       hop_count, hops_json, country_path_json, carrier_tags_json,
+       primary_carrier, is_detour, detour_reason, path_signature
+FROM latest_traceroutes`)
+		if err != nil {
+			return 0, fmt.Errorf("query latest_traceroutes for reenrich: %w", err)
+		}
+		var latestSnaps []model.TracerouteSnapshot
+		for rows.Next() {
+			snap, scanErr := scanTracerouteSnapshotWithCity(rows)
+			if scanErr != nil {
+				rows.Close()
+				return 0, scanErr
+			}
+			latestSnaps = append(latestSnaps, snap)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		rows.Close()
+
+		if len(latestSnaps) > 0 {
+			for i := range latestSnaps {
+				originCountry := ""
+				if nodeRegionByID != nil {
+					originCountry = nodeRegionByID[latestSnaps[i].ProbeNodeID]
+				}
+				network.EnrichTraceroute(&latestSnaps[i], originCountry, resolver)
+				latestEnriched[samplePairKey{serverID: latestSnaps[i].ServerID, probeNodeID: latestSnaps[i].ProbeNodeID}] = latestSnaps[i]
+			}
+
+			s.writeMu.Lock()
+			tx, err := s.writeDB.BeginTx(ctx, nil)
+			if err != nil {
+				s.writeMu.Unlock()
+				return 0, fmt.Errorf("begin reenrich latest_traceroutes tx: %w", err)
+			}
+			stmt, err := tx.PrepareContext(ctx, `
+UPDATE latest_traceroutes
+SET entry_country = ?, entry_country_name = ?, entry_city = ?, entry_asn = ?, entry_org = ?,
+    hops_json = ?, country_path_json = ?, carrier_tags_json = ?,
+    primary_carrier = ?, is_detour = ?, detour_reason = ?, path_signature = ?
+WHERE server_id = ? AND probe_node_id = ?`)
+			if err != nil {
+				_ = tx.Rollback()
+				s.writeMu.Unlock()
+				return 0, fmt.Errorf("prepare latest_traceroutes reenrich update: %w", err)
+			}
+			for i := range latestSnaps {
+				snap := latestSnaps[i]
+				if _, execErr := stmt.ExecContext(ctx,
+					snap.EntryCountry, snap.EntryCountryName, snap.EntryCity, snap.EntryASN, snap.EntryOrg,
+					marshalJSONOrDefault(snap.Hops, "[]"),
+					marshalJSONOrDefault(snap.CountryPath, "[]"),
+					marshalJSONOrDefault(snap.CarrierTags, "[]"),
+					snap.PrimaryCarrier, boolToInt(snap.IsDetour), snap.DetourReason, snap.PathSignature,
+					snap.ServerID, snap.ProbeNodeID,
+				); execErr != nil {
+					stmt.Close()
+					_ = tx.Rollback()
+					s.writeMu.Unlock()
+					return 0, fmt.Errorf("update latest_traceroutes (%s/%s): %w", snap.ServerID, snap.ProbeNodeID, execErr)
+				}
+			}
+			stmt.Close()
+			if err := tx.Commit(); err != nil {
+				s.writeMu.Unlock()
+				return 0, fmt.Errorf("commit reenrich latest_traceroutes: %w", err)
+			}
+			s.writeMu.Unlock()
+		}
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, `
+	// 2. Re-enrich historical traceroute_snapshots in bounded chunks, releasing writeMu between chunks.
+	updated := 0
+	var lastID int64
+	for {
+		if ctx.Err() != nil {
+			return updated, ctx.Err()
+		}
+		rows, err := s.readDB.QueryContext(ctx, `
 SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
        entry_country, entry_country_name, entry_city, entry_asn, entry_org,
        hop_count, hops_json, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
 FROM traceroute_snapshots
-ORDER BY id ASC`)
-	if err != nil {
-		return 0, fmt.Errorf("query traceroute snapshots for reenrich: %w", err)
-	}
+WHERE id > ?
+ORDER BY id ASC
+LIMIT ?`, lastID, chunkSize)
+		if err != nil {
+			return updated, fmt.Errorf("query traceroute snapshots chunk for reenrich: %w", err)
+		}
 
-	var snaps []model.TracerouteSnapshot
-	for rows.Next() {
-		snap, scanErr := scanTracerouteSnapshotWithCity(rows)
-		if scanErr != nil {
+		snaps := make([]model.TracerouteSnapshot, 0, chunkSize)
+		hadHops := make([]bool, 0, chunkSize)
+		for rows.Next() {
+			snap, scanErr := scanTracerouteSnapshotWithCity(rows)
+			if scanErr != nil {
+				rows.Close()
+				return updated, scanErr
+			}
+			if snap.ID > lastID {
+				lastID = snap.ID
+			}
+			snaps = append(snaps, snap)
+			hadHops = append(hadHops, len(snap.Hops) > 0)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
-			return 0, scanErr
+			return updated, err
 		}
-		snaps = append(snaps, snap)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, err
-	}
-	rows.Close()
 
-	if len(snaps) == 0 {
-		return 0, nil
-	}
+		if len(snaps) == 0 {
+			break
+		}
 
-	stmt, err := tx.PrepareContext(ctx, `
+		// Compute enrichment outside writeMu.
+		for i := range snaps {
+			originCountry := ""
+			if nodeRegionByID != nil {
+				originCountry = nodeRegionByID[snaps[i].ProbeNodeID]
+			}
+			if hadHops[i] {
+				network.EnrichTraceroute(&snaps[i], originCountry, resolver)
+			} else {
+				// Slim unchanged historical row (hops_json == '[]'): preserve slimness while updating entry geo.
+				if lt, ok := latestEnriched[samplePairKey{serverID: snaps[i].ServerID, probeNodeID: snaps[i].ProbeNodeID}]; ok &&
+					snaps[i].ResolvedIP == lt.ResolvedIP && snaps[i].HopCount == lt.HopCount {
+					snaps[i].EntryCountry = lt.EntryCountry
+					snaps[i].EntryCountryName = lt.EntryCountryName
+					snaps[i].EntryCity = lt.EntryCity
+					snaps[i].EntryASN = lt.EntryASN
+					snaps[i].EntryOrg = lt.EntryOrg
+					snaps[i].CountryPath = lt.CountryPath
+					snaps[i].CarrierTags = lt.CarrierTags
+					snaps[i].PrimaryCarrier = lt.PrimaryCarrier
+					snaps[i].IsDetour = lt.IsDetour
+					snaps[i].DetourReason = lt.DetourReason
+					snaps[i].PathSignature = lt.PathSignature
+				} else if resolver != nil && snaps[i].ResolvedIP != "" {
+					info := resolver.LookupIP(snaps[i].ResolvedIP)
+					if info.CountryCode != "" {
+						snaps[i].EntryCountry = info.CountryCode
+					}
+					if info.CountryName != "" {
+						snaps[i].EntryCountryName = info.CountryName
+					}
+					if info.City != "" {
+						snaps[i].EntryCity = info.City
+					}
+					if info.ASN > 0 {
+						snaps[i].EntryASN = info.ASN
+					}
+					if info.Org != "" {
+						snaps[i].EntryOrg = info.Org
+					}
+				}
+			}
+		}
+
+		chunkUpdated, err := func() (int, error) {
+			s.writeMu.Lock()
+			defer s.writeMu.Unlock()
+
+			tx, err := s.writeDB.BeginTx(ctx, nil)
+			if err != nil {
+				return 0, fmt.Errorf("begin reenrich chunk tx: %w", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+
+			stmt, err := tx.PrepareContext(ctx, `
 UPDATE traceroute_snapshots
-SET entry_country = ?,
-    entry_country_name = ?,
-    entry_city = ?,
-    entry_asn = ?,
-    entry_org = ?,
-    hops_json = ?,
-    country_path_json = ?,
-    carrier_tags_json = ?,
-    primary_carrier = ?,
-    is_detour = ?,
-    detour_reason = ?,
-    path_signature = ?
+SET entry_country = ?, entry_country_name = ?, entry_city = ?, entry_asn = ?, entry_org = ?,
+    hops_json = ?, country_path_json = ?, carrier_tags_json = ?,
+    primary_carrier = ?, is_detour = ?, detour_reason = ?, path_signature = ?
 WHERE id = ?`)
-	if err != nil {
-		return 0, fmt.Errorf("prepare traceroute reenrich update: %w", err)
-	}
-	defer stmt.Close()
+			if err != nil {
+				return 0, fmt.Errorf("prepare traceroute reenrich update: %w", err)
+			}
+			defer stmt.Close()
 
-	latestUpdateStmt, err := tx.PrepareContext(ctx, `
-UPDATE latest_traceroutes
-SET entry_country = ?,
-    entry_country_name = ?,
-    entry_city = ?,
-    entry_asn = ?,
-    entry_org = ?,
-    hops_json = ?,
-    country_path_json = ?,
-    carrier_tags_json = ?,
-    primary_carrier = ?,
-    is_detour = ?,
-    detour_reason = ?,
-    path_signature = ?
-WHERE server_id = ? AND probe_node_id = ? AND trace_id = ?`)
-	if err != nil {
-		return 0, fmt.Errorf("prepare latest_traceroutes reenrich update: %w", err)
-	}
-	defer latestUpdateStmt.Close()
-
-	updated := 0
-	for i := range snaps {
-		snap := snaps[i]
-		originCountry := ""
-		if nodeRegionByID != nil {
-			originCountry = nodeRegionByID[snap.ProbeNodeID]
+			count := 0
+			for i := range snaps {
+				snap := snaps[i]
+				hopsJSON := "[]"
+				if hadHops[i] {
+					hopsJSON = marshalJSONOrDefault(snap.Hops, "[]")
+				}
+				res, execErr := stmt.ExecContext(ctx,
+					snap.EntryCountry, snap.EntryCountryName, snap.EntryCity, snap.EntryASN, snap.EntryOrg,
+					hopsJSON,
+					marshalJSONOrDefault(snap.CountryPath, "[]"),
+					marshalJSONOrDefault(snap.CarrierTags, "[]"),
+					snap.PrimaryCarrier, boolToInt(snap.IsDetour), snap.DetourReason, snap.PathSignature,
+					snap.ID,
+				)
+				if execErr != nil {
+					return 0, fmt.Errorf("update traceroute snapshot %d: %w", snap.ID, execErr)
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					count++
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return 0, fmt.Errorf("commit reenrich chunk: %w", err)
+			}
+			return count, nil
+		}()
+		if err != nil {
+			return updated, err
 		}
-		network.EnrichTraceroute(&snap, originCountry, resolver)
+		updated += chunkUpdated
 
-		hopsJSON := marshalJSONOrDefault(snap.Hops, "[]")
-		countryJSON := marshalJSONOrDefault(snap.CountryPath, "[]")
-		carrierJSON := marshalJSONOrDefault(snap.CarrierTags, "[]")
-
-		res, execErr := stmt.ExecContext(ctx,
-			snap.EntryCountry,
-			snap.EntryCountryName,
-			snap.EntryCity,
-			snap.EntryASN,
-			snap.EntryOrg,
-			hopsJSON,
-			countryJSON,
-			carrierJSON,
-			snap.PrimaryCarrier,
-			boolToInt(snap.IsDetour),
-			snap.DetourReason,
-			snap.PathSignature,
-			snap.ID,
-		)
-		if execErr != nil {
-			return 0, fmt.Errorf("update traceroute snapshot %d: %w", snap.ID, execErr)
+		if len(snaps) < chunkSize {
+			break
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			updated++
-		}
-		_, _ = latestUpdateStmt.ExecContext(ctx,
-			snap.EntryCountry,
-			snap.EntryCountryName,
-			snap.EntryCity,
-			snap.EntryASN,
-			snap.EntryOrg,
-			hopsJSON,
-			countryJSON,
-			carrierJSON,
-			snap.PrimaryCarrier,
-			boolToInt(snap.IsDetour),
-			snap.DetourReason,
-			snap.PathSignature,
-			snap.ServerID,
-			snap.ProbeNodeID,
-			snap.ID,
-		)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit reenrich traceroutes: %w", err)
-	}
 	s.cache.invalidateLatestTraceSigs()
 	return updated, nil
 }

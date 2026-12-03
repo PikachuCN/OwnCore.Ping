@@ -63,6 +63,9 @@ FROM monitor_nodes`
 			}
 		}
 	}
+	for i := range nodes {
+		s.wb.overlayNodeLiveness(&nodes[i])
+	}
 
 	return nodes, nil
 }
@@ -82,6 +85,7 @@ FROM monitor_nodes WHERE id = ?`, id)
 	if err != nil {
 		return nil, fmt.Errorf("get node %s: %w", id, err)
 	}
+	s.wb.overlayNodeLiveness(&n)
 	if n.CanReportHostMetrics() {
 		if m, mErr := s.GetLatestHostMetric(ctx, n.ID); mErr == nil && m != nil {
 			n.LatestHostMetric = m
@@ -232,6 +236,7 @@ func (s *Store) DeleteNode(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.wb.dropNode(id)
 	s.cache.dropNode(id)
 	return nil
 }
@@ -276,6 +281,8 @@ func (s *Store) UpdateNodeHeartbeat(
 	}
 	seenAt := unixToRFC3339(seenUnix)
 	nowStr := nowRFC3339()
+
+	s.wb.clearNodeHeartbeat(nodeID)
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -435,6 +442,11 @@ func nearlyEqualFloat(a, b, eps float64) bool {
 // MarkStaleNodesOffline transitions non-center online nodes whose last_seen_unix < olderThanUnix
 // to offline and returns the nodes that changed state so alerts can be emitted.
 func (s *Store) MarkStaleNodesOffline(ctx context.Context, olderThanUnix int64) ([]model.MonitorNode, error) {
+	// Flush buffered heartbeats first so recently-active nodes with throttled DB writes are never marked stale.
+	if s.wb != nil {
+		s.wb.flushHeartbeats(ctx)
+	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -455,6 +467,10 @@ WHERE id != ? AND status = ? AND last_seen_unix < ?`,
 		if scanErr != nil {
 			rows.Close()
 			return nil, scanErr
+		}
+		// Double-check live in-memory heartbeat in case one arrived right after flushHeartbeats.
+		if s.wb != nil && s.wb.latestHeartbeatUnix(n.ID) >= olderThanUnix {
+			continue
 		}
 		stale = append(stale, n)
 	}
