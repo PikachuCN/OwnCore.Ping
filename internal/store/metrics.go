@@ -364,8 +364,44 @@ type rollupRow struct {
 	avgLoss     float64
 }
 
-// RunDownsampleAndPrune rolls raw probe_samples -> probe_rollup_5m -> probe_rollup_1h
-// and prunes expired records according to settings retention policies.
+const (
+	downsampleScanBatchSize = 50000
+	pruneBatchSize          = 3000
+	pruneMaxChunksPerTable  = 64
+)
+
+type timeRangeSeg struct {
+	start int64
+	end   int64
+}
+
+func coalesceBucketRanges(buckets []int64, step int64) []timeRangeSeg {
+	if len(buckets) == 0 {
+		return nil
+	}
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
+	segs := make([]timeRangeSeg, 0, 4)
+	curStart := buckets[0]
+	curEnd := buckets[0] + step - 1
+	for i := 1; i < len(buckets); i++ {
+		b := buckets[i]
+		if b <= curEnd+1 {
+			if b+step-1 > curEnd {
+				curEnd = b + step - 1
+			}
+		} else {
+			segs = append(segs, timeRangeSeg{start: curStart, end: curEnd})
+			curStart = b
+			curEnd = b + step - 1
+		}
+	}
+	segs = append(segs, timeRangeSeg{start: curStart, end: curEnd})
+	return segs
+}
+
+// RunDownsampleAndPrune incrementally rolls newly arrived probe_samples -> probe_rollup_5m -> probe_rollup_1h
+// using a durable sample_id watermark (so late-arriving historical replay batches are never missed),
+// prunes expired records in small lock-yielding batches, and performs adaptive space reclamation and WAL maintenance.
 func (s *Store) RunDownsampleAndPrune(ctx context.Context, now time.Time, settings model.SystemSettings) error {
 	settings = settings.Normalize()
 	if now.IsZero() {
@@ -373,57 +409,225 @@ func (s *Store) RunDownsampleAndPrune(ctx context.Context, now time.Time, settin
 	}
 	nowUnix := now.UTC().Unix()
 
+	// Phase A (read-only on readDB, no writeMu held): discover dirty 5m buckets from newly arrived samples.
+	lastSampleID, err := s.getMaintenanceInt(ctx, maintKeyLastRolledSampleID)
+	if err != nil {
+		return err
+	}
+
+	dirty5m := make(map[rollupKey]struct{})
+	dirty5mByPair := make(map[samplePairKey][]int64)
+	dirty1h := make(map[rollupKey]struct{})
+	cursorID := lastSampleID
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		scanRows, qErr := s.readDB.QueryContext(ctx, `
+SELECT id, server_id, probe_node_id, ts_unix
+FROM probe_samples
+WHERE id > ?
+ORDER BY id ASC
+LIMIT ?`, cursorID, downsampleScanBatchSize)
+		if qErr != nil {
+			return fmt.Errorf("scan new probe_samples for incremental rollup: %w", qErr)
+		}
+		batchCount := 0
+		for scanRows.Next() {
+			var id, ts int64
+			var srvID, probeID string
+			if sErr := scanRows.Scan(&id, &srvID, &probeID, &ts); sErr != nil {
+				scanRows.Close()
+				return sErr
+			}
+			batchCount++
+			if id > cursorID {
+				cursorID = id
+			}
+			b5 := (ts / 300) * 300
+			k5 := rollupKey{serverID: srvID, probeNodeID: probeID, bucketUnix: b5}
+			if _, exists := dirty5m[k5]; !exists {
+				dirty5m[k5] = struct{}{}
+				pk := samplePairKey{serverID: srvID, probeNodeID: probeID}
+				dirty5mByPair[pk] = append(dirty5mByPair[pk], b5)
+			}
+			k1h := rollupKey{serverID: srvID, probeNodeID: probeID, bucketUnix: (b5 / 3600) * 3600}
+			dirty1h[k1h] = struct{}{}
+		}
+		if rErr := scanRows.Err(); rErr != nil {
+			scanRows.Close()
+			return rErr
+		}
+		scanRows.Close()
+		if batchCount < downsampleScanBatchSize {
+			break
+		}
+	}
+
+	// Cold-start / post-restore safety: if watermark is 0, also reconcile any pre-existing 5m rollups into 1h.
+	if lastSampleID == 0 {
+		r5Keys, qErr := s.readDB.QueryContext(ctx, `
+SELECT DISTINCT server_id, probe_node_id, (bucket_unix / 3600) * 3600
+FROM probe_rollup_5m`)
+		if qErr != nil {
+			return fmt.Errorf("scan existing 5m rollups for 1h reconciliation: %w", qErr)
+		}
+		for r5Keys.Next() {
+			var srvID, probeID string
+			var b1h int64
+			if sErr := r5Keys.Scan(&srvID, &probeID, &b1h); sErr != nil {
+				r5Keys.Close()
+				return sErr
+			}
+			dirty1h[rollupKey{serverID: srvID, probeNodeID: probeID, bucketUnix: b1h}] = struct{}{}
+		}
+		if rErr := r5Keys.Err(); rErr != nil {
+			r5Keys.Close()
+			return rErr
+		}
+		r5Keys.Close()
+	}
+
+	// Re-aggregate ONLY dirty 5m buckets via narrow index range seeks on readDB (outside writeMu).
+	buckets5m := make(map[rollupKey]*rawRollupAccum, len(dirty5m))
+	for pk, bList := range dirty5mByPair {
+		segs := coalesceBucketRanges(bList, 300)
+		for _, seg := range segs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rawRows, qErr := s.readDB.QueryContext(ctx, `
+SELECT ts_unix, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
+FROM probe_samples
+WHERE server_id = ? AND probe_node_id = ? AND ts_unix >= ? AND ts_unix <= ?`,
+				pk.serverID, pk.probeNodeID, seg.start, seg.end,
+			)
+			if qErr != nil {
+				return fmt.Errorf("query dirty 5m raw bucket (%s/%s): %w", pk.serverID, pk.probeNodeID, qErr)
+			}
+			for rawRows.Next() {
+				var ts int64
+				var effMs, effJitter, effLoss float64
+				var reachable int
+				if sErr := rawRows.Scan(&ts, &effMs, &effJitter, &effLoss, &reachable); sErr != nil {
+					rawRows.Close()
+					return sErr
+				}
+				k5 := rollupKey{
+					serverID:    pk.serverID,
+					probeNodeID: pk.probeNodeID,
+					bucketUnix:  (ts / 300) * 300,
+				}
+				if _, want := dirty5m[k5]; !want {
+					continue
+				}
+				acc := buckets5m[k5]
+				if acc == nil {
+					acc = &rawRollupAccum{}
+					buckets5m[k5] = acc
+				}
+				acc.sampleCount++
+				acc.sumLoss += effLoss
+				if reachable != 0 {
+					acc.okCount++
+					if effMs > 0 {
+						acc.latencies = append(acc.latencies, effMs)
+						acc.sumMs += effMs
+						if effMs > acc.maxMs {
+							acc.maxMs = effMs
+						}
+					}
+					acc.sumJitter += effJitter
+				}
+			}
+			if rErr := rawRows.Err(); rErr != nil {
+				rawRows.Close()
+				return rErr
+			}
+			rawRows.Close()
+		}
+	}
+
+	// Phase B (short writeMu lock): upsert only dirty 5m buckets, recompute only dirty 1h buckets, advance watermark.
+	if len(buckets5m) > 0 || len(dirty1h) > 0 || cursorID > lastSampleID {
+		if err := s.commitDirtyRollups(ctx, buckets5m, dirty1h, cursorID, lastSampleID); err != nil {
+			return err
+		}
+	}
+
+	// Phase C: prune expired tiers in bounded lock-yielding chunks.
+	rawCutoff := nowUnix - int64(settings.RawRetentionHours)*3600
+	rollup5mCutoff := nowUnix - int64(settings.Rollup5mRetentionDays)*86400
+	rollup1hCutoff := nowUnix - int64(settings.Rollup1hRetentionDays)*86400
+	batchCutoff := nowUnix - 7*86400
+
+	pruneSpecs := []struct {
+		name   string
+		query  string
+		cutoff int64
+	}{
+		{"probe_samples", `DELETE FROM probe_samples WHERE id IN (SELECT id FROM probe_samples WHERE ts_unix < ? LIMIT ?)`, rawCutoff},
+		{"host_metrics", `DELETE FROM host_metrics WHERE id IN (SELECT id FROM host_metrics WHERE ts_unix < ? LIMIT ?)`, rawCutoff},
+		{"probe_rollup_5m", `DELETE FROM probe_rollup_5m WHERE rowid IN (SELECT rowid FROM probe_rollup_5m WHERE bucket_unix < ? LIMIT ?)`, rollup5mCutoff},
+		{"traceroute_snapshots", `DELETE FROM traceroute_snapshots WHERE id IN (SELECT id FROM traceroute_snapshots WHERE ts_unix < ? LIMIT ?)`, rollup5mCutoff},
+		{"probe_rollup_1h", `DELETE FROM probe_rollup_1h WHERE rowid IN (SELECT rowid FROM probe_rollup_1h WHERE bucket_unix < ? LIMIT ?)`, rollup1hCutoff},
+		{"alert_events", `DELETE FROM alert_events WHERE id IN (SELECT id FROM alert_events WHERE ts_unix < ? LIMIT ?)`, rollup1hCutoff},
+		{"window_reports", `DELETE FROM window_reports WHERE rowid IN (SELECT rowid FROM window_reports WHERE to_unix < ? LIMIT ?)`, rollup1hCutoff},
+		{"ingested_batches", `DELETE FROM ingested_batches WHERE rowid IN (SELECT rowid FROM ingested_batches WHERE ingested_unix < ? LIMIT ?)`, batchCutoff},
+	}
+	for _, spec := range pruneSpecs {
+		if err := s.pruneTableChunked(ctx, spec.name, spec.query, spec.cutoff); err != nil {
+			return err
+		}
+	}
+
+	// Phase D: adaptive incremental_vacuum, bounded WAL checkpoint, and periodic PRAGMA optimize.
+	lastOptUnix, _ := s.getMaintenanceInt(ctx, maintKeyLastOptimizeUnix)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	var freelist int64
+	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelist); err == nil && freelist > 0 {
+		pages := freelist / 2
+		if pages < 200 {
+			pages = freelist
+		}
+		if pages > 2000 {
+			pages = 2000
+		}
+		_, _ = s.writeDB.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, pages))
+	}
+
+	if s.walFileSizeBytes() >= defaultWALTruncateThresholdBytes {
+		_, _ = s.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	} else {
+		_, _ = s.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	}
+
+	if nowUnix-lastOptUnix >= defaultOptimizeIntervalSec {
+		_, _ = s.writeDB.ExecContext(ctx, `PRAGMA optimize`)
+		_ = setMaintenanceIntExec(ctx, s.writeDB, maintKeyLastOptimizeUnix, nowUnix)
+	}
+
+	return nil
+}
+
+func (s *Store) commitDirtyRollups(
+	ctx context.Context,
+	buckets5m map[rollupKey]*rawRollupAccum,
+	dirty1h map[rollupKey]struct{},
+	newMaxSampleID, prevSampleID int64,
+) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin downsample tx: %w", err)
+		return fmt.Errorf("begin incremental rollup tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	// 1. Aggregate raw probe_samples -> probe_rollup_5m (300s buckets).
-	rawRows, err := tx.QueryContext(ctx, `
-SELECT server_id, probe_node_id, ts_unix, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
-FROM probe_samples`)
-	if err != nil {
-		return fmt.Errorf("query probe_samples for 5m rollup: %w", err)
-	}
-	buckets5m := make(map[rollupKey]*rawRollupAccum)
-	for rawRows.Next() {
-		var srvID, probeID string
-		var ts int64
-		var effMs, effJitter, effLoss float64
-		var reachable int
-		if err := rawRows.Scan(&srvID, &probeID, &ts, &effMs, &effJitter, &effLoss, &reachable); err != nil {
-			rawRows.Close()
-			return err
-		}
-		key := rollupKey{
-			serverID:    srvID,
-			probeNodeID: probeID,
-			bucketUnix:  (ts / 300) * 300,
-		}
-		acc := buckets5m[key]
-		if acc == nil {
-			acc = &rawRollupAccum{}
-			buckets5m[key] = acc
-		}
-		acc.sampleCount++
-		acc.sumLoss += effLoss
-		if reachable != 0 {
-			acc.okCount++
-			if effMs > 0 {
-				acc.latencies = append(acc.latencies, effMs)
-				acc.sumMs += effMs
-				if effMs > acc.maxMs {
-					acc.maxMs = effMs
-				}
-			}
-			acc.sumJitter += effJitter
-		}
-	}
-	rawRows.Close()
 
 	if len(buckets5m) > 0 {
 		stmt5m, err := tx.PrepareContext(ctx, `
@@ -464,60 +668,82 @@ ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
 		stmt5m.Close()
 	}
 
-	// 2. Aggregate probe_rollup_5m -> probe_rollup_1h (3600s buckets).
-	r5Rows, err := tx.QueryContext(ctx, `
-SELECT server_id, probe_node_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
-FROM probe_rollup_5m`)
-	if err != nil {
-		return fmt.Errorf("query probe_rollup_5m for 1h rollup: %w", err)
-	}
-	type hourAccum struct {
-		sampleCount int
-		okCount     int
-		weightedMs  float64
-		weightedJit float64
-		weightedLos float64
-		p95Values   []float64
-		maxMs       float64
-	}
-	buckets1h := make(map[rollupKey]*hourAccum)
-	for r5Rows.Next() {
-		var r rollupRow
-		if err := r5Rows.Scan(&r.serverID, &r.probeNodeID, &r.bucketUnix, &r.sampleCount, &r.okCount,
-			&r.avgMs, &r.p95Ms, &r.maxMs, &r.avgJitter, &r.avgLoss); err != nil {
-			r5Rows.Close()
-			return err
+	if len(dirty1h) > 0 {
+		type hourAccum struct {
+			sampleCount int
+			okCount     int
+			weightedMs  float64
+			weightedJit float64
+			weightedLos float64
+			p95Values   []float64
+			maxMs       float64
 		}
-		key := rollupKey{
-			serverID:    r.serverID,
-			probeNodeID: r.probeNodeID,
-			bucketUnix:  (r.bucketUnix / 3600) * 3600,
+		dirty1hByPair := make(map[samplePairKey][]int64)
+		for k1h := range dirty1h {
+			pk := samplePairKey{serverID: k1h.serverID, probeNodeID: k1h.probeNodeID}
+			dirty1hByPair[pk] = append(dirty1hByPair[pk], k1h.bucketUnix)
 		}
-		acc := buckets1h[key]
-		if acc == nil {
-			acc = &hourAccum{}
-			buckets1h[key] = acc
-		}
-		acc.sampleCount += r.sampleCount
-		acc.okCount += r.okCount
-		if r.okCount > 0 {
-			acc.weightedMs += r.avgMs * float64(r.okCount)
-			acc.weightedJit += r.avgJitter * float64(r.okCount)
-		}
-		if r.sampleCount > 0 {
-			acc.weightedLos += r.avgLoss * float64(r.sampleCount)
-		}
-		if r.p95Ms > 0 {
-			acc.p95Values = append(acc.p95Values, r.p95Ms)
-		}
-		if r.maxMs > acc.maxMs {
-			acc.maxMs = r.maxMs
-		}
-	}
-	r5Rows.Close()
 
-	if len(buckets1h) > 0 {
-		stmt1h, err := tx.PrepareContext(ctx, `
+		buckets1h := make(map[rollupKey]*hourAccum, len(dirty1h))
+		for pk, hList := range dirty1hByPair {
+			segs := coalesceBucketRanges(hList, 3600)
+			for _, seg := range segs {
+				r5Rows, qErr := tx.QueryContext(ctx, `
+SELECT bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+FROM probe_rollup_5m
+WHERE server_id = ? AND probe_node_id = ? AND bucket_unix >= ? AND bucket_unix <= ?`,
+					pk.serverID, pk.probeNodeID, seg.start, seg.end,
+				)
+				if qErr != nil {
+					return fmt.Errorf("query dirty 5m rollups for 1h (%s/%s): %w", pk.serverID, pk.probeNodeID, qErr)
+				}
+				for r5Rows.Next() {
+					var bUnix int64
+					var sCount, okCount int
+					var avgMs, p95Ms, maxMs, avgJit, avgLoss float64
+					if sErr := r5Rows.Scan(&bUnix, &sCount, &okCount, &avgMs, &p95Ms, &maxMs, &avgJit, &avgLoss); sErr != nil {
+						r5Rows.Close()
+						return sErr
+					}
+					k1h := rollupKey{
+						serverID:    pk.serverID,
+						probeNodeID: pk.probeNodeID,
+						bucketUnix:  (bUnix / 3600) * 3600,
+					}
+					if _, want := dirty1h[k1h]; !want {
+						continue
+					}
+					acc := buckets1h[k1h]
+					if acc == nil {
+						acc = &hourAccum{}
+						buckets1h[k1h] = acc
+					}
+					acc.sampleCount += sCount
+					acc.okCount += okCount
+					if okCount > 0 {
+						acc.weightedMs += avgMs * float64(okCount)
+						acc.weightedJit += avgJit * float64(okCount)
+					}
+					if sCount > 0 {
+						acc.weightedLos += avgLoss * float64(sCount)
+					}
+					if p95Ms > 0 {
+						acc.p95Values = append(acc.p95Values, p95Ms)
+					}
+					if maxMs > acc.maxMs {
+						acc.maxMs = maxMs
+					}
+				}
+				if rErr := r5Rows.Err(); rErr != nil {
+					r5Rows.Close()
+					return rErr
+				}
+				r5Rows.Close()
+			}
+		}
+
+		if len(buckets1h) > 0 {
+			stmt1h, err := tx.PrepareContext(ctx, `
 INSERT INTO probe_rollup_1h (
 	server_id, probe_node_id, bucket_unix, sample_count, ok_count,
 	avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
@@ -530,63 +756,69 @@ ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
 	max_ms = excluded.max_ms,
 	avg_jitter_ms = excluded.avg_jitter_ms,
 	avg_loss_pct = excluded.avg_loss_pct`)
-		if err != nil {
-			return fmt.Errorf("prepare 1h rollup upsert: %w", err)
+			if err != nil {
+				return fmt.Errorf("prepare 1h rollup upsert: %w", err)
+			}
+			for key, acc := range buckets1h {
+				var avgMs, avgJitter, avgLoss, p95Ms float64
+				if acc.okCount > 0 {
+					avgMs = acc.weightedMs / float64(acc.okCount)
+					avgJitter = acc.weightedJit / float64(acc.okCount)
+				}
+				if acc.sampleCount > 0 {
+					avgLoss = acc.weightedLos / float64(acc.sampleCount)
+				}
+				if len(acc.p95Values) > 0 {
+					p95Ms = percentileFloat64(acc.p95Values, 0.95)
+				}
+				if _, err := stmt1h.ExecContext(ctx,
+					key.serverID, key.probeNodeID, key.bucketUnix,
+					acc.sampleCount, acc.okCount,
+					round2(avgMs), round2(p95Ms), round2(acc.maxMs), round2(avgJitter), round2(avgLoss),
+				); err != nil {
+					stmt1h.Close()
+					return fmt.Errorf("upsert 1h rollup: %w", err)
+				}
+			}
+			stmt1h.Close()
 		}
-		for key, acc := range buckets1h {
-			var avgMs, avgJitter, avgLoss, p95Ms float64
-			if acc.okCount > 0 {
-				avgMs = acc.weightedMs / float64(acc.okCount)
-				avgJitter = acc.weightedJit / float64(acc.okCount)
-			}
-			if acc.sampleCount > 0 {
-				avgLoss = acc.weightedLos / float64(acc.sampleCount)
-			}
-			if len(acc.p95Values) > 0 {
-				p95Ms = percentileFloat64(acc.p95Values, 0.95)
-			}
-			if _, err := stmt1h.ExecContext(ctx,
-				key.serverID, key.probeNodeID, key.bucketUnix,
-				acc.sampleCount, acc.okCount,
-				round2(avgMs), round2(p95Ms), round2(acc.maxMs), round2(avgJitter), round2(avgLoss),
-			); err != nil {
-				stmt1h.Close()
-				return fmt.Errorf("upsert 1h rollup: %w", err)
-			}
-		}
-		stmt1h.Close()
 	}
 
-	// 3. Prune expired tiers.
-	rawCutoff := nowUnix - int64(settings.RawRetentionHours)*3600
-	rollup5mCutoff := nowUnix - int64(settings.Rollup5mRetentionDays)*86400
-	rollup1hCutoff := nowUnix - int64(settings.Rollup1hRetentionDays)*86400
-	batchCutoff := nowUnix - 7*86400
-
-	prunes := []struct {
-		query  string
-		cutoff int64
-	}{
-		{`DELETE FROM probe_samples WHERE ts_unix < ?`, rawCutoff},
-		{`DELETE FROM host_metrics WHERE ts_unix < ?`, rawCutoff},
-		{`DELETE FROM probe_rollup_5m WHERE bucket_unix < ?`, rollup5mCutoff},
-		{`DELETE FROM traceroute_snapshots WHERE ts_unix < ?`, rollup5mCutoff},
-		{`DELETE FROM probe_rollup_1h WHERE bucket_unix < ?`, rollup1hCutoff},
-		{`DELETE FROM alert_events WHERE ts_unix < ?`, rollup1hCutoff},
-		{`DELETE FROM window_reports WHERE to_unix < ?`, rollup1hCutoff},
-		{`DELETE FROM ingested_batches WHERE ingested_unix < ?`, batchCutoff},
-	}
-	for _, p := range prunes {
-		if _, err := tx.ExecContext(ctx, p.query, p.cutoff); err != nil {
-			return fmt.Errorf("prune (%s): %w", p.query, err)
+	if newMaxSampleID > prevSampleID {
+		if err := setMaintenanceIntExec(ctx, tx, maintKeyLastRolledSampleID, newMaxSampleID); err != nil {
+			return err
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit downsample and prune: %w", err)
+		return fmt.Errorf("commit incremental rollup: %w", err)
 	}
+	return nil
+}
 
-	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum(200)`)
+func (s *Store) pruneTableChunked(ctx context.Context, name, query string, cutoff int64) error {
+	for chunk := 0; chunk < pruneMaxChunksPerTable; chunk++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var affected int64
+		err := func() error {
+			s.writeMu.Lock()
+			defer s.writeMu.Unlock()
+			res, execErr := s.writeDB.ExecContext(ctx, query, cutoff, pruneBatchSize)
+			if execErr != nil {
+				return fmt.Errorf("prune %s: %w", name, execErr)
+			}
+			affected, _ = res.RowsAffected()
+			return nil
+		}()
+		if err != nil {
+			return err
+		}
+		if affected < pruneBatchSize {
+			break
+		}
+	}
 	return nil
 }
 
@@ -601,6 +833,8 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 	}
 
 	var tables []string
+	var auxTables []string
+	resetRollupWatermark := false
 	switch norm {
 	case "all":
 		tables = []string{
@@ -613,6 +847,8 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 			"alert_events",
 			"window_reports",
 		}
+		auxTables = []string{"latest_probe_samples", "latest_traceroutes", "latest_host_metrics"}
+		resetRollupWatermark = true
 	case "metrics":
 		tables = []string{
 			"probe_samples",
@@ -620,10 +856,14 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 			"probe_rollup_1h",
 			"ingested_batches",
 		}
+		auxTables = []string{"latest_probe_samples"}
+		resetRollupWatermark = true
 	case "traces":
 		tables = []string{"traceroute_snapshots"}
+		auxTables = []string{"latest_traceroutes"}
 	case "host_metrics":
 		tables = []string{"host_metrics"}
+		auxTables = []string{"latest_host_metrics"}
 	case "alerts":
 		tables = []string{"alert_events"}
 	case "reports":
@@ -650,12 +890,22 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 		affected, _ := res.RowsAffected()
 		deleted[tbl] = affected
 	}
+	for _, aux := range auxTables {
+		if _, execErr := tx.ExecContext(ctx, "DELETE FROM "+aux); execErr != nil {
+			return nil, fmt.Errorf("clear materialized table %s: %w", aux, execErr)
+		}
+	}
+	if resetRollupWatermark {
+		if err := setMaintenanceIntExec(ctx, tx, maintKeyLastRolledSampleID, 0); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit clear historical data: %w", err)
 	}
 
-	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum(400)`)
+	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum`)
 	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return deleted, nil
 }

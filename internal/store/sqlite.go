@@ -24,6 +24,12 @@ const (
 	settingsKeyAppearance          = "appearance_settings"
 	settingsKeySessionSecret       = "auth_session_secret"
 	settingsKeyReportWindowsSeeded = "report_windows_seeded"
+
+	maintKeyLastRolledSampleID = "last_rolled_sample_id"
+	maintKeyLastOptimizeUnix   = "last_optimize_unix"
+
+	defaultWALTruncateThresholdBytes = 32 << 20 // 32 MiB
+	defaultOptimizeIntervalSec       = 6 * 3600 // 6 hours
 )
 
 // Common sentinel errors returned by Store methods.
@@ -91,9 +97,9 @@ func Open(path string) (*Store, error) {
 			_ = s.Close()
 			return nil, fmt.Errorf("open sqlite reader: %w", err)
 		}
-		readDB.SetMaxOpenConns(8)
+		readDB.SetMaxOpenConns(4)
 		readDB.SetMaxIdleConns(4)
-		readDB.SetConnMaxLifetime(5 * time.Minute)
+		readDB.SetConnMaxLifetime(0)
 		if err := readDB.Ping(); err != nil {
 			_ = readDB.Close()
 			_ = s.Close()
@@ -125,20 +131,22 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 
+	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA optimize`)
+
 	return s, nil
 }
 
 func buildWriteDSN(path string, isMemory bool) string {
 	if isMemory {
-		return ":memory:?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate"
+		return ":memory:?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_txlock=immediate"
 	}
 	cleaned := filepath.ToSlash(path)
-	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=auto_vacuum(INCREMENTAL)&_txlock=immediate", cleaned)
+	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=auto_vacuum(INCREMENTAL)&_pragma=cache_size(-32768)&_pragma=journal_size_limit(67108864)&_pragma=wal_autocheckpoint(1000)&_txlock=immediate", cleaned)
 }
 
 func buildReadDSN(path string) string {
 	cleaned := filepath.ToSlash(path)
-	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)", cleaned)
+	return fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8192)", cleaned)
 }
 
 // Close flushes WAL checkpoints and closes all SQLite connections.
@@ -153,6 +161,7 @@ func (s *Store) Close() error {
 		}
 	}
 	if s.writeDB != nil {
+		_, _ = s.writeDB.Exec(`PRAGMA optimize`)
 		_, _ = s.writeDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := s.writeDB.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -406,16 +415,25 @@ WHERE id = ?`,
 	return norm, nil
 }
 
-// GetDBStats collects table row counts and on-disk database size for the Admin Control page.
+// GetDBStats collects table row counts, WAL/freelist health, and on-disk database size for the Admin Control page.
 func (s *Store) GetDBStats(ctx context.Context) (model.DBStats, error) {
 	stats := model.DBStats{FilePath: s.path}
 	if s.path != ":memory:" && !strings.HasPrefix(s.path, "file::memory:") {
 		if fi, err := os.Stat(s.path); err == nil {
-			stats.FileSizeBytes = fi.Size()
+			stats.MainSizeBytes = fi.Size()
 		}
 		if fi, err := os.Stat(s.path + "-wal"); err == nil {
-			stats.FileSizeBytes += fi.Size()
+			stats.WALSizeBytes = fi.Size()
 		}
+		stats.FileSizeBytes = stats.MainSizeBytes + stats.WALSizeBytes
+	}
+
+	_ = s.readDB.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&stats.PageSize)
+	_ = s.readDB.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&stats.PageCount)
+	_ = s.readDB.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&stats.FreelistCount)
+	_ = s.readDB.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&stats.JournalMode)
+	if stats.PageSize > 0 && stats.FreelistCount > 0 {
+		stats.ReclaimableBytes = stats.PageSize * stats.FreelistCount
 	}
 
 	countQueries := []struct {
@@ -436,6 +454,113 @@ func (s *Store) GetDBStats(ctx context.Context) (model.DBStats, error) {
 		}
 	}
 	return stats, nil
+}
+
+// ErrInvalidCompactMode is returned when CompactAndCheckpoint receives an unsupported mode.
+var ErrInvalidCompactMode = errors.New("invalid database compact mode")
+
+// CompactAndCheckpoint runs PRAGMA optimize, space reclamation (incremental_vacuum or full VACUUM),
+// and a TRUNCATE WAL checkpoint, returning before/after storage metrics.
+func (s *Store) CompactAndCheckpoint(ctx context.Context, mode string) (model.DBCompactResult, error) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	if norm == "" {
+		norm = "incremental"
+	}
+	if norm != "incremental" && norm != "full" {
+		return model.DBCompactResult{}, fmt.Errorf("%w: %q", ErrInvalidCompactMode, mode)
+	}
+
+	started := time.Now()
+	beforeStats, err := s.GetDBStats(ctx)
+	if err != nil {
+		return model.DBCompactResult{}, err
+	}
+
+	var freelistBefore int64
+	var busy, logFrames, doneFrames int64
+
+	funcErr := func() error {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+
+		_ = s.writeDB.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelistBefore)
+		_, _ = s.writeDB.ExecContext(ctx, `PRAGMA optimize`)
+
+		if norm == "full" {
+			if _, err := s.writeDB.ExecContext(ctx, `VACUUM`); err != nil {
+				return fmt.Errorf("full vacuum: %w", err)
+			}
+		} else if freelistBefore > 0 {
+			if _, err := s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum`); err != nil {
+				return fmt.Errorf("incremental vacuum: %w", err)
+			}
+		}
+
+		_ = s.writeDB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &doneFrames)
+		return nil
+	}()
+	if funcErr != nil {
+		return model.DBCompactResult{}, funcErr
+	}
+
+	afterStats, err := s.GetDBStats(ctx)
+	if err != nil {
+		return model.DBCompactResult{}, err
+	}
+
+	reclaimed := freelistBefore - afterStats.FreelistCount
+	if reclaimed < 0 {
+		reclaimed = 0
+	}
+	_ = busy
+
+	return model.DBCompactResult{
+		Mode:                 norm,
+		DurationMs:           time.Since(started).Milliseconds(),
+		BeforeSizeBytes:      beforeStats.FileSizeBytes,
+		AfterSizeBytes:       afterStats.FileSizeBytes,
+		BeforeWALBytes:       beforeStats.WALSizeBytes,
+		AfterWALBytes:        afterStats.WALSizeBytes,
+		ReclaimedPages:       reclaimed,
+		CheckpointLogFrames:  logFrames,
+		CheckpointDoneFrames: doneFrames,
+		DBStats:              afterStats,
+	}, nil
+}
+
+func (s *Store) walFileSizeBytes() int64 {
+	if s.path == "" || s.path == ":memory:" || strings.HasPrefix(s.path, "file::memory:") {
+		return 0
+	}
+	if fi, err := os.Stat(s.path + "-wal"); err == nil {
+		return fi.Size()
+	}
+	return 0
+}
+
+func (s *Store) getMaintenanceInt(ctx context.Context, key string) (int64, error) {
+	var val int64
+	err := s.readDB.QueryRowContext(ctx, `SELECT int_value FROM maintenance_state WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read maintenance_state(%s): %w", key, err)
+	}
+	return val, nil
+}
+
+func setMaintenanceIntExec(ctx context.Context, ex sqlExecer, key string, val int64) error {
+	_, err := ex.ExecContext(ctx, `
+INSERT INTO maintenance_state (key, int_value, text_value, updated_at)
+VALUES (?, ?, '', ?)
+ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value, updated_at = excluded.updated_at`,
+		key, val, nowRFC3339(),
+	)
+	if err != nil {
+		return fmt.Errorf("write maintenance_state(%s): %w", key, err)
+	}
+	return nil
 }
 
 func boolToInt(b bool) int {

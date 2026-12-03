@@ -323,6 +323,146 @@ ALTER TABLE traceroute_snapshots ADD COLUMN entry_city TEXT NOT NULL DEFAULT '';
 ALTER TABLE servers ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 5,
+		sql: `
+CREATE TABLE IF NOT EXISTS maintenance_state (
+	key TEXT PRIMARY KEY,
+	int_value INTEGER NOT NULL DEFAULT 0,
+	text_value TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS latest_probe_samples (
+	server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+	probe_node_id TEXT NOT NULL REFERENCES monitor_nodes(id) ON DELETE CASCADE,
+	sample_id INTEGER NOT NULL DEFAULT 0,
+	ts_unix INTEGER NOT NULL,
+	resolved_ip TEXT NOT NULL DEFAULT '',
+	dns_ms REAL NOT NULL DEFAULT 0,
+	tcp_min_ms REAL NOT NULL DEFAULT 0,
+	tcp_avg_ms REAL NOT NULL DEFAULT 0,
+	tcp_max_ms REAL NOT NULL DEFAULT 0,
+	tcp_jitter_ms REAL NOT NULL DEFAULT 0,
+	tcp_fail_pct REAL NOT NULL DEFAULT 0,
+	icmp_min_ms REAL NOT NULL DEFAULT 0,
+	icmp_avg_ms REAL NOT NULL DEFAULT 0,
+	icmp_max_ms REAL NOT NULL DEFAULT 0,
+	icmp_jitter_ms REAL NOT NULL DEFAULT 0,
+	icmp_loss_pct REAL NOT NULL DEFAULT 0,
+	http_status INTEGER NOT NULL DEFAULT 0,
+	http_ms REAL NOT NULL DEFAULT 0,
+	effective_ms REAL NOT NULL DEFAULT 0,
+	effective_jitter_ms REAL NOT NULL DEFAULT 0,
+	effective_loss_pct REAL NOT NULL DEFAULT 0,
+	reachable INTEGER NOT NULL DEFAULT 0,
+	error_msg TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (server_id, probe_node_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS latest_traceroutes (
+	server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+	probe_node_id TEXT NOT NULL REFERENCES monitor_nodes(id) ON DELETE CASCADE,
+	trace_id INTEGER NOT NULL DEFAULT 0,
+	ts_unix INTEGER NOT NULL,
+	resolved_ip TEXT NOT NULL DEFAULT '',
+	entry_country TEXT NOT NULL DEFAULT '',
+	entry_country_name TEXT NOT NULL DEFAULT '',
+	entry_city TEXT NOT NULL DEFAULT '',
+	entry_asn INTEGER NOT NULL DEFAULT 0,
+	entry_org TEXT NOT NULL DEFAULT '',
+	hop_count INTEGER NOT NULL DEFAULT 0,
+	hops_json TEXT NOT NULL DEFAULT '[]',
+	country_path_json TEXT NOT NULL DEFAULT '[]',
+	carrier_tags_json TEXT NOT NULL DEFAULT '[]',
+	primary_carrier TEXT NOT NULL DEFAULT '',
+	is_detour INTEGER NOT NULL DEFAULT 0,
+	detour_reason TEXT NOT NULL DEFAULT '',
+	path_signature TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (server_id, probe_node_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS latest_host_metrics (
+	node_id TEXT PRIMARY KEY REFERENCES monitor_nodes(id) ON DELETE CASCADE,
+	metric_id INTEGER NOT NULL DEFAULT 0,
+	ts_unix INTEGER NOT NULL,
+	cpu_pct REAL NOT NULL DEFAULT 0,
+	load_1 REAL NOT NULL DEFAULT 0,
+	load_5 REAL NOT NULL DEFAULT 0,
+	load_15 REAL NOT NULL DEFAULT 0,
+	mem_used INTEGER NOT NULL DEFAULT 0,
+	mem_total INTEGER NOT NULL DEFAULT 0,
+	swap_used INTEGER NOT NULL DEFAULT 0,
+	swap_total INTEGER NOT NULL DEFAULT 0,
+	disk_used INTEGER NOT NULL DEFAULT 0,
+	disk_total INTEGER NOT NULL DEFAULT 0,
+	net_rx_bps INTEGER NOT NULL DEFAULT 0,
+	net_tx_bps INTEGER NOT NULL DEFAULT 0,
+	net_rx_total INTEGER NOT NULL DEFAULT 0,
+	net_tx_total INTEGER NOT NULL DEFAULT 0,
+	tcp_conns INTEGER NOT NULL DEFAULT 0,
+	uptime_sec INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_probe_rollup_5m_probe_bucket ON probe_rollup_5m(probe_node_id, bucket_unix);
+CREATE INDEX IF NOT EXISTS idx_probe_rollup_1h_probe_bucket ON probe_rollup_1h(probe_node_id, bucket_unix);
+CREATE INDEX IF NOT EXISTS idx_window_reports_to_unix ON window_reports(to_unix);
+CREATE INDEX IF NOT EXISTS idx_trace_probe_ts ON traceroute_snapshots(probe_node_id, ts_unix);
+
+INSERT OR REPLACE INTO latest_probe_samples (
+	server_id, probe_node_id, sample_id, ts_unix, resolved_ip, dns_ms,
+	tcp_min_ms, tcp_avg_ms, tcp_max_ms, tcp_jitter_ms, tcp_fail_pct,
+	icmp_min_ms, icmp_avg_ms, icmp_max_ms, icmp_jitter_ms, icmp_loss_pct,
+	http_status, http_ms, effective_ms, effective_jitter_ms, effective_loss_pct,
+	reachable, error_msg
+)
+SELECT p.server_id, p.probe_node_id, p.id, p.ts_unix, p.resolved_ip, p.dns_ms,
+       p.tcp_min_ms, p.tcp_avg_ms, p.tcp_max_ms, p.tcp_jitter_ms, p.tcp_fail_pct,
+       p.icmp_min_ms, p.icmp_avg_ms, p.icmp_max_ms, p.icmp_jitter_ms, p.icmp_loss_pct,
+       p.http_status, p.http_ms, p.effective_ms, p.effective_jitter_ms, p.effective_loss_pct,
+       p.reachable, p.error_msg
+FROM probe_samples p
+INNER JOIN (
+	SELECT server_id, probe_node_id, MAX(id) AS max_id
+	FROM probe_samples
+	GROUP BY server_id, probe_node_id
+) latest ON p.id = latest.max_id;
+
+INSERT OR REPLACE INTO latest_traceroutes (
+	server_id, probe_node_id, trace_id, ts_unix, resolved_ip,
+	entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+	hop_count, hops_json, country_path_json, carrier_tags_json,
+	primary_carrier, is_detour, detour_reason, path_signature
+)
+SELECT t.server_id, t.probe_node_id, t.id, t.ts_unix, t.resolved_ip,
+       t.entry_country, t.entry_country_name, t.entry_city, t.entry_asn, t.entry_org,
+       t.hop_count, t.hops_json, t.country_path_json, t.carrier_tags_json,
+       t.primary_carrier, t.is_detour, t.detour_reason, t.path_signature
+FROM traceroute_snapshots t
+INNER JOIN (
+	SELECT server_id, probe_node_id, MAX(id) AS max_id
+	FROM traceroute_snapshots
+	GROUP BY server_id, probe_node_id
+) latest ON t.id = latest.max_id;
+
+INSERT OR REPLACE INTO latest_host_metrics (
+	node_id, metric_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+	mem_used, mem_total, swap_used, swap_total,
+	disk_used, disk_total, net_rx_bps, net_tx_bps,
+	net_rx_total, net_tx_total, tcp_conns, uptime_sec
+)
+SELECT h.node_id, h.id, h.ts_unix, h.cpu_pct, h.load_1, h.load_5, h.load_15,
+       h.mem_used, h.mem_total, h.swap_used, h.swap_total,
+       h.disk_used, h.disk_total, h.net_rx_bps, h.net_tx_bps,
+       h.net_rx_total, h.net_tx_total, h.tcp_conns, h.uptime_sec
+FROM host_metrics h
+INNER JOIN (
+	SELECT node_id, MAX(id) AS max_id
+	FROM host_metrics
+	GROUP BY node_id
+) latest ON h.id = latest.max_id;
+`,
+	},
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {

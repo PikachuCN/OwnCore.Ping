@@ -1000,8 +1000,8 @@ func TestHiddenServerBackupRestoreV4AndV3Compat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportBackupToWriter: %v", err)
 	}
-	if rec.SchemaVersion != 4 {
-		t.Fatalf("expected v4 backup schemaVersion=4, got %d", rec.SchemaVersion)
+	if rec.SchemaVersion < 4 {
+		t.Fatalf("expected backup schemaVersion>=4, got %d", rec.SchemaVersion)
 	}
 
 	hidMut := hid

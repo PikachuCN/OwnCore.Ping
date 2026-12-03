@@ -651,10 +651,17 @@ type AdminUser struct {
 	UpdatedAt    string `json:"updatedAt,omitempty"`
 }
 
-// DBStats exposes storage footprint and row counts to the Admin Control page.
+// DBStats exposes storage footprint, WAL/freelist health, and row counts to the Admin Control page.
 type DBStats struct {
 	FilePath           string `json:"filePath"`
 	FileSizeBytes      int64  `json:"fileSizeBytes"`
+	MainSizeBytes      int64  `json:"mainSizeBytes"`
+	WALSizeBytes       int64  `json:"walSizeBytes"`
+	PageSize           int64  `json:"pageSize"`
+	PageCount          int64  `json:"pageCount"`
+	FreelistCount      int64  `json:"freelistCount"`
+	ReclaimableBytes   int64  `json:"reclaimableBytes"`
+	JournalMode        string `json:"journalMode,omitempty"`
 	RawSampleCount     int64  `json:"rawSampleCount"`
 	Rollup5mCount      int64  `json:"rollup5mCount"`
 	Rollup1hCount      int64  `json:"rollup1hCount"`
@@ -662,6 +669,20 @@ type DBStats struct {
 	HostMetricCount    int64  `json:"hostMetricCount"`
 	AlertEventCount    int64  `json:"alertEventCount"`
 	WindowReportCount  int64  `json:"windowReportCount"`
+}
+
+// DBCompactResult reports the outcome of a manual database checkpoint and compaction operation.
+type DBCompactResult struct {
+	Mode                 string  `json:"mode"`
+	DurationMs           int64   `json:"durationMs"`
+	BeforeSizeBytes      int64   `json:"beforeSizeBytes"`
+	AfterSizeBytes       int64   `json:"afterSizeBytes"`
+	BeforeWALBytes       int64   `json:"beforeWalBytes"`
+	AfterWALBytes        int64   `json:"afterWalBytes"`
+	ReclaimedPages       int64   `json:"reclaimedPages"`
+	CheckpointLogFrames  int64   `json:"checkpointLogFrames"`
+	CheckpointDoneFrames int64   `json:"checkpointDoneFrames"`
+	DBStats              DBStats `json:"dbStats"`
 }
 
 // GradeForScore maps a 0..100 stability score to its grade label.

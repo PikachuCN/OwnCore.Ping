@@ -340,6 +340,10 @@ func (s *Store) buildBackupArchive(ctx context.Context, destPath, id string, cre
 				"probe_rollup_1h",
 				"traceroute_snapshots",
 				"host_metrics",
+				"latest_probe_samples",
+				"latest_traceroutes",
+				"latest_host_metrics",
+				"maintenance_state",
 				"alert_events",
 				"window_reports",
 				"ingested_batches",
@@ -745,6 +749,9 @@ func (s *Store) RestoreFromReader(ctx context.Context, r io.Reader, opts Restore
 		"probe_rollup_1h",
 		"traceroute_snapshots",
 		"host_metrics",
+		"latest_probe_samples",
+		"latest_traceroutes",
+		"latest_host_metrics",
 		"alert_events",
 		"window_reports",
 	}
@@ -753,6 +760,10 @@ func (s *Store) RestoreFromReader(ctx context.Context, r io.Reader, opts Restore
 			if err := copyTableColumnsTx(ctx, conn, tbl); err != nil {
 				return RestoreResult{}, fmt.Errorf("restore table %s: %w", tbl, err)
 			}
+		}
+		// Reset maintenance watermarks so incremental downsampling reconciles cleanly on restored data.
+		if _, err := conn.ExecContext(ctx, `DELETE FROM main.maintenance_state`); err != nil {
+			return RestoreResult{}, fmt.Errorf("reset maintenance_state: %w", err)
 		}
 	} else {
 		// Config-only restore: preserve existing historical metrics for matching servers/nodes,
@@ -763,6 +774,9 @@ func (s *Store) RestoreFromReader(ctx context.Context, r io.Reader, opts Restore
 			`DELETE FROM main.probe_rollup_1h WHERE server_id NOT IN (SELECT id FROM main.servers) OR probe_node_id NOT IN (SELECT id FROM main.monitor_nodes)`,
 			`DELETE FROM main.traceroute_snapshots WHERE server_id NOT IN (SELECT id FROM main.servers) OR probe_node_id NOT IN (SELECT id FROM main.monitor_nodes)`,
 			`DELETE FROM main.host_metrics WHERE node_id NOT IN (SELECT id FROM main.monitor_nodes)`,
+			`DELETE FROM main.latest_probe_samples WHERE server_id NOT IN (SELECT id FROM main.servers) OR probe_node_id NOT IN (SELECT id FROM main.monitor_nodes)`,
+			`DELETE FROM main.latest_traceroutes WHERE server_id NOT IN (SELECT id FROM main.servers) OR probe_node_id NOT IN (SELECT id FROM main.monitor_nodes)`,
+			`DELETE FROM main.latest_host_metrics WHERE node_id NOT IN (SELECT id FROM main.monitor_nodes)`,
 			`UPDATE main.alert_events SET rule_id = NULL WHERE rule_id IS NOT NULL AND rule_id NOT IN (SELECT id FROM main.alert_rules)`,
 		}
 		for _, q := range cleanupQueries {
