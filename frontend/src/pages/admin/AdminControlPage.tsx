@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Database,
   Globe2,
+  HardDrive,
   Pause,
   Play,
   Radio,
@@ -123,6 +124,7 @@ export function AdminControlPage({
   const [clearModalOpen, setClearModalOpen] = useState(false)
   const [clearScope, setClearScope] = useState<ClearHistoryScope>('all')
   const [clearing, setClearing] = useState(false)
+  const [compacting, setCompacting] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -223,6 +225,30 @@ export function AdminControlPage({
       onNotify('error', '强制刷新 IP 归属数据失败', extractErrorMessage(err))
     } finally {
       setRefreshingGeoMode(null)
+    }
+  }
+
+  const handleCompactDatabase = async () => {
+    setCompacting(true)
+    try {
+      const res = await api.compactDatabase('incremental')
+      if (res.dbStats) {
+        setDbStats(res.dbStats)
+      }
+      const savedBytes = Math.max(0, res.beforeSizeBytes - res.afterSizeBytes)
+      const parts = [
+        `耗时 ${res.durationMs} ms`,
+        `总体积 ${formatBytes(res.beforeSizeBytes)} -> ${formatBytes(res.afterSizeBytes)}`,
+        `WAL ${formatBytes(res.afterWalBytes)}`,
+      ]
+      if (res.reclaimedPages > 0 || savedBytes > 0) {
+        parts.push(`回收 ${res.reclaimedPages.toLocaleString()} 页`)
+      }
+      onNotify('success', '已完成 SQLite 检查点与空间整理', parts.join(' · '))
+    } catch (err) {
+      onNotify('error', '整理数据库失败', extractErrorMessage(err))
+    } finally {
+      setCompacting(false)
     }
   }
 
@@ -491,7 +517,18 @@ export function AdminControlPage({
         <SectionHeader
           icon={<Database className="h-3.5 w-3.5" />}
           title="SQLite 三级降采样与数据保留"
-          subtitle="后台自动将原始采样聚合为 5 分钟与 1 小时桶并清理过期数据，兼顾毫秒查询与低磁盘占用"
+          subtitle="后台增量聚合 5 分钟与 1 小时桶、分批清理过期记录并自动回收空闲页，兼顾毫秒查询与长期稳定体积"
+          right={
+            <Button
+              variant="secondary"
+              size="xs"
+              loading={compacting}
+              onClick={() => void handleCompactDatabase()}
+            >
+              {!compacting && <HardDrive className="h-3 w-3" strokeWidth={1.75} />}
+              <span>整理与检查点</span>
+            </Button>
+          }
         />
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
           <NumberField
@@ -532,7 +569,11 @@ export function AdminControlPage({
             <KpiTile
               label="数据库体积"
               value={formatBytes(dbStats.fileSizeBytes)}
-              sub={dbStats.filePath}
+              sub={
+                dbStats.mainSizeBytes !== undefined
+                  ? `主库 ${formatBytes(dbStats.mainSizeBytes)} · WAL ${formatBytes(dbStats.walSizeBytes ?? 0)} · 可回收 ${formatBytes(dbStats.reclaimableBytes ?? 0)}`
+                  : dbStats.filePath
+              }
               tone="accent"
             />
             <KpiTile

@@ -869,6 +869,52 @@ func (s *Server) handleAdminClearHistory(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleAdminCompactDB(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if r.Body != nil {
+		if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "请求参数格式错误")
+			return
+		}
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "incremental"
+	}
+	if mode != "incremental" && mode != "full" {
+		writeError(w, http.StatusBadRequest, "mode 参数必须为 incremental 或 full")
+		return
+	}
+
+	res, err := s.store.CompactAndCheckpoint(ctx, mode)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidCompactMode) {
+			writeError(w, http.StatusBadRequest, "无效的数据库整理模式")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "执行数据库整理与检查点失败")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"mode":                 res.Mode,
+		"durationMs":           res.DurationMs,
+		"beforeSizeBytes":      res.BeforeSizeBytes,
+		"afterSizeBytes":       res.AfterSizeBytes,
+		"beforeWalBytes":       res.BeforeWALBytes,
+		"afterWalBytes":        res.AfterWALBytes,
+		"reclaimedPages":       res.ReclaimedPages,
+		"checkpointLogFrames":  res.CheckpointLogFrames,
+		"checkpointDoneFrames": res.CheckpointDoneFrames,
+		"dbStats":              res.DBStats,
+	})
+}
+
 func (s *Server) handleAdminRefreshTopology(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	servers, err := s.store.ListServers(ctx, true)

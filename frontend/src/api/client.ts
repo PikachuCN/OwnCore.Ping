@@ -15,6 +15,7 @@ import type {
   DashboardMonitorResponse,
   DashboardOverviewResponse,
   DayTypeFilter,
+  DBCompactResult,
   DBStats,
   GeoDBStatus,
   GlassTuning,
@@ -1352,7 +1353,11 @@ export const api = {
         demoDbStats.hostMetricCount +
         demoDbStats.alertEventCount +
         (demoDbStats.windowReportCount ?? 0)
-      demoDbStats.fileSizeBytes = Math.max(524_288, remainingRows * 92)
+      demoDbStats.mainSizeBytes = Math.max(524_288, remainingRows * 92)
+      demoDbStats.walSizeBytes = 0
+      demoDbStats.freelistCount = 0
+      demoDbStats.reclaimableBytes = 0
+      demoDbStats.fileSizeBytes = demoDbStats.mainSizeBytes
       return {
         ok: true,
         scope,
@@ -1368,6 +1373,42 @@ export const api = {
     }>('/api/admin/maintenance/clear-history', {
       method: 'POST',
       body: JSON.stringify({ scope }),
+    })
+  },
+
+  async compactDatabase(
+    mode: 'incremental' | 'full' = 'incremental',
+  ): Promise<DBCompactResult> {
+    if (isDemoMode()) {
+      const beforeSize = demoDbStats.fileSizeBytes
+      const beforeWal = demoDbStats.walSizeBytes ?? 0
+      const reclaimedPages = demoDbStats.freelistCount ?? 0
+      const reclaimedBytes = demoDbStats.reclaimableBytes ?? 0
+      demoDbStats.mainSizeBytes = Math.max(
+        524_288,
+        (demoDbStats.mainSizeBytes ?? beforeSize) - reclaimedBytes,
+      )
+      demoDbStats.walSizeBytes = 0
+      demoDbStats.freelistCount = 0
+      demoDbStats.reclaimableBytes = 0
+      demoDbStats.fileSizeBytes = demoDbStats.mainSizeBytes
+      return {
+        ok: true,
+        mode,
+        durationMs: 18,
+        beforeSizeBytes: beforeSize,
+        afterSizeBytes: demoDbStats.fileSizeBytes,
+        beforeWalBytes: beforeWal,
+        afterWalBytes: 0,
+        reclaimedPages,
+        checkpointLogFrames: beforeWal > 0 ? Math.ceil(beforeWal / 4096) : 0,
+        checkpointDoneFrames: beforeWal > 0 ? Math.ceil(beforeWal / 4096) : 0,
+        dbStats: { ...demoDbStats },
+      }
+    }
+    return request<DBCompactResult>('/api/admin/maintenance/compact', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
     })
   },
 

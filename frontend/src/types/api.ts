@@ -467,6 +467,13 @@ export interface AlertEvent {
 export interface DBStats {
   filePath: string
   fileSizeBytes: number
+  mainSizeBytes?: number
+  walSizeBytes?: number
+  pageSize?: number
+  pageCount?: number
+  freelistCount?: number
+  reclaimableBytes?: number
+  journalMode?: string
   rawSampleCount: number
   rollup5mCount: number
   rollup1hCount: number
@@ -474,6 +481,20 @@ export interface DBStats {
   hostMetricCount: number
   alertEventCount: number
   windowReportCount?: number
+}
+
+export interface DBCompactResult {
+  ok?: boolean
+  mode: 'incremental' | 'full' | string
+  durationMs: number
+  beforeSizeBytes: number
+  afterSizeBytes: number
+  beforeWalBytes: number
+  afterWalBytes: number
+  reclaimedPages: number
+  checkpointLogFrames: number
+  checkpointDoneFrames: number
+  dbStats: DBStats
 }
 
 export type BackupScope = 'full' | 'config'

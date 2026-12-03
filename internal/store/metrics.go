@@ -2348,10 +2348,14 @@ type rawTimelineBucketAgg struct {
 func (b *rawTimelineBucketAgg) add(srvID string, effMs, effJitter, effLoss float64, reachable bool) {
 	b.sampleCount++
 	b.sumLoss += effLoss
-	b.totalServers[srvID] = struct{}{}
+	if b.totalServers != nil {
+		b.totalServers[srvID] = struct{}{}
+	}
 	if reachable {
 		b.okCount++
-		b.onlineServers[srvID] = struct{}{}
+		if b.onlineServers != nil {
+			b.onlineServers[srvID] = struct{}{}
+		}
 		if effMs > 0 {
 			b.latencies = append(b.latencies, effMs)
 			b.sumMs += effMs
@@ -2387,6 +2391,14 @@ func finalizeRawTimelineBuckets(byBucket map[int64]*rawTimelineBucketAgg) []mode
 			lossPct = agg.sumLoss / float64(agg.sampleCount)
 			uptimePct = (float64(agg.okCount) / float64(agg.sampleCount)) * 100.0
 		}
+		totalCount := len(agg.totalServers)
+		onlineCount := len(agg.onlineServers)
+		if agg.totalServers == nil && agg.sampleCount > 0 {
+			totalCount = 1
+		}
+		if agg.onlineServers == nil && agg.okCount > 0 {
+			onlineCount = 1
+		}
 		out = append(out, model.TimelinePoint{
 			TsUnix:      agg.tsUnix,
 			Timestamp:   unixToRFC3339(agg.tsUnix),
@@ -2396,8 +2408,8 @@ func finalizeRawTimelineBuckets(byBucket map[int64]*rawTimelineBucketAgg) []mode
 			JitterMs:    round2(jitterMs),
 			LossPct:     round2(lossPct),
 			UptimePct:   round2(uptimePct),
-			OnlineCount: len(agg.onlineServers),
-			TotalCount:  len(agg.totalServers),
+			OnlineCount: onlineCount,
+			TotalCount:  totalCount,
 			Reachable:   agg.okCount > 0,
 			SampleCount: agg.sampleCount,
 		})
@@ -2421,9 +2433,13 @@ type rollupTimelineBucketAgg struct {
 func (b *rollupTimelineBucketAgg) add(srvID string, sCount, okCount int, avgMs, p95Ms, maxMs, avgJit, avgLoss float64) {
 	b.sampleCount += sCount
 	b.okCount += okCount
-	b.totalServers[srvID] = struct{}{}
+	if b.totalServers != nil {
+		b.totalServers[srvID] = struct{}{}
+	}
 	if okCount > 0 {
-		b.onlineServers[srvID] = struct{}{}
+		if b.onlineServers != nil {
+			b.onlineServers[srvID] = struct{}{}
+		}
 		b.weightedMs += avgMs * float64(okCount)
 		b.weightedJit += avgJit * float64(okCount)
 	}
@@ -2462,6 +2478,14 @@ func finalizeRollupTimelineBuckets(byBucket map[int64]*rollupTimelineBucketAgg) 
 		if len(agg.p95Vals) > 0 {
 			p95Ms = percentileFloat64(agg.p95Vals, 0.95)
 		}
+		totalCount := len(agg.totalServers)
+		onlineCount := len(agg.onlineServers)
+		if agg.totalServers == nil && agg.sampleCount > 0 {
+			totalCount = 1
+		}
+		if agg.onlineServers == nil && agg.okCount > 0 {
+			onlineCount = 1
+		}
 		out = append(out, model.TimelinePoint{
 			TsUnix:      agg.tsUnix,
 			Timestamp:   unixToRFC3339(agg.tsUnix),
@@ -2471,8 +2495,8 @@ func finalizeRollupTimelineBuckets(byBucket map[int64]*rollupTimelineBucketAgg) 
 			JitterMs:    round2(jitterMs),
 			LossPct:     round2(lossPct),
 			UptimePct:   round2(uptimePct),
-			OnlineCount: len(agg.onlineServers),
-			TotalCount:  len(agg.totalServers),
+			OnlineCount: onlineCount,
+			TotalCount:  totalCount,
 			Reachable:   agg.okCount > 0,
 			SampleCount: agg.sampleCount,
 		})
@@ -2612,6 +2636,8 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 		sumLat               float64
 		sumJitter            float64
 		sumLoss              float64
+		latestTs             int64
+		latestMs             float64
 		prevReachableByProbe map[string]bool
 		seenProbe            map[string]bool
 		tlBuckets            map[int64]*rawTimelineBucketAgg
@@ -2685,17 +2711,13 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 		acc.seenProbe[pNode] = true
 		acc.prevReachableByProbe[pNode] = reachable
 		acc.st.LatestReachable = reachable
-		acc.st.LatestLatencyMs = round2(effMs)
-		acc.st.LatestTestedAt = unixToRFC3339(ts)
+		acc.latestMs = effMs
+		acc.latestTs = ts
 
 		sb := (ts / srvBucketSec) * srvBucketSec
 		sAgg := acc.tlBuckets[sb]
 		if sAgg == nil {
-			sAgg = &rawTimelineBucketAgg{
-				tsUnix:        sb,
-				onlineServers: make(map[string]struct{}),
-				totalServers:  make(map[string]struct{}),
-			}
+			sAgg = &rawTimelineBucketAgg{tsUnix: sb}
 			acc.tlBuckets[sb] = sAgg
 		}
 		sAgg.add(srvID, effMs, effJit, effLoss, reachable)
@@ -2707,6 +2729,10 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 	out := make(map[string]model.ServerStabilityStat, len(accs))
 	for srvID, acc := range accs {
 		st := acc.st
+		if acc.latestTs > 0 {
+			st.LatestLatencyMs = round2(acc.latestMs)
+			st.LatestTestedAt = unixToRFC3339(acc.latestTs)
+		}
 		if st.SampleCount > 0 {
 			st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
 			st.LossAvgPct = round2(acc.sumLoss / float64(st.SampleCount))
@@ -2781,6 +2807,8 @@ WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
 		weightedJit   float64
 		weightedLoss  float64
 		minMs         float64
+		latestTs      int64
+		latestMs      float64
 		prevOkByProbe map[string]bool
 		seenProbe     map[string]bool
 		tlBuckets     map[int64]*rollupTimelineBucketAgg
@@ -2860,17 +2888,13 @@ WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
 		acc.seenProbe[pNode] = true
 		acc.prevOkByProbe[pNode] = okCount > 0
 		acc.st.LatestReachable = okCount > 0
-		acc.st.LatestLatencyMs = round2(avgMs)
-		acc.st.LatestTestedAt = unixToRFC3339(bUnix)
+		acc.latestMs = avgMs
+		acc.latestTs = bUnix
 
 		sb := (bUnix / srvBucketSec) * srvBucketSec
 		sAgg := acc.tlBuckets[sb]
 		if sAgg == nil {
-			sAgg = &rollupTimelineBucketAgg{
-				tsUnix:        sb,
-				onlineServers: make(map[string]struct{}),
-				totalServers:  make(map[string]struct{}),
-			}
+			sAgg = &rollupTimelineBucketAgg{tsUnix: sb}
 			acc.tlBuckets[sb] = sAgg
 		}
 		sAgg.add(srvID, sCount, okCount, avgMs, p95Ms, maxMs, avgJit, avgLoss)
@@ -2882,6 +2906,10 @@ WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
 	out := make(map[string]model.ServerStabilityStat, len(accs))
 	for srvID, acc := range accs {
 		st := acc.st
+		if acc.latestTs > 0 {
+			st.LatestLatencyMs = round2(acc.latestMs)
+			st.LatestTestedAt = unixToRFC3339(acc.latestTs)
+		}
 		if st.SampleCount > 0 {
 			st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
 			st.LossAvgPct = round2(acc.weightedLoss / float64(st.SampleCount))

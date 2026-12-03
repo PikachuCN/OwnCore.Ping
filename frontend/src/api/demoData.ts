@@ -167,6 +167,13 @@ export const DEMO_SETTINGS: SystemSettings = {
 export const DEMO_DB_STATS: DBStats = {
   filePath: './data/owncore.db',
   fileSizeBytes: 28_456_960,
+  mainSizeBytes: 26_120_192,
+  walSizeBytes: 2_336_768,
+  pageSize: 4096,
+  pageCount: 6377,
+  freelistCount: 312,
+  reclaimableBytes: 1_277_952,
+  journalMode: 'wal',
   rawSampleCount: 184_230,
   rollup5mCount: 42_610,
   rollup1hCount: 8_920,
