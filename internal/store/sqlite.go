@@ -39,7 +39,8 @@ var (
 	ErrProtectedNode      = errors.New("built-in center node cannot be deleted or rotated")
 )
 
-// Store wraps pure-Go SQLite persistence with serialized writes and concurrent WAL reads.
+// Store wraps pure-Go SQLite persistence with serialized writes, concurrent WAL reads,
+// and tightly-bounded in-memory read caches.
 type Store struct {
 	path          string
 	backupDir     string
@@ -48,6 +49,7 @@ type Store struct {
 	writeMu       sync.Mutex
 	secretMu      sync.RWMutex
 	sessionSecret []byte
+	cache         *storeCache
 }
 
 // Open initializes SQLite at path (or ":memory:" for tests), runs migrations,
@@ -81,6 +83,7 @@ func Open(path string) (*Store, error) {
 		path:    path,
 		writeDB: writeDB,
 		readDB:  writeDB,
+		cache:   newStoreCache(),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -349,18 +352,25 @@ INSERT INTO monitor_nodes (
 
 // GetSettings returns the current normalized global system settings.
 func (s *Store) GetSettings(ctx context.Context) (model.SystemSettings, error) {
+	if cached, ok := s.cache.getSettings(); ok {
+		return cached, nil
+	}
 	var raw string
 	err := s.readDB.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, settingsKeySystem).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return model.DefaultSystemSettings(), nil
+		def := model.DefaultSystemSettings()
+		s.cache.setSettings(def)
+		return def, nil
 	}
 	if err != nil {
 		return model.SystemSettings{}, fmt.Errorf("get settings: %w", err)
 	}
 	settings, err := unmarshalSystemSettings(raw)
 	if err != nil {
-		return model.DefaultSystemSettings(), nil
+		def := model.DefaultSystemSettings()
+		return def, nil
 	}
+	s.cache.setSettings(settings)
 	return settings, nil
 }
 
@@ -412,6 +422,7 @@ WHERE id = ?`,
 	if err := tx.Commit(); err != nil {
 		return model.SystemSettings{}, err
 	}
+	s.cache.setSettings(norm)
 	return norm, nil
 }
 

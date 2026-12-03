@@ -44,7 +44,8 @@ func ParseRangeDuration(rangeStr string) (time.Duration, string) {
 	}
 }
 
-// IngestProbeBatch idempotently records a batch of samples and traceroute snapshots using batchID dedup.
+// IngestProbeBatch idempotently records a batch of samples and traceroute snapshots using batchID dedup,
+// and materializes the latest per-(server, probe) snapshots in the same transaction.
 // Returns (inserted=false, duplicate=true, nil) when batchID was already ingested earlier.
 func (s *Store) IngestProbeBatch(
 	ctx context.Context,
@@ -52,6 +53,13 @@ func (s *Store) IngestProbeBatch(
 	samples []model.ProbeSample,
 	traces []model.TracerouteSnapshot,
 ) (inserted bool, duplicate bool, err error) {
+	// Resolve valid server IDs from hot cache (outside writeMu) to avoid a SELECT per batch
+	// and keep replayed batches referencing deleted servers from failing FK checks.
+	validServers, err := s.getValidServerIDSet(ctx)
+	if err != nil {
+		return false, false, fmt.Errorf("load valid server ids: %w", err)
+	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -79,21 +87,11 @@ func (s *Store) IngestProbeBatch(
 		}
 	}
 
-	// Build valid server set so replayed batches referencing deleted servers do not fail FK checks.
-	validServers := make(map[string]struct{})
-	srvRows, err := tx.QueryContext(ctx, `SELECT id FROM servers`)
-	if err != nil {
-		return false, false, fmt.Errorf("load valid server ids: %w", err)
-	}
-	for srvRows.Next() {
-		var id string
-		if scanErr := srvRows.Scan(&id); scanErr == nil {
-			validServers[id] = struct{}{}
-		}
-	}
-	srvRows.Close()
+	latestSamples := make(map[samplePairKey]model.ProbeSample)
+	sparkUpdates := make(map[samplePairKey][]sparkPoint)
 
-	sampleStmt, err := tx.PrepareContext(ctx, `
+	if len(samples) > 0 {
+		sampleStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO probe_samples (
 	server_id, probe_node_id, ts_unix, resolved_ip, dns_ms,
 	tcp_min_ms, tcp_avg_ms, tcp_max_ms, tcp_jitter_ms, tcp_fail_pct,
@@ -101,77 +99,227 @@ INSERT INTO probe_samples (
 	http_status, http_ms, effective_ms, effective_jitter_ms, effective_loss_pct,
 	reachable, error_msg
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return false, false, fmt.Errorf("prepare probe_samples insert: %w", err)
-	}
-	defer sampleStmt.Close()
+		if err != nil {
+			return false, false, fmt.Errorf("prepare probe_samples insert: %w", err)
+		}
+		defer sampleStmt.Close()
 
-	for _, sample := range samples {
-		if _, ok := validServers[sample.ServerID]; !ok {
-			continue
+		for _, sample := range samples {
+			if _, ok := validServers[sample.ServerID]; !ok {
+				continue
+			}
+			pNode := sample.ProbeNodeID
+			if pNode == "" {
+				pNode = nodeID
+			}
+			ts := sample.TsUnix
+			if ts <= 0 {
+				ts = nowUnix
+			}
+			res, execErr := sampleStmt.ExecContext(ctx,
+				sample.ServerID, pNode, ts, sample.ResolvedIP, sample.DNSMs,
+				sample.TCPMinMs, sample.TCPAvgMs, sample.TCPMaxMs, sample.TCPJitterMs, sample.TCPFailPct,
+				sample.ICMPMinMs, sample.ICMPAvgMs, sample.ICMPMaxMs, sample.ICMPJitterMs, sample.ICMPLossPct,
+				sample.HTTPStatus, sample.HTTPMs, sample.EffectiveMs, sample.EffectiveJitterMs, sample.EffectiveLossPct,
+				boolToInt(sample.Reachable), sample.ErrorMsg,
+			)
+			if execErr != nil {
+				return false, false, fmt.Errorf("insert probe sample (%s/%s): %w", sample.ServerID, pNode, execErr)
+			}
+			sampleID, _ := res.LastInsertId()
+			sample.ID = sampleID
+			sample.ProbeNodeID = pNode
+			sample.TsUnix = ts
+
+			pk := samplePairKey{serverID: sample.ServerID, probeNodeID: pNode}
+			if cur, exists := latestSamples[pk]; !exists || ts >= cur.TsUnix {
+				latestSamples[pk] = sample
+			}
+			val := 0.0
+			if sample.Reachable {
+				val = round2(sample.EffectiveMs)
+			}
+			sparkUpdates[pk] = append(sparkUpdates[pk], sparkPoint{tsUnix: ts, val: val})
 		}
-		pNode := sample.ProbeNodeID
-		if pNode == "" {
-			pNode = nodeID
-		}
-		ts := sample.TsUnix
-		if ts <= 0 {
-			ts = nowUnix
-		}
-		if _, err := sampleStmt.ExecContext(ctx,
-			sample.ServerID, pNode, ts, sample.ResolvedIP, sample.DNSMs,
-			sample.TCPMinMs, sample.TCPAvgMs, sample.TCPMaxMs, sample.TCPJitterMs, sample.TCPFailPct,
-			sample.ICMPMinMs, sample.ICMPAvgMs, sample.ICMPMaxMs, sample.ICMPJitterMs, sample.ICMPLossPct,
-			sample.HTTPStatus, sample.HTTPMs, sample.EffectiveMs, sample.EffectiveJitterMs, sample.EffectiveLossPct,
-			boolToInt(sample.Reachable), sample.ErrorMsg,
-		); err != nil {
-			return false, false, fmt.Errorf("insert probe sample (%s/%s): %w", sample.ServerID, pNode, err)
+
+		if len(latestSamples) > 0 {
+			latestSampleStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO latest_probe_samples (
+	server_id, probe_node_id, sample_id, ts_unix, resolved_ip, dns_ms,
+	tcp_min_ms, tcp_avg_ms, tcp_max_ms, tcp_jitter_ms, tcp_fail_pct,
+	icmp_min_ms, icmp_avg_ms, icmp_max_ms, icmp_jitter_ms, icmp_loss_pct,
+	http_status, http_ms, effective_ms, effective_jitter_ms, effective_loss_pct,
+	reachable, error_msg
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(server_id, probe_node_id) DO UPDATE SET
+	sample_id = excluded.sample_id,
+	ts_unix = excluded.ts_unix,
+	resolved_ip = excluded.resolved_ip,
+	dns_ms = excluded.dns_ms,
+	tcp_min_ms = excluded.tcp_min_ms,
+	tcp_avg_ms = excluded.tcp_avg_ms,
+	tcp_max_ms = excluded.tcp_max_ms,
+	tcp_jitter_ms = excluded.tcp_jitter_ms,
+	tcp_fail_pct = excluded.tcp_fail_pct,
+	icmp_min_ms = excluded.icmp_min_ms,
+	icmp_avg_ms = excluded.icmp_avg_ms,
+	icmp_max_ms = excluded.icmp_max_ms,
+	icmp_jitter_ms = excluded.icmp_jitter_ms,
+	icmp_loss_pct = excluded.icmp_loss_pct,
+	http_status = excluded.http_status,
+	http_ms = excluded.http_ms,
+	effective_ms = excluded.effective_ms,
+	effective_jitter_ms = excluded.effective_jitter_ms,
+	effective_loss_pct = excluded.effective_loss_pct,
+	reachable = excluded.reachable,
+	error_msg = excluded.error_msg
+WHERE excluded.ts_unix >= latest_probe_samples.ts_unix`)
+			if err != nil {
+				return false, false, fmt.Errorf("prepare latest_probe_samples upsert: %w", err)
+			}
+			defer latestSampleStmt.Close()
+
+			for _, sample := range latestSamples {
+				if _, execErr := latestSampleStmt.ExecContext(ctx,
+					sample.ServerID, sample.ProbeNodeID, sample.ID, sample.TsUnix, sample.ResolvedIP, sample.DNSMs,
+					sample.TCPMinMs, sample.TCPAvgMs, sample.TCPMaxMs, sample.TCPJitterMs, sample.TCPFailPct,
+					sample.ICMPMinMs, sample.ICMPAvgMs, sample.ICMPMaxMs, sample.ICMPJitterMs, sample.ICMPLossPct,
+					sample.HTTPStatus, sample.HTTPMs, sample.EffectiveMs, sample.EffectiveJitterMs, sample.EffectiveLossPct,
+					boolToInt(sample.Reachable), sample.ErrorMsg,
+				); execErr != nil {
+					return false, false, fmt.Errorf("upsert latest probe sample (%s/%s): %w", sample.ServerID, sample.ProbeNodeID, execErr)
+				}
+			}
 		}
 	}
 
-	traceStmt, err := tx.PrepareContext(ctx, `
+	type tracePayload struct {
+		tr          model.TracerouteSnapshot
+		hopsJSON    string
+		countryJSON string
+		carrierJSON string
+	}
+	latestTraces := make(map[samplePairKey]tracePayload)
+
+	if len(traces) > 0 {
+		traceStmt, err := tx.PrepareContext(ctx, `
 INSERT INTO traceroute_snapshots (
 	server_id, probe_node_id, ts_unix, resolved_ip,
 	entry_country, entry_country_name, entry_city, entry_asn, entry_org,
 	hop_count, hops_json, country_path_json, carrier_tags_json,
 	primary_carrier, is_detour, detour_reason, path_signature
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return false, false, fmt.Errorf("prepare traceroute insert: %w", err)
-	}
-	defer traceStmt.Close()
+		if err != nil {
+			return false, false, fmt.Errorf("prepare traceroute insert: %w", err)
+		}
+		defer traceStmt.Close()
 
-	for _, tr := range traces {
-		if _, ok := validServers[tr.ServerID]; !ok {
-			continue
+		for _, tr := range traces {
+			if _, ok := validServers[tr.ServerID]; !ok {
+				continue
+			}
+			pNode := tr.ProbeNodeID
+			if pNode == "" {
+				pNode = nodeID
+			}
+			ts := tr.TsUnix
+			if ts <= 0 {
+				ts = nowUnix
+			}
+			hopCount := tr.HopCount
+			if hopCount == 0 && len(tr.Hops) > 0 {
+				hopCount = len(tr.Hops)
+			}
+			hopsJSON := marshalJSONOrDefault(tr.Hops, "[]")
+			countryJSON := marshalJSONOrDefault(tr.CountryPath, "[]")
+			carrierJSON := marshalJSONOrDefault(tr.CarrierTags, "[]")
+
+			res, execErr := traceStmt.ExecContext(ctx,
+				tr.ServerID, pNode, ts, tr.ResolvedIP,
+				tr.EntryCountry, tr.EntryCountryName, tr.EntryCity, tr.EntryASN, tr.EntryOrg,
+				hopCount, hopsJSON, countryJSON, carrierJSON,
+				tr.PrimaryCarrier, boolToInt(tr.IsDetour), tr.DetourReason, tr.PathSignature,
+			)
+			if execErr != nil {
+				return false, false, fmt.Errorf("insert traceroute (%s/%s): %w", tr.ServerID, pNode, execErr)
+			}
+			traceID, _ := res.LastInsertId()
+			tr.ID = traceID
+			tr.ProbeNodeID = pNode
+			tr.TsUnix = ts
+			tr.HopCount = hopCount
+
+			pk := samplePairKey{serverID: tr.ServerID, probeNodeID: pNode}
+			if cur, exists := latestTraces[pk]; !exists || ts >= cur.tr.TsUnix {
+				latestTraces[pk] = tracePayload{
+					tr:          tr,
+					hopsJSON:    hopsJSON,
+					countryJSON: countryJSON,
+					carrierJSON: carrierJSON,
+				}
+			}
 		}
-		pNode := tr.ProbeNodeID
-		if pNode == "" {
-			pNode = nodeID
-		}
-		ts := tr.TsUnix
-		if ts <= 0 {
-			ts = nowUnix
-		}
-		hopCount := tr.HopCount
-		if hopCount == 0 && len(tr.Hops) > 0 {
-			hopCount = len(tr.Hops)
-		}
-		if _, err := traceStmt.ExecContext(ctx,
-			tr.ServerID, pNode, ts, tr.ResolvedIP,
-			tr.EntryCountry, tr.EntryCountryName, tr.EntryCity, tr.EntryASN, tr.EntryOrg,
-			hopCount,
-			marshalJSONOrDefault(tr.Hops, "[]"),
-			marshalJSONOrDefault(tr.CountryPath, "[]"),
-			marshalJSONOrDefault(tr.CarrierTags, "[]"),
-			tr.PrimaryCarrier, boolToInt(tr.IsDetour), tr.DetourReason, tr.PathSignature,
-		); err != nil {
-			return false, false, fmt.Errorf("insert traceroute (%s/%s): %w", tr.ServerID, pNode, err)
+
+		if len(latestTraces) > 0 {
+			latestTraceStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO latest_traceroutes (
+	server_id, probe_node_id, trace_id, ts_unix, resolved_ip,
+	entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+	hop_count, hops_json, country_path_json, carrier_tags_json,
+	primary_carrier, is_detour, detour_reason, path_signature
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(server_id, probe_node_id) DO UPDATE SET
+	trace_id = excluded.trace_id,
+	ts_unix = excluded.ts_unix,
+	resolved_ip = excluded.resolved_ip,
+	entry_country = excluded.entry_country,
+	entry_country_name = excluded.entry_country_name,
+	entry_city = excluded.entry_city,
+	entry_asn = excluded.entry_asn,
+	entry_org = excluded.entry_org,
+	hop_count = excluded.hop_count,
+	hops_json = excluded.hops_json,
+	country_path_json = excluded.country_path_json,
+	carrier_tags_json = excluded.carrier_tags_json,
+	primary_carrier = excluded.primary_carrier,
+	is_detour = excluded.is_detour,
+	detour_reason = excluded.detour_reason,
+	path_signature = excluded.path_signature
+WHERE excluded.ts_unix >= latest_traceroutes.ts_unix`)
+			if err != nil {
+				return false, false, fmt.Errorf("prepare latest_traceroutes upsert: %w", err)
+			}
+			defer latestTraceStmt.Close()
+
+			for _, item := range latestTraces {
+				tr := item.tr
+				if _, execErr := latestTraceStmt.ExecContext(ctx,
+					tr.ServerID, tr.ProbeNodeID, tr.ID, tr.TsUnix, tr.ResolvedIP,
+					tr.EntryCountry, tr.EntryCountryName, tr.EntryCity, tr.EntryASN, tr.EntryOrg,
+					tr.HopCount, item.hopsJSON, item.countryJSON, item.carrierJSON,
+					tr.PrimaryCarrier, boolToInt(tr.IsDetour), tr.DetourReason, tr.PathSignature,
+				); execErr != nil {
+					return false, false, fmt.Errorf("upsert latest traceroute (%s/%s): %w", tr.ServerID, tr.ProbeNodeID, execErr)
+				}
+			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return false, false, err
+	}
+
+	if len(sparkUpdates) > 0 {
+		s.cache.appendSparklinePoints(sparkUpdates)
+	}
+	for pk, item := range latestTraces {
+		s.cache.setLatestTraceSig(pk, traceSigSummary{
+			tsUnix:        item.tr.TsUnix,
+			resolvedIP:    item.tr.ResolvedIP,
+			pathSignature: item.tr.PathSignature,
+			isDetour:      item.tr.IsDetour,
+			hopCount:      item.tr.HopCount,
+		})
 	}
 	return true, false, nil
 }
@@ -188,17 +336,15 @@ func (s *Store) InsertTracerouteSnapshot(ctx context.Context, snap model.Tracero
 	return err
 }
 
-// GetLatestTraceroute returns the newest traceroute snapshot for (serverID, probeNodeID).
+// GetLatestTraceroute returns the newest traceroute snapshot for (serverID, probeNodeID) in O(1) via latest_traceroutes.
 func (s *Store) GetLatestTraceroute(ctx context.Context, serverID, probeNodeID string) (*model.TracerouteSnapshot, error) {
 	row := s.readDB.QueryRowContext(ctx, `
-SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
+SELECT trace_id, server_id, probe_node_id, ts_unix, resolved_ip,
        entry_country, entry_country_name, entry_city, entry_asn, entry_org,
        hop_count, hops_json, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
-FROM traceroute_snapshots
-WHERE server_id = ? AND probe_node_id = ?
-ORDER BY ts_unix DESC, id DESC
-LIMIT 1`, serverID, probeNodeID)
+FROM latest_traceroutes
+WHERE server_id = ? AND probe_node_id = ?`, serverID, probeNodeID)
 
 	snap, err := scanTracerouteSnapshotWithCity(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -210,47 +356,124 @@ LIMIT 1`, serverID, probeNodeID)
 	return &snap, nil
 }
 
-// InsertHostMetric records a single Agent host telemetry snapshot.
+// InsertHostMetric records a single Agent host telemetry snapshot synchronously and updates latest_host_metrics.
 func (s *Store) InsertHostMetric(ctx context.Context, m model.HostMetric) error {
-	if m.NodeID == "" {
-		return errors.New("host metric nodeId is required")
+	return s.InsertHostMetricsBatch(ctx, []model.HostMetric{m})
+}
+
+// InsertHostMetricsBatch persists a batch of Agent host telemetry snapshots in one transaction
+// and upserts the newest snapshot per node into latest_host_metrics.
+func (s *Store) InsertHostMetricsBatch(ctx context.Context, metrics []model.HostMetric) error {
+	if len(metrics) == 0 {
+		return nil
 	}
-	if m.TsUnix <= 0 {
-		m.TsUnix = time.Now().UTC().Unix()
+	nowUnix := time.Now().UTC().Unix()
+	for i := range metrics {
+		if metrics[i].NodeID == "" {
+			return errors.New("host metric nodeId is required")
+		}
+		if metrics[i].TsUnix <= 0 {
+			metrics[i].TsUnix = nowUnix
+		}
 	}
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	_, err := s.writeDB.ExecContext(ctx, `
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin host_metrics batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO host_metrics (
 	node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
 	mem_used, mem_total, swap_used, swap_total,
 	disk_used, disk_total, net_rx_bps, net_tx_bps,
 	net_rx_total, net_tx_total, tcp_conns, uptime_sec
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.NodeID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
-		int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
-		int64(m.DiskUsed), int64(m.DiskTotal), int64(m.NetRxBps), int64(m.NetTxBps),
-		int64(m.NetRxTotal), int64(m.NetTxTotal), m.TCPConns, int64(m.UptimeSec),
-	)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
-		return fmt.Errorf("insert host metric (%s): %w", m.NodeID, err)
+		return fmt.Errorf("prepare host_metrics insert: %w", err)
+	}
+	defer stmt.Close()
+
+	latestByNode := make(map[string]model.HostMetric, len(metrics))
+	for _, m := range metrics {
+		res, execErr := stmt.ExecContext(ctx,
+			m.NodeID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
+			int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
+			int64(m.DiskUsed), int64(m.DiskTotal), int64(m.NetRxBps), int64(m.NetTxBps),
+			int64(m.NetRxTotal), int64(m.NetTxTotal), m.TCPConns, int64(m.UptimeSec),
+		)
+		if execErr != nil {
+			return fmt.Errorf("insert host metric (%s): %w", m.NodeID, execErr)
+		}
+		id, _ := res.LastInsertId()
+		m.ID = id
+		if cur, ok := latestByNode[m.NodeID]; !ok || m.TsUnix >= cur.TsUnix {
+			latestByNode[m.NodeID] = m
+		}
+	}
+
+	latestStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO latest_host_metrics (
+	node_id, metric_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+	mem_used, mem_total, swap_used, swap_total,
+	disk_used, disk_total, net_rx_bps, net_tx_bps,
+	net_rx_total, net_tx_total, tcp_conns, uptime_sec
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(node_id) DO UPDATE SET
+	metric_id = excluded.metric_id,
+	ts_unix = excluded.ts_unix,
+	cpu_pct = excluded.cpu_pct,
+	load_1 = excluded.load_1,
+	load_5 = excluded.load_5,
+	load_15 = excluded.load_15,
+	mem_used = excluded.mem_used,
+	mem_total = excluded.mem_total,
+	swap_used = excluded.swap_used,
+	swap_total = excluded.swap_total,
+	disk_used = excluded.disk_used,
+	disk_total = excluded.disk_total,
+	net_rx_bps = excluded.net_rx_bps,
+	net_tx_bps = excluded.net_tx_bps,
+	net_rx_total = excluded.net_rx_total,
+	net_tx_total = excluded.net_tx_total,
+	tcp_conns = excluded.tcp_conns,
+	uptime_sec = excluded.uptime_sec
+WHERE excluded.ts_unix >= latest_host_metrics.ts_unix`)
+	if err != nil {
+		return fmt.Errorf("prepare latest_host_metrics upsert: %w", err)
+	}
+	defer latestStmt.Close()
+
+	for _, m := range latestByNode {
+		if _, execErr := latestStmt.ExecContext(ctx,
+			m.NodeID, m.ID, m.TsUnix, m.CPUPct, m.Load1, m.Load5, m.Load15,
+			int64(m.MemUsed), int64(m.MemTotal), int64(m.SwapUsed), int64(m.SwapTotal),
+			int64(m.DiskUsed), int64(m.DiskTotal), int64(m.NetRxBps), int64(m.NetTxBps),
+			int64(m.NetRxTotal), int64(m.NetTxTotal), m.TCPConns, int64(m.UptimeSec),
+		); execErr != nil {
+			return fmt.Errorf("upsert latest host metric (%s): %w", m.NodeID, execErr)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit host_metrics batch: %w", err)
 	}
 	return nil
 }
 
-// GetLatestHostMetric returns the most recent HostMetric for nodeID, or nil if none exists.
+// GetLatestHostMetric returns the most recent HostMetric for nodeID in O(1) via latest_host_metrics.
 func (s *Store) GetLatestHostMetric(ctx context.Context, nodeID string) (*model.HostMetric, error) {
 	row := s.readDB.QueryRowContext(ctx, `
-SELECT id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+SELECT metric_id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
        mem_used, mem_total, swap_used, swap_total,
        disk_used, disk_total, net_rx_bps, net_tx_bps,
        net_rx_total, net_tx_total, tcp_conns, uptime_sec
-FROM host_metrics
-WHERE node_id = ?
-ORDER BY ts_unix DESC, id DESC
-LIMIT 1`, nodeID)
+FROM latest_host_metrics
+WHERE node_id = ?`, nodeID)
 
 	m, err := scanHostMetric(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -264,16 +487,11 @@ LIMIT 1`, nodeID)
 
 func (s *Store) loadLatestHostMetricsMap(ctx context.Context) (map[string]model.HostMetric, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-SELECT h.id, h.node_id, h.ts_unix, h.cpu_pct, h.load_1, h.load_5, h.load_15,
-       h.mem_used, h.mem_total, h.swap_used, h.swap_total,
-       h.disk_used, h.disk_total, h.net_rx_bps, h.net_tx_bps,
-       h.net_rx_total, h.net_tx_total, h.tcp_conns, h.uptime_sec
-FROM host_metrics h
-INNER JOIN (
-	SELECT node_id, MAX(id) AS max_id
-	FROM host_metrics
-	GROUP BY node_id
-) latest ON h.id = latest.max_id`)
+SELECT metric_id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
+       mem_used, mem_total, swap_used, swap_total,
+       disk_used, disk_total, net_rx_bps, net_tx_bps,
+       net_rx_total, net_tx_total, tcp_conns, uptime_sec
+FROM latest_host_metrics`)
 	if err != nil {
 		return nil, err
 	}
@@ -290,11 +508,55 @@ INNER JOIN (
 	return res, rows.Err()
 }
 
-// ListHostMetricHistory returns time-ordered host metrics for nodeID, adaptively downsampled to <= maxPoints.
+// ListHostMetricHistory returns time-ordered host metrics for nodeID, using SQL-side time-bucket
+// aggregation on wider ranges so SQLite never streams tens of thousands of raw rows into Go memory.
 func (s *Store) ListHostMetricHistory(ctx context.Context, nodeID string, fromUnix, toUnix int64, maxPoints int) ([]model.HostMetric, error) {
 	if maxPoints <= 0 {
 		maxPoints = 180
 	}
+
+	span := toUnix - fromUnix
+	if span > int64(maxPoints)*10 {
+		bucketSec := span / int64(maxPoints)
+		if bucketSec < 5 {
+			bucketSec = 5
+		}
+		rows, err := s.readDB.QueryContext(ctx, `
+SELECT MAX(id), node_id, MAX(ts_unix) AS ts_unix,
+       AVG(cpu_pct), AVG(load_1), AVG(load_5), AVG(load_15),
+       CAST(AVG(mem_used) AS INTEGER), MAX(mem_total),
+       CAST(AVG(swap_used) AS INTEGER), MAX(swap_total),
+       CAST(AVG(disk_used) AS INTEGER), MAX(disk_total),
+       CAST(AVG(net_rx_bps) AS INTEGER), CAST(AVG(net_tx_bps) AS INTEGER),
+       MAX(net_rx_total), MAX(net_tx_total),
+       CAST(AVG(tcp_conns) AS INTEGER), MAX(uptime_sec)
+FROM host_metrics
+WHERE node_id = ? AND ts_unix >= ? AND ts_unix <= ?
+GROUP BY (ts_unix / ?) * ?
+ORDER BY ts_unix ASC`, nodeID, fromUnix, toUnix, bucketSec, bucketSec)
+		if err != nil {
+			return nil, fmt.Errorf("list bucketed host metric history (%s): %w", nodeID, err)
+		}
+		defer rows.Close()
+
+		out := make([]model.HostMetric, 0, maxPoints+2)
+		for rows.Next() {
+			m, scanErr := scanHostMetric(rows)
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			m.CPUPct = round2(m.CPUPct)
+			m.Load1 = round2(m.Load1)
+			m.Load5 = round2(m.Load5)
+			m.Load15 = round2(m.Load15)
+			out = append(out, m)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
 	rows, err := s.readDB.QueryContext(ctx, `
 SELECT id, node_id, ts_unix, cpu_pct, load_1, load_5, load_15,
        mem_used, mem_total, swap_used, swap_total,
@@ -793,6 +1055,7 @@ ON CONFLICT(server_id, probe_node_id, bucket_unix) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit incremental rollup: %w", err)
 	}
+	s.cache.invalidateRollup24h()
 	return nil
 }
 
@@ -905,6 +1168,14 @@ func (s *Store) ClearHistoricalData(ctx context.Context, scope string) (map[stri
 		return nil, fmt.Errorf("commit clear historical data: %w", err)
 	}
 
+	if norm == "all" || norm == "metrics" {
+		s.cache.invalidateRollup24h()
+		s.cache.invalidateSparklines()
+	}
+	if norm == "all" || norm == "traces" {
+		s.cache.invalidateLatestTraceSigs()
+	}
+
 	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum`)
 	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return deleted, nil
@@ -976,6 +1247,26 @@ WHERE id = ?`)
 	}
 	defer stmt.Close()
 
+	latestUpdateStmt, err := tx.PrepareContext(ctx, `
+UPDATE latest_traceroutes
+SET entry_country = ?,
+    entry_country_name = ?,
+    entry_city = ?,
+    entry_asn = ?,
+    entry_org = ?,
+    hops_json = ?,
+    country_path_json = ?,
+    carrier_tags_json = ?,
+    primary_carrier = ?,
+    is_detour = ?,
+    detour_reason = ?,
+    path_signature = ?
+WHERE server_id = ? AND probe_node_id = ? AND trace_id = ?`)
+	if err != nil {
+		return 0, fmt.Errorf("prepare latest_traceroutes reenrich update: %w", err)
+	}
+	defer latestUpdateStmt.Close()
+
 	updated := 0
 	for i := range snaps {
 		snap := snaps[i]
@@ -985,15 +1276,19 @@ WHERE id = ?`)
 		}
 		network.EnrichTraceroute(&snap, originCountry, resolver)
 
+		hopsJSON := marshalJSONOrDefault(snap.Hops, "[]")
+		countryJSON := marshalJSONOrDefault(snap.CountryPath, "[]")
+		carrierJSON := marshalJSONOrDefault(snap.CarrierTags, "[]")
+
 		res, execErr := stmt.ExecContext(ctx,
 			snap.EntryCountry,
 			snap.EntryCountryName,
 			snap.EntryCity,
 			snap.EntryASN,
 			snap.EntryOrg,
-			marshalJSONOrDefault(snap.Hops, "[]"),
-			marshalJSONOrDefault(snap.CountryPath, "[]"),
-			marshalJSONOrDefault(snap.CarrierTags, "[]"),
+			hopsJSON,
+			countryJSON,
+			carrierJSON,
 			snap.PrimaryCarrier,
 			boolToInt(snap.IsDetour),
 			snap.DetourReason,
@@ -1006,11 +1301,29 @@ WHERE id = ?`)
 		if n, _ := res.RowsAffected(); n > 0 {
 			updated++
 		}
+		_, _ = latestUpdateStmt.ExecContext(ctx,
+			snap.EntryCountry,
+			snap.EntryCountryName,
+			snap.EntryCity,
+			snap.EntryASN,
+			snap.EntryOrg,
+			hopsJSON,
+			countryJSON,
+			carrierJSON,
+			snap.PrimaryCarrier,
+			boolToInt(snap.IsDetour),
+			snap.DetourReason,
+			snap.PathSignature,
+			snap.ServerID,
+			snap.ProbeNodeID,
+			snap.ID,
+		)
 	}
 
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit reenrich traceroutes: %w", err)
 	}
+	s.cache.invalidateLatestTraceSigs()
 	return updated, nil
 }
 
@@ -1507,11 +1820,11 @@ func (s *Store) GetServerDetail(ctx context.Context, serverID, probeNodeID, rang
 		}
 	}
 
-	latestSamples, err := s.loadLatestSamplesMap(ctx)
+	latestSamples, err := s.loadLatestSamplesForServer(ctx, srv.ID)
 	if err != nil {
 		return nil, err
 	}
-	latestTraces, err := s.loadLatestTracesMap(ctx)
+	latestTraces, err := s.loadLatestTracesForServer(ctx, srv.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1519,13 +1832,13 @@ func (s *Store) GetServerDetail(ctx context.Context, serverID, probeNodeID, rang
 	if err != nil {
 		return nil, err
 	}
-	sparklines, err := s.loadRecentSparklines(ctx, probeNodeID, 24)
+	sparkline, err := s.loadRecentSparklineForServer(ctx, srv.ID, probeNodeID, 24)
 	if err != nil {
 		return nil, err
 	}
 
 	assignedProbes := resolveAssignedProbes(*srv, proberNodes)
-	summary := buildAggregatedView(*srv, probeNodeID, assignedProbes, nodeMap, latestSamples, latestTraces, uptime24h[srv.ID], sparklines[srv.ID])
+	summary := buildAggregatedView(*srv, probeNodeID, assignedProbes, nodeMap, latestSamples, latestTraces, uptime24h[srv.ID], sparkline)
 
 	timeline, err := s.QueryTimeline(ctx, srv.ID, probeNodeID, fromUnix, nowUnix, 120)
 	if err != nil {
@@ -1642,25 +1955,11 @@ func (s *Store) BuildStabilityReportWithOptions(ctx context.Context, probeNodeID
 		}
 	}
 
-	var globalTimeline []model.TimelinePoint
-	if !includeHidden {
-		visibleIDs := make([]string, 0, len(servers))
-		for _, srv := range servers {
-			visibleIDs = append(visibleIDs, srv.ID)
-		}
-		globalTimeline, err = s.QueryTimelineForServers(ctx, visibleIDs, probeNodeID, fromUnix, toUnix, 96)
-	} else {
-		globalTimeline, err = s.QueryTimeline(ctx, "", probeNodeID, fromUnix, toUnix, 96)
-	}
+	// Single-pass batch computation of per-server stats, per-server 48-point timelines,
+	// and the global 96-point timeline (eliminating 2*N per-server SQL roundtrips).
+	batchStats, globalTimeline, err := s.computeBatchStabilityReport(ctx, servers, probeNodeID, fromUnix, toUnix, includeHidden)
 	if err != nil {
 		return nil, err
-	}
-
-	span := toUnix - fromUnix
-	useRaw := span <= 48*3600
-	rollupTable := "probe_rollup_5m"
-	if span > 14*86400 {
-		rollupTable = "probe_rollup_1h"
 	}
 
 	serverStats := make([]model.ServerStabilityStat, 0, len(servers))
@@ -1687,36 +1986,7 @@ func (s *Store) BuildStabilityReportWithOptions(ctx context.Context, probeNodeID
 	var totalRouteChanges int
 
 	for _, srv := range servers {
-		var st model.ServerStabilityStat
-		if useRaw {
-			st, err = s.computeServerStatRaw(ctx, srv, probeNodeID, fromUnix, toUnix)
-			if err != nil {
-				return nil, err
-			}
-			if st.SampleCount == 0 {
-				st, err = s.computeServerStatRollup(ctx, "probe_rollup_5m", srv, probeNodeID, fromUnix, toUnix)
-				if err != nil {
-					return nil, err
-				}
-			}
-		} else {
-			st, err = s.computeServerStatRollup(ctx, rollupTable, srv, probeNodeID, fromUnix, toUnix)
-			if err != nil {
-				return nil, err
-			}
-			if st.SampleCount == 0 && rollupTable == "probe_rollup_1h" {
-				st, err = s.computeServerStatRollup(ctx, "probe_rollup_5m", srv, probeNodeID, fromUnix, toUnix)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if st.SampleCount == 0 {
-				st, err = s.computeServerStatRaw(ctx, srv, probeNodeID, fromUnix, toUnix)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
+		st := batchStats[srv.ID]
 
 		if ts, ok := traceStats[srv.ID]; ok {
 			st.RouteCheckCount = ts.checkCount
@@ -1746,11 +2016,6 @@ func (s *Store) BuildStabilityReportWithOptions(ctx context.Context, probeNodeID
 		} else {
 			st.StabilityScore = 0
 			st.StabilityGrade = model.GradePoor
-		}
-
-		tl, tlErr := s.QueryTimeline(ctx, srv.ID, probeNodeID, fromUnix, toUnix, 48)
-		if tlErr == nil {
-			st.Timeline = tl
 		}
 		if includeHidden {
 			st.Hidden = srv.Hidden
@@ -1842,25 +2107,265 @@ func (s *Store) BuildStabilityReportWithOptions(ctx context.Context, probeNodeID
 	return report, nil
 }
 
-func (s *Store) computeServerStatRaw(
-	ctx context.Context,
-	srv model.ServerTarget,
-	probeNodeID string,
-	fromUnix, toUnix int64,
-) (model.ServerStabilityStat, error) {
-	st := model.ServerStabilityStat{
+type rawTimelineBucketAgg struct {
+	tsUnix        int64
+	latencies     []float64
+	sumMs         float64
+	maxMs         float64
+	sumJitter     float64
+	sumLoss       float64
+	sampleCount   int
+	okCount       int
+	onlineServers map[string]struct{}
+	totalServers  map[string]struct{}
+}
+
+func (b *rawTimelineBucketAgg) add(srvID string, effMs, effJitter, effLoss float64, reachable bool) {
+	b.sampleCount++
+	b.sumLoss += effLoss
+	b.totalServers[srvID] = struct{}{}
+	if reachable {
+		b.okCount++
+		b.onlineServers[srvID] = struct{}{}
+		if effMs > 0 {
+			b.latencies = append(b.latencies, effMs)
+			b.sumMs += effMs
+			if effMs > b.maxMs {
+				b.maxMs = effMs
+			}
+		}
+		b.sumJitter += effJitter
+	}
+}
+
+func finalizeRawTimelineBuckets(byBucket map[int64]*rawTimelineBucketAgg) []model.TimelinePoint {
+	if len(byBucket) == 0 {
+		return []model.TimelinePoint{}
+	}
+	keys := make([]int64, 0, len(byBucket))
+	for k := range byBucket {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]model.TimelinePoint, 0, len(keys))
+	for _, k := range keys {
+		agg := byBucket[k]
+		var avgMs, p95Ms, jitterMs, lossPct, uptimePct float64
+		if len(agg.latencies) > 0 {
+			avgMs = agg.sumMs / float64(len(agg.latencies))
+			p95Ms = percentileFloat64(agg.latencies, 0.95)
+		}
+		if agg.okCount > 0 {
+			jitterMs = agg.sumJitter / float64(agg.okCount)
+		}
+		if agg.sampleCount > 0 {
+			lossPct = agg.sumLoss / float64(agg.sampleCount)
+			uptimePct = (float64(agg.okCount) / float64(agg.sampleCount)) * 100.0
+		}
+		out = append(out, model.TimelinePoint{
+			TsUnix:      agg.tsUnix,
+			Timestamp:   unixToRFC3339(agg.tsUnix),
+			AvgMs:       round2(avgMs),
+			P95Ms:       round2(p95Ms),
+			MaxMs:       round2(agg.maxMs),
+			JitterMs:    round2(jitterMs),
+			LossPct:     round2(lossPct),
+			UptimePct:   round2(uptimePct),
+			OnlineCount: len(agg.onlineServers),
+			TotalCount:  len(agg.totalServers),
+			Reachable:   agg.okCount > 0,
+			SampleCount: agg.sampleCount,
+		})
+	}
+	return out
+}
+
+type rollupTimelineBucketAgg struct {
+	tsUnix        int64
+	sampleCount   int
+	okCount       int
+	weightedMs    float64
+	weightedJit   float64
+	weightedLoss  float64
+	p95Vals       []float64
+	maxMs         float64
+	onlineServers map[string]struct{}
+	totalServers  map[string]struct{}
+}
+
+func (b *rollupTimelineBucketAgg) add(srvID string, sCount, okCount int, avgMs, p95Ms, maxMs, avgJit, avgLoss float64) {
+	b.sampleCount += sCount
+	b.okCount += okCount
+	b.totalServers[srvID] = struct{}{}
+	if okCount > 0 {
+		b.onlineServers[srvID] = struct{}{}
+		b.weightedMs += avgMs * float64(okCount)
+		b.weightedJit += avgJit * float64(okCount)
+	}
+	if sCount > 0 {
+		b.weightedLoss += avgLoss * float64(sCount)
+	}
+	if p95Ms > 0 {
+		b.p95Vals = append(b.p95Vals, p95Ms)
+	}
+	if maxMs > b.maxMs {
+		b.maxMs = maxMs
+	}
+}
+
+func finalizeRollupTimelineBuckets(byBucket map[int64]*rollupTimelineBucketAgg) []model.TimelinePoint {
+	if len(byBucket) == 0 {
+		return []model.TimelinePoint{}
+	}
+	keys := make([]int64, 0, len(byBucket))
+	for k := range byBucket {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]model.TimelinePoint, 0, len(keys))
+	for _, k := range keys {
+		agg := byBucket[k]
+		var avgMs, p95Ms, jitterMs, lossPct, uptimePct float64
+		if agg.okCount > 0 {
+			avgMs = agg.weightedMs / float64(agg.okCount)
+			jitterMs = agg.weightedJit / float64(agg.okCount)
+		}
+		if agg.sampleCount > 0 {
+			lossPct = agg.weightedLoss / float64(agg.sampleCount)
+			uptimePct = (float64(agg.okCount) / float64(agg.sampleCount)) * 100.0
+		}
+		if len(agg.p95Vals) > 0 {
+			p95Ms = percentileFloat64(agg.p95Vals, 0.95)
+		}
+		out = append(out, model.TimelinePoint{
+			TsUnix:      agg.tsUnix,
+			Timestamp:   unixToRFC3339(agg.tsUnix),
+			AvgMs:       round2(avgMs),
+			P95Ms:       round2(p95Ms),
+			MaxMs:       round2(agg.maxMs),
+			JitterMs:    round2(jitterMs),
+			LossPct:     round2(lossPct),
+			UptimePct:   round2(uptimePct),
+			OnlineCount: len(agg.onlineServers),
+			TotalCount:  len(agg.totalServers),
+			Reachable:   agg.okCount > 0,
+			SampleCount: agg.sampleCount,
+		})
+	}
+	return out
+}
+
+func newEmptyServerStabilityStat(srv model.ServerTarget) model.ServerStabilityStat {
+	return model.ServerStabilityStat{
 		ServerID:   srv.ID,
 		ServerName: srv.Name,
 		GroupName:  srv.GroupName,
 		Host:       srv.Host,
 		TCPPort:    srv.TCPPort,
+		Timeline:   []model.TimelinePoint{},
+	}
+}
+
+func (s *Store) computeBatchStabilityReport(
+	ctx context.Context,
+	servers []model.ServerTarget,
+	probeNodeID string,
+	fromUnix, toUnix int64,
+	includeHidden bool,
+) (map[string]model.ServerStabilityStat, []model.TimelinePoint, error) {
+	results := make(map[string]model.ServerStabilityStat, len(servers))
+	serverByID := make(map[string]model.ServerTarget, len(servers))
+	for _, srv := range servers {
+		results[srv.ID] = newEmptyServerStabilityStat(srv)
+		serverByID[srv.ID] = srv
 	}
 
+	if !includeHidden && len(servers) == 0 {
+		return results, []model.TimelinePoint{}, nil
+	}
+
+	span := toUnix - fromUnix
+	var tierOrder []string
+	switch {
+	case span <= 48*3600:
+		tierOrder = []string{"raw", "probe_rollup_5m"}
+	case span <= 14*86400:
+		tierOrder = []string{"probe_rollup_5m", "raw"}
+	default:
+		tierOrder = []string{"probe_rollup_1h", "probe_rollup_5m", "raw"}
+	}
+
+	remaining := make(map[string]model.ServerTarget, len(servers))
+	for _, srv := range servers {
+		remaining[srv.ID] = srv
+	}
+	var globalTimeline []model.TimelinePoint
+
+	for idx, tier := range tierOrder {
+		needGlobal := len(globalTimeline) == 0
+		if len(remaining) == 0 && !needGlobal {
+			break
+		}
+
+		// Restrict SQL server_id filter on fallback passes or when hiding hidden servers.
+		var filterServerIDs []string
+		if !includeHidden || idx > 0 {
+			if len(remaining) == 0 && !includeHidden {
+				break
+			}
+			for id := range remaining {
+				filterServerIDs = append(filterServerIDs, id)
+			}
+			if len(filterServerIDs) == 0 && needGlobal && includeHidden {
+				// Global timeline still empty and all servers allowed: query without server_id restriction.
+			} else if len(filterServerIDs) == 0 {
+				break
+			}
+		}
+
+		var passStats map[string]model.ServerStabilityStat
+		var passGlobal []model.TimelinePoint
+		var err error
+		if tier == "raw" {
+			passStats, passGlobal, err = s.batchComputeStabilityRaw(ctx, remaining, filterServerIDs, probeNodeID, fromUnix, toUnix, needGlobal)
+		} else {
+			passStats, passGlobal, err = s.batchComputeStabilityRollup(ctx, tier, remaining, filterServerIDs, probeNodeID, fromUnix, toUnix, needGlobal)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if needGlobal && len(passGlobal) > 0 {
+			globalTimeline = passGlobal
+		}
+		for srvID, st := range passStats {
+			if st.SampleCount > 0 {
+				results[srvID] = st
+				delete(remaining, srvID)
+			}
+		}
+	}
+
+	if globalTimeline == nil {
+		globalTimeline = []model.TimelinePoint{}
+	}
+	return results, globalTimeline, nil
+}
+
+func (s *Store) batchComputeStabilityRaw(
+	ctx context.Context,
+	targets map[string]model.ServerTarget,
+	filterServerIDs []string,
+	probeNodeID string,
+	fromUnix, toUnix int64,
+	wantGlobal bool,
+) (map[string]model.ServerStabilityStat, []model.TimelinePoint, error) {
 	query := `
-SELECT probe_node_id, ts_unix, resolved_ip, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
+SELECT server_id, probe_node_id, ts_unix, resolved_ip, effective_ms, effective_jitter_ms, effective_loss_pct, reachable
 FROM probe_samples
-WHERE server_id = ? AND ts_unix >= ? AND ts_unix <= ?`
-	args := []any{srv.ID, fromUnix, toUnix}
+WHERE ts_unix >= ? AND ts_unix <= ?`
+	args := []any{fromUnix, toUnix}
+	query, args = appendServerIDFilter(query, args, filterServerIDs)
 	if probeNodeID != "" && probeNodeID != "all" {
 		query += ` AND probe_node_id = ?`
 		args = append(args, probeNodeID)
@@ -1869,96 +2374,165 @@ WHERE server_id = ? AND ts_unix >= ? AND ts_unix <= ?`
 
 	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
-		return st, fmt.Errorf("compute raw stability stat (%s): %w", srv.ID, err)
+		return nil, nil, fmt.Errorf("batch compute raw stability report: %w", err)
 	}
 	defer rows.Close()
 
-	var latencies []float64
-	var sumLat, sumJitter, sumLoss float64
-	prevReachableByProbe := make(map[string]bool)
-	seenProbe := make(map[string]bool)
+	srvBucketSec := computeBucketSizeSec(fromUnix, toUnix, 48, 15)
+	globBucketSec := computeBucketSizeSec(fromUnix, toUnix, 96, 15)
+
+	type srvAcc struct {
+		st                   model.ServerStabilityStat
+		latencies            []float64
+		sumLat               float64
+		sumJitter            float64
+		sumLoss              float64
+		prevReachableByProbe map[string]bool
+		seenProbe            map[string]bool
+		tlBuckets            map[int64]*rawTimelineBucketAgg
+	}
+	accs := make(map[string]*srvAcc, len(targets))
+	var globalBuckets map[int64]*rawTimelineBucketAgg
+	if wantGlobal {
+		globalBuckets = make(map[int64]*rawTimelineBucketAgg)
+	}
 
 	for rows.Next() {
-		var pNode, resolvedIP string
+		var srvID, pNode, resolvedIP string
 		var ts int64
 		var effMs, effJit, effLoss float64
 		var reachInt int
-		if err := rows.Scan(&pNode, &ts, &resolvedIP, &effMs, &effJit, &effLoss, &reachInt); err != nil {
-			return st, err
+		if err := rows.Scan(&srvID, &pNode, &ts, &resolvedIP, &effMs, &effJit, &effLoss, &reachInt); err != nil {
+			return nil, nil, err
 		}
 		reachable := reachInt != 0
-		st.SampleCount++
-		sumLoss += effLoss
-		if effLoss > st.LossMaxPct {
-			st.LossMaxPct = effLoss
+
+		if wantGlobal {
+			gb := (ts / globBucketSec) * globBucketSec
+			gAgg := globalBuckets[gb]
+			if gAgg == nil {
+				gAgg = &rawTimelineBucketAgg{
+					tsUnix:        gb,
+					onlineServers: make(map[string]struct{}),
+					totalServers:  make(map[string]struct{}),
+				}
+				globalBuckets[gb] = gAgg
+			}
+			gAgg.add(srvID, effMs, effJit, effLoss, reachable)
+		}
+
+		srv, wanted := targets[srvID]
+		if !wanted {
+			continue
+		}
+		acc := accs[srvID]
+		if acc == nil {
+			acc = &srvAcc{
+				st:                   newEmptyServerStabilityStat(srv),
+				prevReachableByProbe: make(map[string]bool),
+				seenProbe:            make(map[string]bool),
+				tlBuckets:            make(map[int64]*rawTimelineBucketAgg),
+			}
+			accs[srvID] = acc
+		}
+
+		acc.st.SampleCount++
+		acc.sumLoss += effLoss
+		if effLoss > acc.st.LossMaxPct {
+			acc.st.LossMaxPct = effLoss
 		}
 		if resolvedIP != "" {
-			st.ResolvedIP = resolvedIP
+			acc.st.ResolvedIP = resolvedIP
 		}
 		if reachable {
-			st.OkCount++
+			acc.st.OkCount++
 			if effMs > 0 {
-				latencies = append(latencies, effMs)
-				sumLat += effMs
+				acc.latencies = append(acc.latencies, effMs)
+				acc.sumLat += effMs
 			}
-			sumJitter += effJit
+			acc.sumJitter += effJit
 		} else {
-			st.FailCount++
-			if !seenProbe[pNode] || prevReachableByProbe[pNode] {
-				st.OutageCount++
+			acc.st.FailCount++
+			if !acc.seenProbe[pNode] || acc.prevReachableByProbe[pNode] {
+				acc.st.OutageCount++
 			}
 		}
-		seenProbe[pNode] = true
-		prevReachableByProbe[pNode] = reachable
-		st.LatestReachable = reachable
-		st.LatestLatencyMs = round2(effMs)
-		st.LatestTestedAt = unixToRFC3339(ts)
+		acc.seenProbe[pNode] = true
+		acc.prevReachableByProbe[pNode] = reachable
+		acc.st.LatestReachable = reachable
+		acc.st.LatestLatencyMs = round2(effMs)
+		acc.st.LatestTestedAt = unixToRFC3339(ts)
+
+		sb := (ts / srvBucketSec) * srvBucketSec
+		sAgg := acc.tlBuckets[sb]
+		if sAgg == nil {
+			sAgg = &rawTimelineBucketAgg{
+				tsUnix:        sb,
+				onlineServers: make(map[string]struct{}),
+				totalServers:  make(map[string]struct{}),
+			}
+			acc.tlBuckets[sb] = sAgg
+		}
+		sAgg.add(srvID, effMs, effJit, effLoss, reachable)
 	}
 	if err := rows.Err(); err != nil {
-		return st, err
+		return nil, nil, err
 	}
 
-	if st.SampleCount > 0 {
-		st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
-		st.LossAvgPct = round2(sumLoss / float64(st.SampleCount))
-		st.LossMaxPct = round2(st.LossMaxPct)
-	}
-	if st.OkCount > 0 {
-		st.JitterAvgMs = round2(sumJitter / float64(st.OkCount))
-	}
-	if len(latencies) > 0 {
-		sort.Float64s(latencies)
-		st.LatencyMinMs = round2(latencies[0])
-		st.LatencyAvgMs = round2(sumLat / float64(len(latencies)))
-		st.LatencyP50Ms = round2(percentileSorted(latencies, 0.50))
-		st.LatencyP95Ms = round2(percentileSorted(latencies, 0.95))
-		st.LatencyP99Ms = round2(percentileSorted(latencies, 0.99))
-		st.LatencyMaxMs = round2(latencies[len(latencies)-1])
+	out := make(map[string]model.ServerStabilityStat, len(accs))
+	for srvID, acc := range accs {
+		st := acc.st
+		if st.SampleCount > 0 {
+			st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
+			st.LossAvgPct = round2(acc.sumLoss / float64(st.SampleCount))
+			st.LossMaxPct = round2(st.LossMaxPct)
+		}
+		if st.OkCount > 0 {
+			st.JitterAvgMs = round2(acc.sumJitter / float64(st.OkCount))
+		}
+		if len(acc.latencies) > 0 {
+			sort.Float64s(acc.latencies)
+			st.LatencyMinMs = round2(acc.latencies[0])
+			st.LatencyAvgMs = round2(acc.sumLat / float64(len(acc.latencies)))
+			st.LatencyP50Ms = round2(percentileSorted(acc.latencies, 0.50))
+			st.LatencyP95Ms = round2(percentileSorted(acc.latencies, 0.95))
+			st.LatencyP99Ms = round2(percentileSorted(acc.latencies, 0.99))
+			st.LatencyMaxMs = round2(acc.latencies[len(acc.latencies)-1])
+		}
+		st.Timeline = finalizeRawTimelineBuckets(acc.tlBuckets)
+		out[srvID] = st
 	}
 
-	return st, nil
+	var globalTL []model.TimelinePoint
+	if wantGlobal {
+		globalTL = finalizeRawTimelineBuckets(globalBuckets)
+	}
+	return out, globalTL, nil
 }
 
-func (s *Store) computeServerStatRollup(
+func (s *Store) batchComputeStabilityRollup(
 	ctx context.Context,
 	tableName string,
-	srv model.ServerTarget,
+	targets map[string]model.ServerTarget,
+	filterServerIDs []string,
 	probeNodeID string,
 	fromUnix, toUnix int64,
-) (model.ServerStabilityStat, error) {
-	st := model.ServerStabilityStat{
-		ServerID:   srv.ID,
-		ServerName: srv.Name,
-		GroupName:  srv.GroupName,
-		Host:       srv.Host,
-		TCPPort:    srv.TCPPort,
+	wantGlobal bool,
+) (map[string]model.ServerStabilityStat, []model.TimelinePoint, error) {
+	if tableName != "probe_rollup_5m" && tableName != "probe_rollup_1h" {
+		return nil, nil, fmt.Errorf("invalid rollup table %q", tableName)
+	}
+	minStep := int64(300)
+	if tableName == "probe_rollup_1h" {
+		minStep = 3600
 	}
 
 	query := fmt.Sprintf(`
-SELECT probe_node_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
+SELECT server_id, probe_node_id, bucket_unix, sample_count, ok_count, avg_ms, p95_ms, max_ms, avg_jitter_ms, avg_loss_pct
 FROM %s
-WHERE server_id = ? AND bucket_unix >= ? AND bucket_unix <= ?`, tableName)
-	args := []any{srv.ID, fromUnix, toUnix}
+WHERE bucket_unix >= ? AND bucket_unix <= ?`, tableName)
+	args := []any{fromUnix, toUnix}
+	query, args = appendServerIDFilter(query, args, filterServerIDs)
 	if probeNodeID != "" && probeNodeID != "all" {
 		query += ` AND probe_node_id = ?`
 		args = append(args, probeNodeID)
@@ -1967,85 +2541,153 @@ WHERE server_id = ? AND bucket_unix >= ? AND bucket_unix <= ?`, tableName)
 
 	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
-		return st, fmt.Errorf("compute %s stability stat (%s): %w", tableName, srv.ID, err)
+		return nil, nil, fmt.Errorf("batch compute %s stability report: %w", tableName, err)
 	}
 	defer rows.Close()
 
-	var avgSamples, p95Samples []float64
-	var weightedMs, weightedJit, weightedLoss float64
-	minMs := math.MaxFloat64
-	prevOkByProbe := make(map[string]bool)
-	seenProbe := make(map[string]bool)
+	srvBucketSec := computeBucketSizeSec(fromUnix, toUnix, 48, minStep)
+	globBucketSec := computeBucketSizeSec(fromUnix, toUnix, 96, minStep)
+
+	type srvAcc struct {
+		st            model.ServerStabilityStat
+		avgSamples    []float64
+		p95Samples    []float64
+		weightedMs    float64
+		weightedJit   float64
+		weightedLoss  float64
+		minMs         float64
+		prevOkByProbe map[string]bool
+		seenProbe     map[string]bool
+		tlBuckets     map[int64]*rollupTimelineBucketAgg
+	}
+	accs := make(map[string]*srvAcc, len(targets))
+	var globalBuckets map[int64]*rollupTimelineBucketAgg
+	if wantGlobal {
+		globalBuckets = make(map[int64]*rollupTimelineBucketAgg)
+	}
 
 	for rows.Next() {
-		var pNode string
+		var srvID, pNode string
 		var bUnix int64
 		var sCount, okCount int
 		var avgMs, p95Ms, maxMs, avgJit, avgLoss float64
-		if err := rows.Scan(&pNode, &bUnix, &sCount, &okCount, &avgMs, &p95Ms, &maxMs, &avgJit, &avgLoss); err != nil {
-			return st, err
+		if err := rows.Scan(&srvID, &pNode, &bUnix, &sCount, &okCount, &avgMs, &p95Ms, &maxMs, &avgJit, &avgLoss); err != nil {
+			return nil, nil, err
 		}
-		st.SampleCount += sCount
-		st.OkCount += okCount
-		st.FailCount += sCount - okCount
-		weightedLoss += avgLoss * float64(sCount)
-		if avgLoss > st.LossMaxPct {
-			st.LossMaxPct = avgLoss
+
+		if wantGlobal {
+			gb := (bUnix / globBucketSec) * globBucketSec
+			gAgg := globalBuckets[gb]
+			if gAgg == nil {
+				gAgg = &rollupTimelineBucketAgg{
+					tsUnix:        gb,
+					onlineServers: make(map[string]struct{}),
+					totalServers:  make(map[string]struct{}),
+				}
+				globalBuckets[gb] = gAgg
+			}
+			gAgg.add(srvID, sCount, okCount, avgMs, p95Ms, maxMs, avgJit, avgLoss)
+		}
+
+		srv, wanted := targets[srvID]
+		if !wanted {
+			continue
+		}
+		acc := accs[srvID]
+		if acc == nil {
+			acc = &srvAcc{
+				st:            newEmptyServerStabilityStat(srv),
+				minMs:         math.MaxFloat64,
+				prevOkByProbe: make(map[string]bool),
+				seenProbe:     make(map[string]bool),
+				tlBuckets:     make(map[int64]*rollupTimelineBucketAgg),
+			}
+			accs[srvID] = acc
+		}
+
+		acc.st.SampleCount += sCount
+		acc.st.OkCount += okCount
+		acc.st.FailCount += sCount - okCount
+		acc.weightedLoss += avgLoss * float64(sCount)
+		if avgLoss > acc.st.LossMaxPct {
+			acc.st.LossMaxPct = avgLoss
 		}
 		if okCount > 0 {
-			weightedMs += avgMs * float64(okCount)
-			weightedJit += avgJit * float64(okCount)
+			acc.weightedMs += avgMs * float64(okCount)
+			acc.weightedJit += avgJit * float64(okCount)
 			if avgMs > 0 {
-				avgSamples = append(avgSamples, avgMs)
-				if avgMs < minMs {
-					minMs = avgMs
+				acc.avgSamples = append(acc.avgSamples, avgMs)
+				if avgMs < acc.minMs {
+					acc.minMs = avgMs
 				}
 			}
 			if p95Ms > 0 {
-				p95Samples = append(p95Samples, p95Ms)
+				acc.p95Samples = append(acc.p95Samples, p95Ms)
 			}
-			if maxMs > st.LatencyMaxMs {
-				st.LatencyMaxMs = maxMs
+			if maxMs > acc.st.LatencyMaxMs {
+				acc.st.LatencyMaxMs = maxMs
 			}
 		} else {
-			if !seenProbe[pNode] || prevOkByProbe[pNode] {
-				st.OutageCount++
+			if !acc.seenProbe[pNode] || acc.prevOkByProbe[pNode] {
+				acc.st.OutageCount++
 			}
 		}
-		seenProbe[pNode] = true
-		prevOkByProbe[pNode] = okCount > 0
-		st.LatestReachable = okCount > 0
-		st.LatestLatencyMs = round2(avgMs)
-		st.LatestTestedAt = unixToRFC3339(bUnix)
+		acc.seenProbe[pNode] = true
+		acc.prevOkByProbe[pNode] = okCount > 0
+		acc.st.LatestReachable = okCount > 0
+		acc.st.LatestLatencyMs = round2(avgMs)
+		acc.st.LatestTestedAt = unixToRFC3339(bUnix)
+
+		sb := (bUnix / srvBucketSec) * srvBucketSec
+		sAgg := acc.tlBuckets[sb]
+		if sAgg == nil {
+			sAgg = &rollupTimelineBucketAgg{
+				tsUnix:        sb,
+				onlineServers: make(map[string]struct{}),
+				totalServers:  make(map[string]struct{}),
+			}
+			acc.tlBuckets[sb] = sAgg
+		}
+		sAgg.add(srvID, sCount, okCount, avgMs, p95Ms, maxMs, avgJit, avgLoss)
 	}
 	if err := rows.Err(); err != nil {
-		return st, err
+		return nil, nil, err
 	}
 
-	if st.SampleCount > 0 {
-		st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
-		st.LossAvgPct = round2(weightedLoss / float64(st.SampleCount))
-		st.LossMaxPct = round2(st.LossMaxPct)
-	}
-	if st.OkCount > 0 {
-		st.LatencyAvgMs = round2(weightedMs / float64(st.OkCount))
-		st.JitterAvgMs = round2(weightedJit / float64(st.OkCount))
-	}
-	if len(avgSamples) > 0 {
-		sort.Float64s(avgSamples)
-		if minMs < math.MaxFloat64 {
-			st.LatencyMinMs = round2(minMs)
+	out := make(map[string]model.ServerStabilityStat, len(accs))
+	for srvID, acc := range accs {
+		st := acc.st
+		if st.SampleCount > 0 {
+			st.UptimePct = round2((float64(st.OkCount) / float64(st.SampleCount)) * 100.0)
+			st.LossAvgPct = round2(acc.weightedLoss / float64(st.SampleCount))
+			st.LossMaxPct = round2(st.LossMaxPct)
 		}
-		st.LatencyP50Ms = round2(percentileSorted(avgSamples, 0.50))
+		if st.OkCount > 0 {
+			st.LatencyAvgMs = round2(acc.weightedMs / float64(st.OkCount))
+			st.JitterAvgMs = round2(acc.weightedJit / float64(st.OkCount))
+		}
+		if len(acc.avgSamples) > 0 {
+			sort.Float64s(acc.avgSamples)
+			if acc.minMs < math.MaxFloat64 {
+				st.LatencyMinMs = round2(acc.minMs)
+			}
+			st.LatencyP50Ms = round2(percentileSorted(acc.avgSamples, 0.50))
+		}
+		if len(acc.p95Samples) > 0 {
+			sort.Float64s(acc.p95Samples)
+			st.LatencyP95Ms = round2(percentileSorted(acc.p95Samples, 0.95))
+			st.LatencyP99Ms = round2(percentileSorted(acc.p95Samples, 0.99))
+		}
+		st.LatencyMaxMs = round2(st.LatencyMaxMs)
+		st.Timeline = finalizeRollupTimelineBuckets(acc.tlBuckets)
+		out[srvID] = st
 	}
-	if len(p95Samples) > 0 {
-		sort.Float64s(p95Samples)
-		st.LatencyP95Ms = round2(percentileSorted(p95Samples, 0.95))
-		st.LatencyP99Ms = round2(percentileSorted(p95Samples, 0.99))
-	}
-	st.LatencyMaxMs = round2(st.LatencyMaxMs)
 
-	return st, nil
+	var globalTL []model.TimelinePoint
+	if wantGlobal {
+		globalTL = finalizeRollupTimelineBuckets(globalBuckets)
+	}
+	return out, globalTL, nil
 }
 
 type samplePairKey struct {
@@ -2054,18 +2696,28 @@ type samplePairKey struct {
 }
 
 func (s *Store) loadLatestSamplesMap(ctx context.Context) (map[samplePairKey]model.ProbeSample, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
-SELECT p.id, p.server_id, p.probe_node_id, p.ts_unix, p.resolved_ip, p.dns_ms,
-       p.tcp_min_ms, p.tcp_avg_ms, p.tcp_max_ms, p.tcp_jitter_ms, p.tcp_fail_pct,
-       p.icmp_min_ms, p.icmp_avg_ms, p.icmp_max_ms, p.icmp_jitter_ms, p.icmp_loss_pct,
-       p.http_status, p.http_ms, p.effective_ms, p.effective_jitter_ms, p.effective_loss_pct,
-       p.reachable, p.error_msg
-FROM probe_samples p
-INNER JOIN (
-	SELECT server_id, probe_node_id, MAX(id) AS max_id
-	FROM probe_samples
-	GROUP BY server_id, probe_node_id
-) latest ON p.id = latest.max_id`)
+	return s.loadLatestSamplesFiltered(ctx, "")
+}
+
+func (s *Store) loadLatestSamplesForServer(ctx context.Context, serverID string) (map[samplePairKey]model.ProbeSample, error) {
+	return s.loadLatestSamplesFiltered(ctx, serverID)
+}
+
+func (s *Store) loadLatestSamplesFiltered(ctx context.Context, serverID string) (map[samplePairKey]model.ProbeSample, error) {
+	query := `
+SELECT sample_id, server_id, probe_node_id, ts_unix, resolved_ip, dns_ms,
+       tcp_min_ms, tcp_avg_ms, tcp_max_ms, tcp_jitter_ms, tcp_fail_pct,
+       icmp_min_ms, icmp_avg_ms, icmp_max_ms, icmp_jitter_ms, icmp_loss_pct,
+       http_status, http_ms, effective_ms, effective_jitter_ms, effective_loss_pct,
+       reachable, error_msg
+FROM latest_probe_samples`
+	var args []any
+	if serverID != "" {
+		query += ` WHERE server_id = ?`
+		args = append(args, serverID)
+	}
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("load latest samples: %w", err)
 	}
@@ -2092,17 +2744,27 @@ INNER JOIN (
 }
 
 func (s *Store) loadLatestTracesMap(ctx context.Context) (map[samplePairKey]model.TracerouteSnapshot, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
-SELECT t.id, t.server_id, t.probe_node_id, t.ts_unix, t.resolved_ip,
-       t.entry_country, t.entry_country_name, t.entry_city, t.entry_asn, t.entry_org,
-       t.hop_count, t.hops_json, t.country_path_json, t.carrier_tags_json,
-       t.primary_carrier, t.is_detour, t.detour_reason, t.path_signature
-FROM traceroute_snapshots t
-INNER JOIN (
-	SELECT server_id, probe_node_id, MAX(id) AS max_id
-	FROM traceroute_snapshots
-	GROUP BY server_id, probe_node_id
-) latest ON t.id = latest.max_id`)
+	return s.loadLatestTracesFiltered(ctx, "")
+}
+
+func (s *Store) loadLatestTracesForServer(ctx context.Context, serverID string) (map[samplePairKey]model.TracerouteSnapshot, error) {
+	return s.loadLatestTracesFiltered(ctx, serverID)
+}
+
+func (s *Store) loadLatestTracesFiltered(ctx context.Context, serverID string) (map[samplePairKey]model.TracerouteSnapshot, error) {
+	query := `
+SELECT trace_id, server_id, probe_node_id, ts_unix, resolved_ip,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+       hop_count, hops_json, country_path_json, carrier_tags_json,
+       primary_carrier, is_detour, detour_reason, path_signature
+FROM latest_traceroutes`
+	var args []any
+	if serverID != "" {
+		query += ` WHERE server_id = ?`
+		args = append(args, serverID)
+	}
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("load latest traces: %w", err)
 	}
@@ -2119,87 +2781,186 @@ INNER JOIN (
 	return res, rows.Err()
 }
 
+// load24hUptimeMap computes 24h uptime by combining cached 5m-rollup totals with ONLY the small unrolled
+// probe_samples tail (id > last_rolled_sample_id), giving real-time accuracy with near-zero raw scans.
 func (s *Store) load24hUptimeMap(ctx context.Context, probeNodeID string, fromUnix int64) (map[string]float64, error) {
-	query := `
+	normProbe := strings.TrimSpace(probeNodeID)
+	if normProbe == "" {
+		normProbe = "all"
+	}
+
+	lastRolledID, err := s.getMaintenanceInt(ctx, maintKeyLastRolledSampleID)
+	if err != nil {
+		return nil, err
+	}
+
+	combined := make(map[string]uptimeCounts)
+	if lastRolledID > 0 {
+		bucketFloor := (fromUnix / 300) * 300
+		rollupTotals, hit := s.cache.getRollup24h(normProbe, bucketFloor)
+		if !hit {
+			q := `
+SELECT server_id, SUM(sample_count) AS total, SUM(ok_count) AS ok
+FROM probe_rollup_5m
+WHERE bucket_unix >= ?`
+			args := []any{bucketFloor}
+			if normProbe != "all" {
+				q += ` AND probe_node_id = ?`
+				args = append(args, normProbe)
+			}
+			q += ` GROUP BY server_id`
+
+			rows, qErr := s.readDB.QueryContext(ctx, q, args...)
+			if qErr != nil {
+				return nil, qErr
+			}
+			rollupTotals = make(map[string]uptimeCounts)
+			for rows.Next() {
+				var srvID string
+				var total, ok int
+				if sErr := rows.Scan(&srvID, &total, &ok); sErr != nil {
+					rows.Close()
+					return nil, sErr
+				}
+				rollupTotals[srvID] = uptimeCounts{total: total, ok: ok}
+			}
+			if rErr := rows.Err(); rErr != nil {
+				rows.Close()
+				return nil, rErr
+			}
+			rows.Close()
+			s.cache.setRollup24h(normProbe, bucketFloor, rollupTotals)
+		}
+		for srvID, c := range rollupTotals {
+			combined[srvID] = c
+		}
+	}
+
+	// Merge ONLY unrolled tail rows (id > lastRolledID) via primary key range scan.
+	tailQuery := `
 SELECT server_id, COUNT(1) AS total, SUM(CASE WHEN reachable != 0 THEN 1 ELSE 0 END) AS ok
 FROM probe_samples
-WHERE ts_unix >= ?`
-	args := []any{fromUnix}
-	if probeNodeID != "" && probeNodeID != "all" {
-		query += ` AND probe_node_id = ?`
-		args = append(args, probeNodeID)
+WHERE id > ? AND ts_unix >= ?`
+	tailArgs := []any{lastRolledID, fromUnix}
+	if normProbe != "all" {
+		tailQuery += ` AND probe_node_id = ?`
+		tailArgs = append(tailArgs, normProbe)
 	}
-	query += ` GROUP BY server_id`
+	tailQuery += ` GROUP BY server_id`
 
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, tailQuery, tailArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	out := make(map[string]float64)
 	for rows.Next() {
 		var srvID string
 		var total, ok int
 		if err := rows.Scan(&srvID, &total, &ok); err != nil {
 			return nil, err
 		}
-		if total > 0 {
-			out[srvID] = round2((float64(ok) / float64(total)) * 100.0)
-		}
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) loadRecentSparklines(ctx context.Context, probeNodeID string, maxPerServer int) (map[string][]float64, error) {
-	if maxPerServer <= 0 {
-		maxPerServer = 24
-	}
-	fromUnix := time.Now().UTC().Add(-6 * time.Hour).Unix()
-	query := `
-SELECT server_id, ts_unix, effective_ms, reachable
-FROM probe_samples
-WHERE ts_unix >= ?`
-	args := []any{fromUnix}
-	if probeNodeID != "" && probeNodeID != "all" {
-		query += ` AND probe_node_id = ?`
-		args = append(args, probeNodeID)
-	}
-	query += ` ORDER BY ts_unix ASC, id ASC`
-
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	raw := make(map[string][]float64)
-	for rows.Next() {
-		var srvID string
-		var ts int64
-		var effMs float64
-		var reach int
-		if err := rows.Scan(&srvID, &ts, &effMs, &reach); err != nil {
-			return nil, err
-		}
-		if reach == 0 {
-			raw[srvID] = append(raw[srvID], 0)
-		} else {
-			raw[srvID] = append(raw[srvID], round2(effMs))
-		}
+		cur := combined[srvID]
+		cur.total += total
+		cur.ok += ok
+		combined[srvID] = cur
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	out := make(map[string][]float64, len(raw))
-	for srvID, vals := range raw {
-		if len(vals) > maxPerServer {
-			vals = vals[len(vals)-maxPerServer:]
+	out := make(map[string]float64, len(combined))
+	for srvID, c := range combined {
+		if c.total > 0 {
+			out[srvID] = round2((float64(c.ok) / float64(c.total)) * 100.0)
 		}
-		out[srvID] = vals
 	}
 	return out, nil
+}
+
+func (s *Store) ensureSparklinesWarm(ctx context.Context) error {
+	if s.cache.isSparklinesLoaded() {
+		return nil
+	}
+
+	// Enumerate active (server_id, probe_node_id) pairs from the tiny materialized latest_probe_samples table.
+	pairRows, err := s.readDB.QueryContext(ctx, `SELECT server_id, probe_node_id FROM latest_probe_samples`)
+	if err != nil {
+		return fmt.Errorf("list pairs for sparkline warmup: %w", err)
+	}
+	var pairs []samplePairKey
+	for pairRows.Next() {
+		var pk samplePairKey
+		if sErr := pairRows.Scan(&pk.serverID, &pk.probeNodeID); sErr != nil {
+			pairRows.Close()
+			return sErr
+		}
+		pairs = append(pairs, pk)
+	}
+	if rErr := pairRows.Err(); rErr != nil {
+		pairRows.Close()
+		return rErr
+	}
+	pairRows.Close()
+
+	cutoff := time.Now().UTC().Unix() - sparklineWindowSecs
+	warm := make(map[samplePairKey][]sparkPoint, len(pairs))
+	for _, pk := range pairs {
+		rows, qErr := s.readDB.QueryContext(ctx, `
+SELECT ts_unix, effective_ms, reachable
+FROM probe_samples
+WHERE server_id = ? AND probe_node_id = ? AND ts_unix >= ?
+ORDER BY ts_unix DESC, id DESC
+LIMIT ?`, pk.serverID, pk.probeNodeID, cutoff, sparklineMaxPoints)
+		if qErr != nil {
+			return fmt.Errorf("warmup sparklines (%s/%s): %w", pk.serverID, pk.probeNodeID, qErr)
+		}
+		pts := make([]sparkPoint, 0, sparklineMaxPoints)
+		for rows.Next() {
+			var ts int64
+			var effMs float64
+			var reach int
+			if sErr := rows.Scan(&ts, &effMs, &reach); sErr != nil {
+				rows.Close()
+				return sErr
+			}
+			val := 0.0
+			if reach != 0 {
+				val = round2(effMs)
+			}
+			pts = append(pts, sparkPoint{tsUnix: ts, val: val})
+		}
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return rErr
+		}
+		rows.Close()
+		// Reverse DESC -> ASC chronological order.
+		for i, j := 0, len(pts)-1; i < j; i, j = i+1, j-1 {
+			pts[i], pts[j] = pts[j], pts[i]
+		}
+		if len(pts) > 0 {
+			warm[pk] = pts
+		}
+	}
+
+	s.cache.setSparklinesBulk(warm)
+	return nil
+}
+
+func (s *Store) loadRecentSparklines(ctx context.Context, probeNodeID string, maxPerServer int) (map[string][]float64, error) {
+	if err := s.ensureSparklinesWarm(ctx); err != nil {
+		return nil, err
+	}
+	return s.cache.readSparklines(probeNodeID, "", maxPerServer), nil
+}
+
+func (s *Store) loadRecentSparklineForServer(ctx context.Context, serverID, probeNodeID string, maxPerServer int) ([]float64, error) {
+	if err := s.ensureSparklinesWarm(ctx); err != nil {
+		return nil, err
+	}
+	m := s.cache.readSparklines(probeNodeID, serverID, maxPerServer)
+	return m[serverID], nil
 }
 
 type traceWindowAgg struct {
@@ -2209,11 +2970,44 @@ type traceWindowAgg struct {
 	latest      *model.TracerouteSnapshot
 }
 
+type rawTraceSummary struct {
+	snap        model.TracerouteSnapshot
+	countryJSON string
+	carrierJSON string
+}
+
+func scanTracerouteSummaryNoHops(sc rowScanner) (rawTraceSummary, error) {
+	var out rawTraceSummary
+	var isDetour int
+	if err := sc.Scan(
+		&out.snap.ID, &out.snap.ServerID, &out.snap.ProbeNodeID, &out.snap.TsUnix, &out.snap.ResolvedIP,
+		&out.snap.EntryCountry, &out.snap.EntryCountryName, &out.snap.EntryCity, &out.snap.EntryASN, &out.snap.EntryOrg,
+		&out.snap.HopCount, &out.countryJSON, &out.carrierJSON,
+		&out.snap.PrimaryCarrier, &isDetour, &out.snap.DetourReason, &out.snap.PathSignature,
+	); err != nil {
+		return rawTraceSummary{}, err
+	}
+	out.snap.IsDetour = intToBool(isDetour)
+	return out, nil
+}
+
+func (r rawTraceSummary) finalize() model.TracerouteSnapshot {
+	tr := r.snap
+	tr.Timestamp = unixToRFC3339(tr.TsUnix)
+	if r.countryJSON != "" {
+		_ = json.Unmarshal([]byte(r.countryJSON), &tr.CountryPath)
+	}
+	if r.carrierJSON != "" {
+		_ = json.Unmarshal([]byte(r.carrierJSON), &tr.CarrierTags)
+	}
+	return tr
+}
+
 func (s *Store) loadTraceWindowStats(ctx context.Context, probeNodeID string, fromUnix, toUnix int64) (map[string]traceWindowAgg, error) {
 	query := `
 SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
        entry_country, entry_country_name, entry_city, entry_asn, entry_org,
-       hop_count, hops_json, country_path_json, carrier_tags_json,
+       hop_count, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
 FROM traceroute_snapshots
 WHERE ts_unix >= ? AND ts_unix <= ?`
@@ -2231,12 +3025,14 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 	defer rows.Close()
 
 	res := make(map[string]traceWindowAgg)
+	latestRaw := make(map[string]rawTraceSummary)
 	lastSig := make(map[samplePairKey]string)
 	for rows.Next() {
-		snap, scanErr := scanTracerouteSnapshotWithCity(rows)
+		item, scanErr := scanTracerouteSummaryNoHops(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
+		snap := item.snap
 		agg := res[snap.ServerID]
 		agg.checkCount++
 		if snap.IsDetour {
@@ -2249,11 +3045,19 @@ WHERE ts_unix >= ? AND ts_unix <= ?`
 			}
 			lastSig[pk] = snap.PathSignature
 		}
-		cp := snap
-		agg.latest = &cp
 		res[snap.ServerID] = agg
+		latestRaw[snap.ServerID] = item
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for srvID, raw := range latestRaw {
+		agg := res[srvID]
+		fin := raw.finalize()
+		agg.latest = &fin
+		res[srvID] = agg
+	}
+	return res, nil
 }
 
 func resolveAssignedProbes(srv model.ServerTarget, probers []model.MonitorNode) []model.MonitorNode {

@@ -14,14 +14,14 @@ import (
 
 // ListAlertRules returns configured alert rules.
 func (s *Store) ListAlertRules(ctx context.Context, onlyEnabled bool) ([]model.AlertRule, error) {
+	if cached, ok := s.cache.getAlertRules(onlyEnabled); ok {
+		return cached, nil
+	}
 	query := `
 SELECT id, name, rule_type, scope_json, threshold, consecutive, cooldown_sec,
        channel_ids_json, notify_recovery, enabled, created_at, updated_at
-FROM alert_rules`
-	if onlyEnabled {
-		query += ` WHERE enabled = 1`
-	}
-	query += ` ORDER BY created_at ASC`
+FROM alert_rules
+ORDER BY created_at ASC`
 
 	rows, err := s.readDB.QueryContext(ctx, query)
 	if err != nil {
@@ -29,15 +29,29 @@ FROM alert_rules`
 	}
 	defer rows.Close()
 
-	out := make([]model.AlertRule, 0)
+	all := make([]model.AlertRule, 0)
 	for rows.Next() {
 		r, err := scanAlertRule(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		all = append(all, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.cache.setAlertRules(all)
+
+	if !onlyEnabled {
+		return all, nil
+	}
+	out := make([]model.AlertRule, 0, len(all))
+	for _, r := range all {
+		if r.Enabled {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 // GetAlertRule fetches a single alert rule by ID.
@@ -88,6 +102,7 @@ INSERT INTO alert_rules (
 	if err != nil {
 		return model.AlertRule{}, fmt.Errorf("insert alert rule: %w", err)
 	}
+	s.cache.invalidateAlertRules()
 	return rule, nil
 }
 
@@ -126,6 +141,7 @@ WHERE id = ?`,
 	if err != nil {
 		return model.AlertRule{}, fmt.Errorf("update alert rule %s: %w", rule.ID, err)
 	}
+	s.cache.invalidateAlertRules()
 	return rule, nil
 }
 
@@ -142,18 +158,19 @@ func (s *Store) DeleteAlertRule(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.cache.invalidateAlertRules()
 	return nil
 }
 
 // ListAlertChannels returns configured outbound alert notification channels.
 func (s *Store) ListAlertChannels(ctx context.Context, onlyEnabled bool) ([]model.AlertChannel, error) {
+	if cached, ok := s.cache.getAlertChannels(onlyEnabled); ok {
+		return cached, nil
+	}
 	query := `
 SELECT id, name, channel_type, config_json, enabled, created_at, updated_at
-FROM alert_channels`
-	if onlyEnabled {
-		query += ` WHERE enabled = 1`
-	}
-	query += ` ORDER BY created_at ASC`
+FROM alert_channels
+ORDER BY created_at ASC`
 
 	rows, err := s.readDB.QueryContext(ctx, query)
 	if err != nil {
@@ -161,15 +178,29 @@ FROM alert_channels`
 	}
 	defer rows.Close()
 
-	out := make([]model.AlertChannel, 0)
+	all := make([]model.AlertChannel, 0)
 	for rows.Next() {
 		ch, err := scanAlertChannel(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ch)
+		all = append(all, ch)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.cache.setAlertChannels(all)
+
+	if !onlyEnabled {
+		return all, nil
+	}
+	out := make([]model.AlertChannel, 0, len(all))
+	for _, ch := range all {
+		if ch.Enabled {
+			out = append(out, ch)
+		}
+	}
+	return out, nil
 }
 
 // GetAlertChannel fetches one alert channel by ID.
@@ -217,6 +248,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	if err != nil {
 		return model.AlertChannel{}, fmt.Errorf("insert alert channel: %w", err)
 	}
+	s.cache.invalidateAlertChannels()
 	return ch, nil
 }
 
@@ -254,6 +286,7 @@ WHERE id = ?`,
 	if err != nil {
 		return model.AlertChannel{}, fmt.Errorf("update alert channel %s: %w", ch.ID, err)
 	}
+	s.cache.invalidateAlertChannels()
 	return ch, nil
 }
 
@@ -270,6 +303,7 @@ func (s *Store) DeleteAlertChannel(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.cache.invalidateAlertChannels()
 	return nil
 }
 

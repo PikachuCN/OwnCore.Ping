@@ -1098,8 +1098,8 @@ func (s *Store) applyTracesToWindowAccums(
 	}
 	query := fmt.Sprintf(`
 SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
-       entry_country, entry_country_name, entry_asn, entry_org,
-       hop_count, hops_json, country_path_json, carrier_tags_json,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+       hop_count, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
 FROM traceroute_snapshots
 WHERE ts_unix >= ? AND ts_unix %s ?`, op)
@@ -1120,13 +1120,14 @@ WHERE ts_unix >= ? AND ts_unix %s ?`, op)
 	}
 	defer rows.Close()
 
-	latestByServer := make(map[string]*model.TracerouteSnapshot)
+	latestRaw := make(map[string]rawTraceSummary)
 	lastSig := make(map[samplePairKey]string)
 	for rows.Next() {
-		snap, scanErr := scanTracerouteSnapshot(rows)
+		item, scanErr := scanTracerouteSummaryNoHops(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
+		snap := item.snap
 		if _, ok := allowed[snap.ServerID]; !ok {
 			continue
 		}
@@ -1134,8 +1135,7 @@ WHERE ts_unix >= ? AND ts_unix %s ?`, op)
 		if !matchesDayType(lt, dayType) {
 			continue
 		}
-		cp := snap
-		latestByServer[snap.ServerID] = &cp
+		latestRaw[snap.ServerID] = item
 
 		changed := false
 		pk := samplePairKey{serverID: snap.ServerID, probeNodeID: snap.ProbeNodeID}
@@ -1165,7 +1165,15 @@ WHERE ts_unix >= ? AND ts_unix %s ?`, op)
 			}
 		}
 	}
-	return latestByServer, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	latestByServer := make(map[string]*model.TracerouteSnapshot, len(latestRaw))
+	for srvID, raw := range latestRaw {
+		fin := raw.finalize()
+		latestByServer[srvID] = &fin
+	}
+	return latestByServer, nil
 }
 
 func computeBucketDelta(refLabel string, cur, ref finalizedStat) model.MetricDelta {
@@ -1507,8 +1515,8 @@ func (s *Store) computeIntervalWindowStats(
 func (s *Store) loadTraceWindowStatsHalfOpen(ctx context.Context, probeNodeID string, fromUnix, toUnix int64) (map[string]traceWindowAgg, error) {
 	query := `
 SELECT id, server_id, probe_node_id, ts_unix, resolved_ip,
-       entry_country, entry_country_name, entry_asn, entry_org,
-       hop_count, hops_json, country_path_json, carrier_tags_json,
+       entry_country, entry_country_name, entry_city, entry_asn, entry_org,
+       hop_count, country_path_json, carrier_tags_json,
        primary_carrier, is_detour, detour_reason, path_signature
 FROM traceroute_snapshots
 WHERE ts_unix >= ? AND ts_unix < ?`
@@ -1526,12 +1534,14 @@ WHERE ts_unix >= ? AND ts_unix < ?`
 	defer rows.Close()
 
 	res := make(map[string]traceWindowAgg)
+	latestRaw := make(map[string]rawTraceSummary)
 	lastSig := make(map[samplePairKey]string)
 	for rows.Next() {
-		snap, scanErr := scanTracerouteSnapshot(rows)
+		item, scanErr := scanTracerouteSummaryNoHops(rows)
 		if scanErr != nil {
 			return nil, scanErr
 		}
+		snap := item.snap
 		agg := res[snap.ServerID]
 		agg.checkCount++
 		if snap.IsDetour {
@@ -1544,11 +1554,19 @@ WHERE ts_unix >= ? AND ts_unix < ?`
 			}
 			lastSig[pk] = snap.PathSignature
 		}
-		cp := snap
-		agg.latest = &cp
 		res[snap.ServerID] = agg
+		latestRaw[snap.ServerID] = item
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for srvID, raw := range latestRaw {
+		agg := res[srvID]
+		fin := raw.finalize()
+		agg.latest = &fin
+		res[srvID] = agg
+	}
+	return res, nil
 }
 
 type refMetricSummary struct {

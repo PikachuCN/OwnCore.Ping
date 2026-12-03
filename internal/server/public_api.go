@@ -155,15 +155,20 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "读取系统配置失败")
 		return
 	}
-	probes, err := s.store.ListNodes(ctx, "probers")
+	allNodes, err := s.store.ListNodes(ctx, "all")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取探针列表失败")
+		writeError(w, http.StatusInternalServerError, "读取节点列表失败")
 		return
 	}
-	agents, err := s.store.ListNodes(ctx, "agents")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取主机列表失败")
-		return
+	probes := make([]model.MonitorNode, 0, len(allNodes))
+	agents := make([]model.MonitorNode, 0, len(allNodes))
+	for _, n := range allNodes {
+		if n.CanRunProbes() {
+			probes = append(probes, n)
+		}
+		if n.CanReportHostMetrics() {
+			agents = append(agents, n)
+		}
 	}
 	if !authed {
 		_, hiddenAgentIDs, scopeErr := s.store.ListHiddenAccessScope(ctx)

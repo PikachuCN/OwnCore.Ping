@@ -232,6 +232,7 @@ func (s *Store) DeleteNode(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.cache.dropNode(id)
 	return nil
 }
 
@@ -416,6 +417,9 @@ WHERE id = ?`,
 
 	if err := tx.Commit(); err != nil {
 		return false, err
+	}
+	if nodeID == model.DefaultCenterNodeID {
+		s.cache.invalidateSettings()
 	}
 	return true, nil
 }

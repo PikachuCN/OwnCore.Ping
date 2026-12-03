@@ -13,16 +13,16 @@ import (
 
 // ListServers returns configured server targets sorted by sort_order then created_at.
 func (s *Store) ListServers(ctx context.Context, onlyEnabled bool) ([]model.ServerTarget, error) {
+	if cached, ok := s.cache.getServers(onlyEnabled); ok {
+		return cached, nil
+	}
 	query := `
 SELECT id, name, group_name, host, tcp_port, http_url,
        enable_tcp, enable_icmp, enable_trace, enable_http,
        probe_node_ids_json, bound_agent_id, enabled, hidden, sort_order, tags_json,
        created_at, updated_at
-FROM servers`
-	if onlyEnabled {
-		query += ` WHERE enabled = 1`
-	}
-	query += ` ORDER BY sort_order ASC, created_at ASC`
+FROM servers
+ORDER BY sort_order ASC, created_at ASC`
 
 	rows, err := s.readDB.QueryContext(ctx, query)
 	if err != nil {
@@ -30,15 +30,42 @@ FROM servers`
 	}
 	defer rows.Close()
 
-	out := make([]model.ServerTarget, 0)
+	all := make([]model.ServerTarget, 0)
 	for rows.Next() {
 		srv, err := scanServerTarget(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, srv)
+		all = append(all, srv)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.cache.setServers(all)
+
+	if !onlyEnabled {
+		return all, nil
+	}
+	out := make([]model.ServerTarget, 0, len(all))
+	for _, srv := range all {
+		if srv.Enabled {
+			out = append(out, srv)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) getValidServerIDSet(ctx context.Context) (map[string]struct{}, error) {
+	if valid, ok := s.cache.getValidServerIDs(); ok {
+		return valid, nil
+	}
+	if _, err := s.ListServers(ctx, false); err != nil {
+		return nil, err
+	}
+	if valid, ok := s.cache.getValidServerIDs(); ok {
+		return valid, nil
+	}
+	return map[string]struct{}{}, nil
 }
 
 // ListHiddenAccessScope returns:
@@ -137,6 +164,7 @@ func (s *Store) CreateServer(ctx context.Context, srv model.ServerTarget) (model
 	if err := insertServerTx(ctx, s.writeDB, srv); err != nil {
 		return model.ServerTarget{}, err
 	}
+	s.cache.invalidateServers()
 	return srv, nil
 }
 
@@ -179,6 +207,7 @@ func (s *Store) CreateServersBatch(ctx context.Context, servers []model.ServerTa
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.cache.invalidateServers()
 	return created, nil
 }
 
@@ -226,6 +255,7 @@ WHERE id = ?`,
 	if err != nil {
 		return model.ServerTarget{}, fmt.Errorf("update server %s: %w", srv.ID, err)
 	}
+	s.cache.invalidateServers()
 	return srv, nil
 }
 
@@ -242,6 +272,7 @@ func (s *Store) DeleteServer(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
+	s.cache.dropServer(id)
 	return nil
 }
 

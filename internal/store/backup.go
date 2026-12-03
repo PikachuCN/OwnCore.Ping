@@ -814,6 +814,8 @@ func (s *Store) RestoreFromReader(ctx context.Context, r io.Reader, opts Restore
 	_ = conn.Close()
 	conn = nil
 
+	s.cache.invalidateAll()
+
 	// Re-verify platform invariants (session secret, default settings, center node, report windows).
 	newSecret, err := s.ensureSessionSecret(ctx)
 	if err != nil {
