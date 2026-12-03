@@ -3,17 +3,37 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"owncore.ping/internal/model"
 )
 
-func (s *Server) handleInstallAgentSh(w http.ResponseWriter, r *http.Request) {
-	httpBase, wsURL := resolveServerEndpoints(r, r.URL.Query().Get("server"))
-	token := strings.TrimSpace(r.URL.Query().Get("token"))
-	mode := normalizeAgentMode(r.URL.Query().Get("mode"))
+const (
+	// DefaultAgentReleaseBaseURL is the official GitHub Releases URL used by one-click Agent installers.
+	DefaultAgentReleaseBaseURL = "https://github.com/PikachuCN/OwnCore.Ping/releases"
 
-	script := renderLinuxInstallScript(httpBase, wsURL, token, mode)
+	installSourceGitHub = "github"
+	installSourceLocal  = "local"
+)
+
+var releaseVersionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$`)
+
+type installScriptConfig struct {
+	HTTPBase    string
+	WSURL       string
+	Token       string
+	Mode        string
+	Source      string
+	Version     string
+	ReleaseBase string
+	GitHubProxy string
+}
+
+func (s *Server) handleInstallAgentSh(w http.ResponseWriter, r *http.Request) {
+	cfg := s.resolveInstallScriptConfig(r)
+	script := renderLinuxInstallScript(cfg)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -21,15 +41,27 @@ func (s *Server) handleInstallAgentSh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInstallAgentPs1(w http.ResponseWriter, r *http.Request) {
-	httpBase, wsURL := resolveServerEndpoints(r, r.URL.Query().Get("server"))
-	token := strings.TrimSpace(r.URL.Query().Get("token"))
-	mode := normalizeAgentMode(r.URL.Query().Get("mode"))
-
-	script := renderWindowsInstallScript(httpBase, wsURL, token, mode)
+	cfg := s.resolveInstallScriptConfig(r)
+	script := renderWindowsInstallScript(cfg)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(script))
+}
+
+func (s *Server) resolveInstallScriptConfig(r *http.Request) installScriptConfig {
+	q := r.URL.Query()
+	httpBase, wsURL := resolveServerEndpoints(r, q.Get("server"))
+	return installScriptConfig{
+		HTTPBase:    sanitizeSingleLine(httpBase),
+		WSURL:       sanitizeSingleLine(wsURL),
+		Token:       sanitizeSingleLine(strings.TrimSpace(q.Get("token"))),
+		Mode:        normalizeAgentMode(q.Get("mode")),
+		Source:      normalizeInstallSource(q.Get("source")),
+		Version:     normalizeAgentReleaseVersion(q.Get("version")),
+		ReleaseBase: normalizeAgentReleaseBaseURL(s.agentReleaseBaseURL),
+		GitHubProxy: normalizeGitHubProxy(q.Get("gh_proxy")),
+	}
 }
 
 func normalizeAgentMode(mode string) string {
@@ -41,14 +73,81 @@ func normalizeAgentMode(mode string) string {
 	}
 }
 
+func normalizeInstallSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "local", "center":
+		return installSourceLocal
+	default:
+		return installSourceGitHub
+	}
+}
+
+func normalizeAgentReleaseVersion(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "latest") {
+		return "latest"
+	}
+	if !releaseVersionPattern.MatchString(v) {
+		return "latest"
+	}
+	if !strings.HasPrefix(v, "v") {
+		return "v" + v
+	}
+	return v
+}
+
+func normalizeAgentReleaseBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return DefaultAgentReleaseBaseURL
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n'\"`$;|&<>{}\\") {
+		return DefaultAgentReleaseBaseURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return DefaultAgentReleaseBaseURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return DefaultAgentReleaseBaseURL
+	}
+	return trimmed
+}
+
+func normalizeGitHubProxy(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n'\"`$;|&<>{}\\") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return ""
+	}
+	return trimmed
+}
+
+func sanitizeSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
 func resolveServerEndpoints(r *http.Request, rawServer string) (httpBase string, wsURL string) {
-	raw := strings.TrimSpace(rawServer)
+	raw := sanitizeSingleLine(strings.TrimSpace(rawServer))
 	if raw == "" {
 		scheme := "http"
 		if isHTTPSRequest(r) {
 			scheme = "https"
 		}
-		host := r.Host
+		host := sanitizeSingleLine(strings.TrimSpace(r.Host))
 		if host == "" {
 			host = "127.0.0.1:8080"
 		}
@@ -88,7 +187,8 @@ func psSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func renderLinuxInstallScript(httpBase, wsURL, token, mode string) string {
+func renderLinuxInstallScript(cfg installScriptConfig) string {
+	token := cfg.Token
 	if token == "" {
 		token = "REPLACE_WITH_NODE_TOKEN"
 	}
@@ -99,13 +199,21 @@ set -euo pipefail
 SERVER_WS=%s
 NODE_TOKEN=%s
 AGENT_MODE=%s
+HTTP_BASE=%s
+DEFAULT_DOWNLOAD_SOURCE=%s
+DEFAULT_AGENT_VERSION=%s
+DEFAULT_GITHUB_RELEASE_BASE=%s
+DEFAULT_GITHUB_PROXY=%s
+DOWNLOAD_SOURCE="${OWNCORE_DOWNLOAD_SOURCE:-$DEFAULT_DOWNLOAD_SOURCE}"
+AGENT_VERSION="${OWNCORE_AGENT_VERSION:-$DEFAULT_AGENT_VERSION}"
+GITHUB_RELEASE_BASE="${OWNCORE_AGENT_RELEASE_URL:-$DEFAULT_GITHUB_RELEASE_BASE}"
+GITHUB_PROXY="${OWNCORE_GITHUB_PROXY:-$DEFAULT_GITHUB_PROXY}"
 INSTALL_BIN="/usr/local/bin/owncore-agent"
 DATA_DIR="/var/lib/owncore-agent"
 SERVICE_FILE="/etc/systemd/system/owncore-agent.service"
-HTTP_BASE=%s
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "[OwnCore.Ping] Error: please run this installer as root (sudo)."
+  echo "[OwnCore.Ping] Error: please run this installer as root (sudo)." >&2
   exit 1
 fi
 
@@ -113,30 +221,104 @@ ARCH_RAW="$(uname -m)"
 case "$ARCH_RAW" in
   x86_64|amd64) ARCH="amd64" ;;
   aarch64|arm64) ARCH="arm64" ;;
+  armv7l|armv7|armhf) ARCH="armv7" ;;
   *)
-    echo "[OwnCore.Ping] Unsupported architecture: $ARCH_RAW"
+    echo "[OwnCore.Ping] Unsupported architecture: $ARCH_RAW" >&2
     exit 1
     ;;
 esac
 
-BIN_URL="${OWNCORE_AGENT_BIN_URL:-${HTTP_BASE}/downloads/owncore-agent-linux-${ARCH}}"
+ASSET_NAME="owncore-agent-linux-${ARCH}"
+CHECKSUM_URL=""
 
-echo "[OwnCore.Ping] Installing owncore-agent (mode=${AGENT_MODE}, arch=${ARCH})..."
+if [ -n "${OWNCORE_AGENT_BIN_URL:-}" ]; then
+  BIN_URL="${OWNCORE_AGENT_BIN_URL}"
+elif [ "${DOWNLOAD_SOURCE}" = "local" ] || [ "${DOWNLOAD_SOURCE}" = "center" ]; then
+  BIN_URL="${HTTP_BASE}/downloads/${ASSET_NAME}"
+else
+  REL_BASE="${GITHUB_RELEASE_BASE%%/}"
+  if [ -z "${AGENT_VERSION}" ] || [ "${AGENT_VERSION}" = "latest" ]; then
+    REL_DL_BASE="${REL_BASE}/latest/download"
+  else
+    VER_NORM="${AGENT_VERSION#v}"
+    REL_DL_BASE="${REL_BASE}/download/v${VER_NORM}"
+  fi
+  PROXY_PREFIX="${GITHUB_PROXY%%/}"
+  if [ -n "${PROXY_PREFIX}" ]; then
+    BIN_URL="${PROXY_PREFIX}/${REL_DL_BASE}/${ASSET_NAME}"
+    CHECKSUM_URL="${PROXY_PREFIX}/${REL_DL_BASE}/SHA256SUMS.txt"
+  else
+    BIN_URL="${REL_DL_BASE}/${ASSET_NAME}"
+    CHECKSUM_URL="${REL_DL_BASE}/SHA256SUMS.txt"
+  fi
+fi
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url"
+  else
+    echo "[OwnCore.Ping] Error: curl or wget is required." >&2
+    return 127
+  fi
+}
+
+echo "[OwnCore.Ping] Installing owncore-agent (mode=${AGENT_MODE}, arch=${ARCH}, source=${DOWNLOAD_SOURCE})..."
 mkdir -p "$DATA_DIR"
 
 if [ -n "${OWNCORE_AGENT_LOCAL_BIN:-}" ] && [ -f "${OWNCORE_AGENT_LOCAL_BIN}" ]; then
-  cp "${OWNCORE_AGENT_LOCAL_BIN}" "$INSTALL_BIN"
+  cp "${OWNCORE_AGENT_LOCAL_BIN}" "${INSTALL_BIN}.tmp"
+  chmod +x "${INSTALL_BIN}.tmp"
+  mv -f "${INSTALL_BIN}.tmp" "$INSTALL_BIN"
 elif [ ! -x "$INSTALL_BIN" ] || [ "${OWNCORE_FORCE_DOWNLOAD:-1}" = "1" ]; then
   echo "[OwnCore.Ping] Downloading binary from ${BIN_URL}..."
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$BIN_URL" -o "${INSTALL_BIN}.tmp"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "${INSTALL_BIN}.tmp" "$BIN_URL"
-  else
-    echo "[OwnCore.Ping] Error: curl or wget is required."
+  if ! download_file "$BIN_URL" "${INSTALL_BIN}.tmp"; then
+    rm -f "${INSTALL_BIN}.tmp"
+    echo "[OwnCore.Ping] Error: failed to download binary from ${BIN_URL}" >&2
+    if [ "${DOWNLOAD_SOURCE}" != "local" ] && [ "${DOWNLOAD_SOURCE}" != "center" ]; then
+      echo "[OwnCore.Ping] Hint: verify GitHub access, configure OWNCORE_GITHUB_PROXY=<mirror_url>, or use source=local / OWNCORE_AGENT_LOCAL_BIN." >&2
+    fi
     exit 1
   fi
-  mv "${INSTALL_BIN}.tmp" "$INSTALL_BIN"
+  if [ ! -s "${INSTALL_BIN}.tmp" ]; then
+    rm -f "${INSTALL_BIN}.tmp"
+    echo "[OwnCore.Ping] Error: downloaded file is empty." >&2
+    exit 1
+  fi
+
+  if [ -n "${CHECKSUM_URL}" ] && [ "${OWNCORE_SKIP_CHECKSUM:-0}" != "1" ]; then
+    SHA_TOOL=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      SHA_TOOL="sha256sum"
+    elif command -v shasum >/dev/null 2>&1; then
+      SHA_TOOL="shasum -a 256"
+    fi
+    if [ -n "${SHA_TOOL}" ]; then
+      SUMS_TMP="${INSTALL_BIN}.sha256.tmp"
+      if download_file "${CHECKSUM_URL}" "${SUMS_TMP}" 2>/dev/null; then
+        EXPECTED_SHA="$(awk -v f="${ASSET_NAME}" '{ gsub(/\r/, ""); if ($2 == f || $2 == ("*" f)) { print tolower($1); exit } }' "${SUMS_TMP}" || true)"
+        rm -f "${SUMS_TMP}"
+        if [ -n "${EXPECTED_SHA}" ]; then
+          ACTUAL_SHA="$(${SHA_TOOL} "${INSTALL_BIN}.tmp" | awk '{ print tolower($1) }')"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            rm -f "${INSTALL_BIN}.tmp"
+            echo "[OwnCore.Ping] Error: SHA256 mismatch for ${ASSET_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})." >&2
+            exit 1
+          fi
+          echo "[OwnCore.Ping] SHA256 verified: ${ACTUAL_SHA}"
+        fi
+      else
+        rm -f "${SUMS_TMP}"
+        echo "[OwnCore.Ping] Warning: SHA256SUMS.txt unavailable, skipping checksum verification."
+      fi
+    fi
+  fi
+
+  chmod +x "${INSTALL_BIN}.tmp"
+  mv -f "${INSTALL_BIN}.tmp" "$INSTALL_BIN"
 fi
 chmod +x "$INSTALL_BIN"
 
@@ -165,10 +347,20 @@ systemctl restart owncore-agent.service
 
 echo "[OwnCore.Ping] Installation complete. Checking service status:"
 systemctl --no-pager --full status owncore-agent.service || true
-`, shSingleQuote(wsURL), shSingleQuote(token), shSingleQuote(mode), shSingleQuote(httpBase))
+`,
+		shSingleQuote(cfg.WSURL),
+		shSingleQuote(token),
+		shSingleQuote(cfg.Mode),
+		shSingleQuote(cfg.HTTPBase),
+		shSingleQuote(cfg.Source),
+		shSingleQuote(cfg.Version),
+		shSingleQuote(cfg.ReleaseBase),
+		shSingleQuote(cfg.GitHubProxy),
+	)
 }
 
-func renderWindowsInstallScript(httpBase, wsURL, token, mode string) string {
+func renderWindowsInstallScript(cfg installScriptConfig) string {
+	token := cfg.Token
 	if token == "" {
 		token = "REPLACE_WITH_NODE_TOKEN"
 	}
@@ -177,40 +369,147 @@ param(
     [string]$ServerWs = %s,
     [string]$Token = %s,
     [string]$Mode = %s,
+    [string]$Source = %s,
+    [string]$Version = %s,
+    [string]$ReleaseBase = %s,
+    [string]$GitHubProxy = %s,
     [string]$BinaryUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+if (-not [string]::IsNullOrWhiteSpace($env:OWNCORE_DOWNLOAD_SOURCE)) { $Source = $env:OWNCORE_DOWNLOAD_SOURCE }
+if (-not [string]::IsNullOrWhiteSpace($env:OWNCORE_AGENT_VERSION)) { $Version = $env:OWNCORE_AGENT_VERSION }
+if (-not [string]::IsNullOrWhiteSpace($env:OWNCORE_AGENT_RELEASE_URL)) { $ReleaseBase = $env:OWNCORE_AGENT_RELEASE_URL }
+if (-not [string]::IsNullOrWhiteSpace($env:OWNCORE_GITHUB_PROXY)) { $GitHubProxy = $env:OWNCORE_GITHUB_PROXY }
+if ([string]::IsNullOrWhiteSpace($BinaryUrl) -and -not [string]::IsNullOrWhiteSpace($env:OWNCORE_AGENT_BIN_URL)) {
+    $BinaryUrl = $env:OWNCORE_AGENT_BIN_URL
+}
+
+$ArchRaw = ""
+try {
+    $ArchRaw = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+} catch {
+    $ArchRaw = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432.ToLowerInvariant() } else { "$env:PROCESSOR_ARCHITECTURE".ToLowerInvariant() }
+}
+switch ($ArchRaw) {
+    { $_ -in @("x64", "amd64", "x86_64") } { $Arch = "amd64" }
+    { $_ -in @("arm64", "aarch64") } { $Arch = "arm64" }
+    default { throw "[OwnCore.Ping] Unsupported Windows architecture: $ArchRaw" }
+}
 
 $InstallDir = Join-Path $env:ProgramData "OwnCore.Ping"
 $SpoolDir = Join-Path $InstallDir "spool"
 $ExePath = Join-Path $InstallDir "owncore-agent.exe"
 $TaskName = "OwnCorePingAgent"
 $HttpBase = %s
+$AssetName = "owncore-agent-windows-$Arch.exe"
+$ChecksumUrl = ""
 
 if ([string]::IsNullOrWhiteSpace($BinaryUrl)) {
-    $BinaryUrl = "$HttpBase/downloads/owncore-agent.exe"
+    if ($Source -eq "local" -or $Source -eq "center") {
+        $LocalName = if ($Arch -eq "amd64") { "owncore-agent.exe" } else { $AssetName }
+        $BinaryUrl = "$HttpBase/downloads/$LocalName"
+    } else {
+        $RelBase = $ReleaseBase.TrimEnd('/')
+        if ([string]::IsNullOrWhiteSpace($Version) -or $Version -eq "latest") {
+            $RelDlBase = "$RelBase/latest/download"
+        } else {
+            $VerNorm = $Version.TrimStart('v')
+            $RelDlBase = "$RelBase/download/v$VerNorm"
+        }
+        $ProxyPrefix = $GitHubProxy.Trim().TrimEnd('/')
+        if (-not [string]::IsNullOrWhiteSpace($ProxyPrefix)) {
+            $BinaryUrl = "$ProxyPrefix/$RelDlBase/$AssetName"
+            $ChecksumUrl = "$ProxyPrefix/$RelDlBase/SHA256SUMS.txt"
+        } else {
+            $BinaryUrl = "$RelDlBase/$AssetName"
+            $ChecksumUrl = "$RelDlBase/SHA256SUMS.txt"
+        }
+    }
 }
 
-Write-Host "[OwnCore.Ping] Preparing directory: $InstallDir"
+Write-Host "[OwnCore.Ping] Preparing directory: $InstallDir (arch=$Arch, source=$Source)"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $SpoolDir | Out-Null
 
-if (-not (Test-Path $ExePath) -or $env:OWNCORE_FORCE_DOWNLOAD -ne "0") {
-    Write-Host "[OwnCore.Ping] Downloading owncore-agent.exe from $BinaryUrl ..."
-    Invoke-WebRequest -Uri $BinaryUrl -OutFile "$ExePath.tmp" -UseBasicParsing
-    Move-Item -Force "$ExePath.tmp" $ExePath
+$StagedBin = ""
+if (-not [string]::IsNullOrWhiteSpace($env:OWNCORE_AGENT_LOCAL_BIN) -and (Test-Path $env:OWNCORE_AGENT_LOCAL_BIN)) {
+    Copy-Item -Force $env:OWNCORE_AGENT_LOCAL_BIN "$ExePath.tmp"
+    $StagedBin = "$ExePath.tmp"
+} elseif (-not (Test-Path $ExePath) -or $env:OWNCORE_FORCE_DOWNLOAD -ne "0") {
+    Write-Host "[OwnCore.Ping] Downloading $AssetName from $BinaryUrl ..."
+    try {
+        Invoke-WebRequest -Uri $BinaryUrl -OutFile "$ExePath.tmp" -UseBasicParsing
+    } catch {
+        Remove-Item -Force "$ExePath.tmp" -ErrorAction SilentlyContinue
+        if ($Source -ne "local" -and $Source -ne "center") {
+            throw "[OwnCore.Ping] Failed to download from $BinaryUrl. Check GitHub connectivity, set OWNCORE_GITHUB_PROXY, or switch to source=local. Detail: $($_.Exception.Message)"
+        }
+        throw
+    }
+
+    if (-not (Test-Path "$ExePath.tmp") -or (Get-Item "$ExePath.tmp").Length -le 0) {
+        Remove-Item -Force "$ExePath.tmp" -ErrorAction SilentlyContinue
+        throw "[OwnCore.Ping] Downloaded file is empty."
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ChecksumUrl) -and $env:OWNCORE_SKIP_CHECKSUM -ne "1") {
+        $SumsTmp = "$ExePath.sha256.tmp"
+        try {
+            Invoke-WebRequest -Uri $ChecksumUrl -OutFile $SumsTmp -UseBasicParsing
+            $ExpectedSha = ""
+            foreach ($line in (Get-Content -Path $SumsTmp -ErrorAction Stop)) {
+                if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+                    if ($Matches[2] -eq $AssetName) {
+                        $ExpectedSha = $Matches[1].ToLowerInvariant()
+                        break
+                    }
+                }
+            }
+            Remove-Item -Force $SumsTmp -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha)) {
+                $ActualSha = (Get-FileHash -Path "$ExePath.tmp" -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualSha -ne $ExpectedSha) {
+                    Remove-Item -Force "$ExePath.tmp" -ErrorAction SilentlyContinue
+                    throw "[OwnCore.Ping] SHA256 mismatch for $AssetName (expected $ExpectedSha, got $ActualSha)."
+                }
+                Write-Host "[OwnCore.Ping] SHA256 verified: $ActualSha"
+            }
+        } catch {
+            Remove-Item -Force $SumsTmp -ErrorAction SilentlyContinue
+            if ($_.Exception.Message -like "*SHA256 mismatch*") {
+                throw
+            }
+            Write-Host "[OwnCore.Ping] Warning: SHA256SUMS.txt unavailable, skipping checksum verification."
+        }
+    }
+
+    $StagedBin = "$ExePath.tmp"
 }
 
-$Args = "--server=$ServerWs --token=$Token --mode=$Mode --spool-dir=""$SpoolDir"" --spool-max-mb=32"
-
-Write-Host "[OwnCore.Ping] Registering startup scheduled task: $TaskName"
+Write-Host "[OwnCore.Ping] Stopping existing task (if any): $TaskName"
 try {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
 } catch {}
 
-$Action = New-ScheduledTaskAction -Execute $ExePath -Argument $Args -WorkingDirectory $InstallDir
+if (-not [string]::IsNullOrWhiteSpace($StagedBin)) {
+    try {
+        Get-Process -Name "owncore-agent" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ExePath } | Stop-Process -Force -ErrorAction SilentlyContinue
+    } catch {}
+    Move-Item -Force $StagedBin $ExePath
+}
+
+$AgentArgs = "--server=$ServerWs --token=$Token --mode=$Mode --spool-dir=""$SpoolDir"" --spool-max-mb=32"
+
+Write-Host "[OwnCore.Ping] Registering startup scheduled task: $TaskName"
+$Action = New-ScheduledTaskAction -Execute $ExePath -Argument $AgentArgs -WorkingDirectory $InstallDir
 $Trigger = New-ScheduledTaskTrigger -AtStartup
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
@@ -219,5 +518,14 @@ Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Se
 Start-ScheduledTask -TaskName $TaskName
 
 Write-Host "[OwnCore.Ping] Agent task '$TaskName' installed and started (mode=$Mode)."
-`, psSingleQuote(wsURL), psSingleQuote(token), psSingleQuote(mode), psSingleQuote(httpBase))
+`,
+		psSingleQuote(cfg.WSURL),
+		psSingleQuote(token),
+		psSingleQuote(cfg.Mode),
+		psSingleQuote(cfg.Source),
+		psSingleQuote(cfg.Version),
+		psSingleQuote(cfg.ReleaseBase),
+		psSingleQuote(cfg.GitHubProxy),
+		psSingleQuote(cfg.HTTPBase),
+	)
 }

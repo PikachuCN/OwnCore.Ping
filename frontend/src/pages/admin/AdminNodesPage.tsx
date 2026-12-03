@@ -5,6 +5,7 @@ import {
   Copy,
   Cpu,
   Edit3,
+  ExternalLink,
   KeyRound,
   Plus,
   Terminal,
@@ -100,6 +101,15 @@ interface AdminNodesPageProps {
 }
 
 type InstallTab = 'linux' | 'windows' | 'docker'
+type DownloadSource = 'github' | 'local'
+
+const GITHUB_RELEASES_URL = 'https://github.com/PikachuCN/OwnCore.Ping/releases'
+
+function normalizeReleaseTag(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'latest') return 'latest'
+  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`
+}
 
 export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
   const [nodes, setNodes] = useState<MonitorNode[]>([])
@@ -123,6 +133,9 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
     token: string
   } | null>(null)
   const [installTab, setInstallTab] = useState<InstallTab>('linux')
+  const [downloadSource, setDownloadSource] = useState<DownloadSource>('github')
+  const [releaseVersion, setReleaseVersion] = useState('latest')
+  const [githubProxy, setGithubProxy] = useState('')
   const [centerBaseUrl, setCenterBaseUrl] = useState(() =>
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080',
   )
@@ -252,18 +265,42 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
     const mode = node.role === 'center' ? 'both' : node.role
     const safeToken = token || '<YOUR_NODE_TOKEN>'
     const wsBase = cleanBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://')
+    const verTag = normalizeReleaseTag(releaseVersion)
+    const trimmedProxy = githubProxy.trim().replace(/\/+$/, '')
+
+    const buildScriptUrl = (endpoint: string): string => {
+      const params: string[] = [
+        `server=${encodeURIComponent(cleanBase)}`,
+        `token=${encodeURIComponent(safeToken)}`,
+        `mode=${encodeURIComponent(mode)}`,
+        `source=${encodeURIComponent(downloadSource)}`,
+      ]
+      if (downloadSource === 'github') {
+        if (verTag !== 'latest') {
+          params.push(`version=${encodeURIComponent(verTag)}`)
+        }
+        if (trimmedProxy) {
+          params.push(`gh_proxy=${encodeURIComponent(trimmedProxy)}`)
+        }
+      }
+      return `${cleanBase}${endpoint}?${params.join('&')}`
+    }
 
     if (tab === 'linux') {
-      const url = `${cleanBase}/api/install/agent.sh?server=${encodeURIComponent(cleanBase)}&token=${encodeURIComponent(safeToken)}&mode=${mode}`
+      const url = buildScriptUrl('/api/install/agent.sh')
       return `curl -fsSL "${url}" | sudo bash`
     }
     if (tab === 'windows') {
-      const url = `${cleanBase}/api/install/agent.ps1?server=${encodeURIComponent(cleanBase)}&token=${encodeURIComponent(safeToken)}&mode=${mode}`
+      const url = buildScriptUrl('/api/install/agent.ps1')
       return `irm "${url}" | iex`
     }
+    const dockerImage =
+      downloadSource === 'github'
+        ? `ghcr.io/pikachucn/owncore-agent:${verTag}`
+        : 'owncore-agent:latest'
     return `services:
   owncore-agent:
-    image: owncore-agent:latest
+    image: ${dockerImage}
     container_name: owncore-agent-${node.id.slice(0, 8)}
     restart: unless-stopped
     network_mode: host
@@ -719,13 +756,82 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2">
+            <div className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-white/[0.08] dark:bg-white/[0.02]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300">
+                  安装包下载源
+                </div>
+                {downloadSource === 'github' && (
+                  <a
+                    href={GITHUB_RELEASES_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 transition hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300"
+                  >
+                    <span>PikachuCN/OwnCore.Ping Releases</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+
+              <SegmentedControl<DownloadSource>
+                size="sm"
+                fullWidth
+                value={downloadSource}
+                onChange={setDownloadSource}
+                options={[
+                  { value: 'github', label: 'GitHub Releases（推荐）' },
+                  { value: 'local', label: '主控本地目录（/downloads）' },
+                ]}
+              />
+
+              {downloadSource === 'github' ? (
+                installTab === 'docker' ? (
+                  <FieldInput
+                    label="GHCR 镜像版本标签"
+                    mono
+                    value={releaseVersion}
+                    onChange={(e) => setReleaseVersion(e.target.value)}
+                    placeholder="latest 或 v1.0.13"
+                    hint="直接拉取 ghcr.io/pikachucn/owncore-agent 多架构镜像（linux/amd64、linux/arm64）"
+                  />
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <FieldInput
+                      label="发布版本（Tag）"
+                      mono
+                      value={releaseVersion}
+                      onChange={(e) => setReleaseVersion(e.target.value)}
+                      placeholder="latest 或 v1.0.13"
+                      hint="默认拉取最新正式版并自动校验 SHA256SUMS"
+                    />
+                    <FieldInput
+                      label="GitHub 加速代理（可选）"
+                      mono
+                      value={githubProxy}
+                      onChange={(e) => setGithubProxy(e.target.value)}
+                      placeholder="留空直连，如 https://ghfast.top"
+                      hint="网络访问 GitHub 受限时可填写反向代理前缀"
+                    />
+                  </div>
+                )
+              ) : (
+                <div className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  {installTab === 'docker'
+                    ? '本地镜像模式使用本机自行构建的 owncore-agent:latest 镜像，不会从远程镜像仓库拉取。'
+                    : `本地目录模式将从 ${centerBaseUrl.replace(/\/+$/, '')}/downloads/ 拉取二进制，请确认主控 --downloads-dir（默认 ./build）下存在对应架构的 owncore-agent 文件，否则可能下载失败。`}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <SegmentedControl<InstallTab>
                 size="sm"
                 value={installTab}
                 onChange={setInstallTab}
+                className="max-w-full overflow-x-auto"
                 options={[
-                  { value: 'linux', label: 'Linux systemd (curl | bash)' },
+                  { value: 'linux', label: 'Linux systemd' },
                   { value: 'windows', label: 'Windows PowerShell' },
                   { value: 'docker', label: 'Docker Compose' },
                 ]}

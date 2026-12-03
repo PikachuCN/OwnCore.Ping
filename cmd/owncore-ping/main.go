@@ -83,6 +83,7 @@ func main() {
 	addr := flag.String("addr", envOrDefault("OWNCORE_ADDR", ":8080"), "HTTP listen address (env: OWNCORE_ADDR)")
 	dataDir := flag.String("data-dir", envOrDefault("OWNCORE_DATA_DIR", "./data"), "persistent data directory for SQLite and GeoIP (env: OWNCORE_DATA_DIR)")
 	downloadsDir := flag.String("downloads-dir", envOrDefault("OWNCORE_DOWNLOADS_DIR", "./build"), "optional directory serving owncore-agent binaries at /downloads/ (env: OWNCORE_DOWNLOADS_DIR)")
+	agentReleaseURL := flag.String("agent-release-url", envOrDefault("OWNCORE_AGENT_RELEASE_URL", server.DefaultAgentReleaseBaseURL), "base GitHub Releases URL for Agent one-click installer downloads (env: OWNCORE_AGENT_RELEASE_URL)")
 	adminUser := flag.String("admin-user", envOrDefault("OWNCORE_ADMIN_USER", "admin"), "initial bootstrap admin username (env: OWNCORE_ADMIN_USER)")
 	adminPass := flag.String("admin-pass", envOrDefault("OWNCORE_ADMIN_PASS", ""), "initial bootstrap admin password; random strong password generated if empty (env: OWNCORE_ADMIN_PASS)")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -175,15 +176,16 @@ func main() {
 	}
 
 	srv := server.New(server.Options{
-		Store:        st,
-		Hub:          nodeHub,
-		AlertEngine:  alertEngine,
-		Geo:          geoResolver,
-		Scheduler:    sched,
-		Skins:        skinMgr,
-		WebFS:        webFS,
-		DownloadsDir: *downloadsDir,
-		Version:      Version,
+		Store:               st,
+		Hub:                 nodeHub,
+		AlertEngine:         alertEngine,
+		Geo:                 geoResolver,
+		Scheduler:           sched,
+		Skins:               skinMgr,
+		WebFS:               webFS,
+		DownloadsDir:        *downloadsDir,
+		AgentReleaseBaseURL: *agentReleaseURL,
+		Version:             Version,
 	})
 
 	httpServer := &http.Server{

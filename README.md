@@ -122,7 +122,7 @@ OWNCORE_ADMIN_USER=admin OWNCORE_ADMIN_PASS=ChangeMe2026! docker compose up -d -
 ## 接入远端探针与目标机 Agent
 
 1. 登录 `/admin` -> **探针与 Agent** -> 点击**新增节点**，选择角色（`probe` / `agent` / `both`）并填写节点地域与经纬度。
-2. 创建完成后在弹窗中直接复制对应平台的部署命令（Linux systemd / Windows PowerShell / Docker），或手动运行：
+2. 创建完成后在弹窗中直接复制对应平台的部署命令（Linux systemd / Windows PowerShell / Docker）。一键安装脚本默认直接从 GitHub Releases（`https://github.com/PikachuCN/OwnCore.Ping/releases`）拉取对应架构预编译二进制并自动校验 `SHA256SUMS.txt`（支持指定版本、配置 GitHub 加速代理，或在离线内网环境切换为主控本地 `/downloads` 目录）；Docker Compose 默认使用 `ghcr.io/pikachucn/owncore-agent` 多架构镜像。也可手动运行：
 
 ```bash
 # 远端探测点模式（含断网本地 Spool 缓冲）
@@ -150,6 +150,8 @@ OWNCORE_ADMIN_USER=admin OWNCORE_ADMIN_PASS=ChangeMe2026! docker compose up -d -
 | --- | --- | --- |
 | `OWNCORE_ADDR` | `:8080` | HTTP 监听地址 |
 | `OWNCORE_DATA_DIR` | `./data` | SQLite 数据库与 GeoIP 数据目录 |
+| `OWNCORE_AGENT_RELEASE_URL` | `https://github.com/PikachuCN/OwnCore.Ping/releases` | Agent 一键安装脚本默认使用的 GitHub Releases 基础地址 |
+| `OWNCORE_DOWNLOADS_DIR` | `./build` | 可选：本地 `/downloads/` 目录路径（当安装源切换为主控本地目录时使用） |
 | `OWNCORE_ADMIN_USER` | `admin` | 首次启动引导管理员用户名 |
 | `OWNCORE_ADMIN_PASS` | （随机生成） | 首次启动引导管理员密码（留空则打印随机密码） |
 

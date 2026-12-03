@@ -22,30 +22,32 @@ import (
 
 // Options holds dependencies and runtime configuration for the HTTP Server.
 type Options struct {
-	Store        *store.Store
-	Hub          *hub.Hub
-	AlertEngine  *alert.Engine
-	Geo          *geo.Resolver
-	Scheduler    *scheduler.Scheduler
-	Skins        *skin.Manager
-	WebFS        fs.FS
-	DownloadsDir string
-	Version      string
+	Store               *store.Store
+	Hub                 *hub.Hub
+	AlertEngine         *alert.Engine
+	Geo                 *geo.Resolver
+	Scheduler           *scheduler.Scheduler
+	Skins               *skin.Manager
+	WebFS               fs.FS
+	DownloadsDir        string
+	AgentReleaseBaseURL string
+	Version             string
 }
 
 // Server exposes OwnCore.Ping's public dashboard API, SSE stream, /ws/node hub endpoint,
 // authenticated /admin API, install script renderers, and embedded React SPA.
 type Server struct {
-	store        *store.Store
-	hub          *hub.Hub
-	alertEngine  *alert.Engine
-	geo          *geo.Resolver
-	scheduler    *scheduler.Scheduler
-	skins        *skin.Manager
-	webFS        fs.FS
-	downloadsDir string
-	version      string
-	mux          *http.ServeMux
+	store               *store.Store
+	hub                 *hub.Hub
+	alertEngine         *alert.Engine
+	geo                 *geo.Resolver
+	scheduler           *scheduler.Scheduler
+	skins               *skin.Manager
+	webFS               fs.FS
+	downloadsDir        string
+	agentReleaseBaseURL string
+	version             string
+	mux                 *http.ServeMux
 }
 
 // New builds the HTTP handler tree using Go 1.22+ ServeMux routing.
@@ -62,16 +64,17 @@ func New(opts Options) *Server {
 		)
 	}
 	s := &Server{
-		store:        opts.Store,
-		hub:          opts.Hub,
-		alertEngine:  opts.AlertEngine,
-		geo:          opts.Geo,
-		scheduler:    opts.Scheduler,
-		skins:        skinMgr,
-		webFS:        opts.WebFS,
-		downloadsDir: strings.TrimSpace(opts.DownloadsDir),
-		version:      ver,
-		mux:          http.NewServeMux(),
+		store:               opts.Store,
+		hub:                 opts.Hub,
+		alertEngine:         opts.AlertEngine,
+		geo:                 opts.Geo,
+		scheduler:           opts.Scheduler,
+		skins:               skinMgr,
+		webFS:               opts.WebFS,
+		downloadsDir:        strings.TrimSpace(opts.DownloadsDir),
+		agentReleaseBaseURL: normalizeAgentReleaseBaseURL(opts.AgentReleaseBaseURL),
+		version:             ver,
+		mux:                 http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -218,6 +221,21 @@ func (s *Server) handleDownloadBinary(w http.ResponseWriter, r *http.Request) {
 	fullPath := filepath.Join(s.downloadsDir, name)
 	fi, err := os.Stat(fullPath)
 	if err != nil || fi.IsDir() {
+		// Support filename alias between Windows release naming and local build naming.
+		var alias string
+		switch name {
+		case "owncore-agent-windows-amd64.exe":
+			alias = "owncore-agent.exe"
+		case "owncore-agent.exe":
+			alias = "owncore-agent-windows-amd64.exe"
+		}
+		if alias != "" {
+			aliasPath := filepath.Join(s.downloadsDir, alias)
+			if afi, aerr := os.Stat(aliasPath); aerr == nil && !afi.IsDir() {
+				http.ServeFile(w, r, aliasPath)
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "未找到对应的 Agent 二进制文件")
 		return
 	}
