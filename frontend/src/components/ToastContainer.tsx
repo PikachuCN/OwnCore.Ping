@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,12 +15,12 @@ interface ToastContainerProps {
 }
 
 export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
-  if (toasts.length === 0) return null
+  if (toasts.length === 0 || typeof document === 'undefined') return null
 
-  return (
+  return createPortal(
     <div
       aria-live="polite"
-      className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-full max-w-sm flex-col gap-2"
+      className="pointer-events-none fixed bottom-4 right-4 z-[80] flex w-full max-w-sm flex-col gap-2"
     >
       {toasts.map((t) => {
         const Icon =
@@ -68,6 +69,7 @@ export function ToastContainer({ toasts, onDismiss }: ToastContainerProps) {
           </div>
         )
       })}
-    </div>
+    </div>,
+    document.body,
   )
 }

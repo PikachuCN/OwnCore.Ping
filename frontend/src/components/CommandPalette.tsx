@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   CornerDownLeft,
   Cpu,
@@ -472,13 +473,15 @@ export function CommandPalette({
     if (entries.length > 0) sections.push({ group: grp, entries })
   }
 
-  return (
+  if (typeof document === 'undefined') return null
+
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-label="快捷检索面板"
       onClick={onClose}
-      className="backdrop-enter fixed inset-0 z-50 flex items-start justify-center bg-zinc-950/45 px-4 pt-[11vh] backdrop-blur-[2px] dark:bg-black/68"
+      className="backdrop-enter fixed inset-0 z-[60] flex items-start justify-center bg-zinc-950/45 px-4 pt-[11vh] backdrop-blur-[2px] dark:bg-black/68"
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -721,6 +724,7 @@ export function CommandPalette({
           </span>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

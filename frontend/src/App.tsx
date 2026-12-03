@@ -574,7 +574,7 @@ export function App() {
           />
 
           {/* Mobile/Tablet Secondary Tab Strip */}
-          <div className="liquid-glass-topbar flex shrink-0 items-center justify-center border-b px-3 py-1.5 lg:hidden">
+          <div className="liquid-glass-topbar relative z-20 flex shrink-0 items-center justify-center border-b px-3 py-1.5 lg:hidden">
             <SegmentedControl<DashboardTab>
               size="xs"
               fullWidth

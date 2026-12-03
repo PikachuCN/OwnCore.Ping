@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ChevronDown,
   Cpu,
@@ -64,27 +65,69 @@ export function TopNavBar({
 }: TopNavBarProps) {
   const { privacyMode, enforced, togglePrivacyMode } = usePrivacy()
   const [probeMenuOpen, setProbeMenuOpen] = useState(false)
-  const menuRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const [menuCoords, setMenuCoords] = useState<{
+    top: number
+    left: number
+    width: number
+    maxHeight: number
+  } | null>(null)
+
+  const updateMenuCoords = useCallback(() => {
+    const trigger = triggerRef.current
+    if (!trigger) return
+    const rect = trigger.getBoundingClientRect()
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const width = Math.min(288, Math.max(240, vw - 16))
+    const left = Math.max(8, Math.min(rect.left, vw - width - 8))
+    const top = Math.max(8, rect.bottom + 6)
+    const maxHeight = Math.max(180, Math.min(420, vh - top - 12))
+    setMenuCoords({ top, left, width, maxHeight })
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!probeMenuOpen) {
+      setMenuCoords(null)
+      return
+    }
+    updateMenuCoords()
+  }, [probeMenuOpen, updateMenuCoords])
 
   useEffect(() => {
     if (!probeMenuOpen) return
     const handleOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setProbeMenuOpen(false)
+      const target = e.target as Node | null
+      if (!target) return
+      if (
+        triggerRef.current?.contains(target) ||
+        popoverRef.current?.contains(target)
+      ) {
+        return
       }
+      setProbeMenuOpen(false)
     }
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setProbeMenuOpen(false)
+        triggerRef.current?.focus()
       }
+    }
+    const handleReposition = () => {
+      updateMenuCoords()
     }
     window.addEventListener('mousedown', handleOutside)
     window.addEventListener('keydown', handleKey)
+    window.addEventListener('resize', handleReposition)
+    window.addEventListener('scroll', handleReposition, true)
     return () => {
       window.removeEventListener('mousedown', handleOutside)
       window.removeEventListener('keydown', handleKey)
+      window.removeEventListener('resize', handleReposition)
+      window.removeEventListener('scroll', handleReposition, true)
     }
-  }, [probeMenuOpen])
+  }, [probeMenuOpen, updateMenuCoords])
 
   const onlineProbes = probes.filter((p) => p.status === 'online').length
   const selectedProbe =
@@ -99,7 +142,7 @@ export function TopNavBar({
     : ''
 
   return (
-    <header className="liquid-glass-topbar flex h-13 shrink-0 items-center justify-between gap-1.5 border-b px-2.5 sm:gap-2 sm:px-3 xl:gap-3 xl:px-4">
+    <header className="liquid-glass-topbar relative z-30 flex h-13 shrink-0 items-center justify-between gap-1.5 border-b px-2.5 sm:gap-2 sm:px-3 xl:gap-3 xl:px-4">
       {/* Left: Brand + Version + Live Status Pill + Vantage Point Switcher */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2 xl:gap-2.5 lg:flex-none">
         <button
@@ -162,9 +205,12 @@ export function TopNavBar({
         <span className="hidden h-4 w-px shrink-0 bg-zinc-200/90 md:inline-block dark:bg-white/[0.08]" />
 
         {/* Vantage Point Switcher */}
-        <div ref={menuRef} className="relative min-w-0">
+        <div className="relative min-w-0">
           <button
+            ref={triggerRef}
             type="button"
+            aria-haspopup="menu"
+            aria-expanded={probeMenuOpen}
             onClick={() => setProbeMenuOpen((v) => !v)}
             className={cn(
               'flex h-8 w-full max-w-[104px] cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-medium transition sm:max-w-[175px] sm:gap-2 sm:px-2.5 sm:text-[12px] md:max-w-[190px] lg:max-w-[120px] xl:max-w-[235px]',
@@ -211,99 +257,118 @@ export function TopNavBar({
             />
           </button>
 
-          {probeMenuOpen && (
-            <div className="modal-enter liquid-glass-modal absolute left-0 top-full z-40 mt-1.5 w-72 overflow-hidden rounded-xl border p-1.5">
-              <div className="px-2 py-1 text-[10.5px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
-                切换探测点视角
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectProbe('all')
-                  setProbeMenuOpen(false)
+          {probeMenuOpen &&
+            menuCoords &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={popoverRef}
+                role="menu"
+                aria-label="切换探测点视角"
+                style={{
+                  top: menuCoords.top,
+                  left: menuCoords.left,
+                  width: menuCoords.width,
+                  maxHeight: menuCoords.maxHeight,
                 }}
-                className={cn(
-                  'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] transition',
-                  activeProbeId === 'all'
-                    ? 'bg-blue-500/10 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
-                    : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
-                )}
+                className="dropdown-enter-down liquid-glass-popover fixed z-[70] flex flex-col overflow-hidden rounded-xl border p-1.5"
               >
-                <div className="flex min-w-0 items-center gap-2">
-                  <Globe2 className="h-3.5 w-3.5 shrink-0 text-blue-500" />
-                  <div className="min-w-0">
-                    <div className="truncate">全部汇聚视图</div>
-                    <div className="text-[10.5px] font-normal text-zinc-400 dark:text-zinc-500">
-                      自动汇总多探针最优延迟与路径
+                <div className="shrink-0 px-2 py-1 text-[10.5px] font-semibold tracking-wide text-zinc-400 dark:text-zinc-500">
+                  切换探测点视角
+                </div>
+
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={activeProbeId === 'all'}
+                  onClick={() => {
+                    onSelectProbe('all')
+                    setProbeMenuOpen(false)
+                  }}
+                  className={cn(
+                    'flex w-full shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] transition',
+                    activeProbeId === 'all'
+                      ? 'bg-blue-500/10 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                      : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Globe2 className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                    <div className="min-w-0">
+                      <div className="truncate">全部汇聚视图</div>
+                      <div className="text-[10.5px] font-normal text-zinc-400 dark:text-zinc-500">
+                        自动汇总多探针最优延迟与路径
+                      </div>
                     </div>
                   </div>
-                </div>
-                <span className="num-tabular shrink-0 text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                  {onlineProbes} 在线
-                </span>
-              </button>
+                  <span className="num-tabular shrink-0 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                    {onlineProbes} 在线
+                  </span>
+                </button>
 
-              {probes.length > 0 && (
-                <div className="my-1 h-px bg-zinc-200/75 dark:bg-white/[0.07]" />
-              )}
+                {probes.length > 0 && (
+                  <div className="my-1 h-px shrink-0 bg-zinc-200/75 dark:bg-white/[0.07]" />
+                )}
 
-              <div className="max-h-64 space-y-0.5 overflow-y-auto">
-                {probes.map((p) => {
-                  const active = activeProbeId === p.id
-                  const online = p.status === 'online'
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectProbe(p.id)
-                        setProbeMenuOpen(false)
-                      }}
-                      className={cn(
-                        'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition',
-                        active
-                          ? 'bg-blue-500/10 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
-                          : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
-                      )}
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span
-                          className={cn(
-                            'h-1.5 w-1.5 shrink-0 rounded-full',
-                            online ? 'bg-emerald-500' : 'bg-zinc-400 dark:bg-zinc-600',
-                          )}
-                        />
-                        <CountryBadge
-                          code={p.regionCode}
-                          fallbackName={p.regionName}
-                          labelMode="zh"
-                          size="xs"
-                        />
-                        <div className="min-w-0">
-                          <div className="truncate">{p.name}</div>
-                          <div className="truncate text-[10px] font-normal text-zinc-400 dark:text-zinc-500">
-                            {p.regionName || getCountryNameZh(p.regionCode)} ·{' '}
-                            {p.role === 'center' ? '主控本机' : p.role === 'both' ? '双向探针' : '远端探针'}
-                          </div>
-                        </div>
-                      </div>
-                      <span
+                <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain">
+                  {probes.map((p) => {
+                    const active = activeProbeId === p.id
+                    const online = p.status === 'online'
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        onClick={() => {
+                          onSelectProbe(p.id)
+                          setProbeMenuOpen(false)
+                        }}
                         className={cn(
-                          'shrink-0 text-[10px]',
-                          online
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-zinc-400 dark:text-zinc-500',
+                          'flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition',
+                          active
+                            ? 'bg-blue-500/10 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                            : 'text-zinc-700 hover:bg-zinc-100/80 dark:text-zinc-200 dark:hover:bg-white/[0.05]',
                         )}
                       >
-                        {online ? '在线' : '离线'}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-          )}
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className={cn(
+                              'h-1.5 w-1.5 shrink-0 rounded-full',
+                              online ? 'bg-emerald-500' : 'bg-zinc-400 dark:bg-zinc-600',
+                            )}
+                          />
+                          <CountryBadge
+                            code={p.regionCode}
+                            fallbackName={p.regionName}
+                            labelMode="zh"
+                            size="xs"
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate">{p.name}</div>
+                            <div className="truncate text-[10px] font-normal text-zinc-400 dark:text-zinc-500">
+                              {p.regionName || getCountryNameZh(p.regionCode)} ·{' '}
+                              {p.role === 'center' ? '主控本机' : p.role === 'both' ? '双向探针' : '远端探针'}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={cn(
+                            'shrink-0 text-[10px]',
+                            online
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-zinc-400 dark:text-zinc-500',
+                          )}
+                        >
+                          {online ? '在线' : '离线'}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>,
+              document.body,
+            )}
         </div>
       </div>
 
