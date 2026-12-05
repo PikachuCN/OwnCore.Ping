@@ -36,6 +36,13 @@ func filterVisibleNodes(nodes []model.MonitorNode, hiddenAgentIDs map[string]str
 	return out
 }
 
+func publicFilingFields(settings model.SystemSettings) (bool, string, string, string) {
+	if !settings.ICPEnabled {
+		return false, "", "", ""
+	}
+	return true, settings.ICPNumber, settings.ICPURL, settings.PublicSecurityNumber
+}
+
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	settings, err := s.store.GetSettings(ctx)
@@ -48,28 +55,33 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	privacyEnforced := !authed && settings.GuestPrivacyMode
 	privacyMasked := privacyEnforced || clientRequestedPrivacy(r)
 	appearance := s.resolveAppearanceState(ctx, authed)
+	icpEnabled, icpNumber, icpURL, publicSecurityNumber := publicFilingFields(settings)
 
 	if settings.RequireLogin && !authed {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"siteName":           settings.SiteName,
-			"version":            s.version,
-			"monitoringEnabled":  settings.MonitoringEnabled,
-			"centerProbeEnabled": settings.CenterProbeEnabled,
-			"probeIntervalSec":   settings.ProbeIntervalSec,
-			"samplesPerRound":    settings.SamplesPerRound,
-			"timeoutSec":         settings.TimeoutSec,
-			"routeCheckEvery":    settings.RouteCheckEvery,
-			"requireLogin":       true,
-			"guestPrivacyMode":   settings.GuestPrivacyMode,
-			"privacyEnforced":    privacyEnforced,
-			"privacyMasked":      privacyMasked,
-			"authenticated":      false,
-			"adminUser":          "",
-			"probes":             []model.MonitorNode{},
-			"agentCount":         0,
-			"onlineAgentCount":   0,
-			"geoStatus":          nil,
-			"appearance":         appearance,
+			"siteName":             settings.SiteName,
+			"version":              s.version,
+			"monitoringEnabled":    settings.MonitoringEnabled,
+			"centerProbeEnabled":   settings.CenterProbeEnabled,
+			"probeIntervalSec":     settings.ProbeIntervalSec,
+			"samplesPerRound":      settings.SamplesPerRound,
+			"timeoutSec":           settings.TimeoutSec,
+			"routeCheckEvery":      settings.RouteCheckEvery,
+			"requireLogin":         true,
+			"guestPrivacyMode":     settings.GuestPrivacyMode,
+			"privacyEnforced":      privacyEnforced,
+			"privacyMasked":        privacyMasked,
+			"authenticated":        false,
+			"adminUser":            "",
+			"probes":               []model.MonitorNode{},
+			"agentCount":           0,
+			"onlineAgentCount":     0,
+			"geoStatus":            nil,
+			"appearance":           appearance,
+			"icpEnabled":           icpEnabled,
+			"icpNumber":            icpNumber,
+			"icpUrl":               icpURL,
+			"publicSecurityNumber": publicSecurityNumber,
 		})
 		return
 	}
@@ -118,25 +130,29 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"siteName":           settings.SiteName,
-		"version":            s.version,
-		"monitoringEnabled":  settings.MonitoringEnabled,
-		"centerProbeEnabled": settings.CenterProbeEnabled,
-		"probeIntervalSec":   settings.ProbeIntervalSec,
-		"samplesPerRound":    settings.SamplesPerRound,
-		"timeoutSec":         settings.TimeoutSec,
-		"routeCheckEvery":    settings.RouteCheckEvery,
-		"requireLogin":       settings.RequireLogin,
-		"guestPrivacyMode":   settings.GuestPrivacyMode,
-		"privacyEnforced":    privacyEnforced,
-		"privacyMasked":      privacyMasked,
-		"authenticated":      authed,
-		"adminUser":          username,
-		"probes":             probes,
-		"agentCount":         len(agents),
-		"onlineAgentCount":   onlineAgents,
-		"geoStatus":          geoStatus,
-		"appearance":         appearance,
+		"siteName":             settings.SiteName,
+		"version":              s.version,
+		"monitoringEnabled":    settings.MonitoringEnabled,
+		"centerProbeEnabled":   settings.CenterProbeEnabled,
+		"probeIntervalSec":     settings.ProbeIntervalSec,
+		"samplesPerRound":      settings.SamplesPerRound,
+		"timeoutSec":           settings.TimeoutSec,
+		"routeCheckEvery":      settings.RouteCheckEvery,
+		"requireLogin":         settings.RequireLogin,
+		"guestPrivacyMode":     settings.GuestPrivacyMode,
+		"privacyEnforced":      privacyEnforced,
+		"privacyMasked":        privacyMasked,
+		"authenticated":        authed,
+		"adminUser":            username,
+		"probes":               probes,
+		"agentCount":           len(agents),
+		"onlineAgentCount":     onlineAgents,
+		"geoStatus":            geoStatus,
+		"appearance":           appearance,
+		"icpEnabled":           icpEnabled,
+		"icpNumber":            icpNumber,
+		"icpUrl":               icpURL,
+		"publicSecurityNumber": publicSecurityNumber,
 	})
 }
 

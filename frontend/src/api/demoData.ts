@@ -162,6 +162,10 @@ export const DEMO_SETTINGS: SystemSettings = {
   geoDir: './data/geo',
   windowReportEnabled: true,
   reportTimezone: 'Asia/Shanghai',
+  icpEnabled: false,
+  icpNumber: '',
+  icpUrl: 'https://beian.miit.gov.cn/',
+  publicSecurityNumber: '',
 }
 
 export const DEMO_DB_STATS: DBStats = {
@@ -1388,6 +1392,12 @@ export function getDemoBootstrap(): BootstrapResponse {
     agentCount: agents.length,
     onlineAgentCount: agents.filter((a) => a.status === 'online').length,
     geoStatus: DEMO_GEO_STATUS,
+    icpEnabled: DEMO_SETTINGS.icpEnabled,
+    icpNumber: DEMO_SETTINGS.icpEnabled ? DEMO_SETTINGS.icpNumber : '',
+    icpUrl: DEMO_SETTINGS.icpEnabled ? DEMO_SETTINGS.icpUrl : '',
+    publicSecurityNumber: DEMO_SETTINGS.icpEnabled
+      ? DEMO_SETTINGS.publicSecurityNumber
+      : '',
   }
 }
 

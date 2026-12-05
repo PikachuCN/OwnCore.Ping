@@ -48,6 +48,7 @@ import {
   toSkinSummary,
 } from '../utils/appearance'
 import { isPrivateIPv4OrV6, normalizeCountryCode } from '../utils/geoCoords'
+import { resolveIcpUrl, sanitizeFilingText } from '../utils/icp'
 import {
   buildDemoWindowArchives,
   DEMO_ALERT_CHANNELS,
@@ -313,6 +314,12 @@ export const api = {
         agentCount: agents.length,
         onlineAgentCount: agents.filter((a) => a.status === 'online').length,
         appearance: syncDemoAppearanceState(),
+        icpEnabled: Boolean(demoSettings.icpEnabled),
+        icpNumber: demoSettings.icpEnabled ? demoSettings.icpNumber : '',
+        icpUrl: demoSettings.icpEnabled ? demoSettings.icpUrl : '',
+        publicSecurityNumber: demoSettings.icpEnabled
+          ? demoSettings.publicSecurityNumber
+          : '',
       }
     }
     return request<BootstrapResponse>('/api/bootstrap')
@@ -677,7 +684,13 @@ export const api = {
     settings: SystemSettings,
   ): Promise<{ settings: SystemSettings }> {
     if (isDemoMode()) {
-      demoSettings = { ...settings }
+      demoSettings = {
+        ...settings,
+        icpEnabled: Boolean(settings.icpEnabled),
+        icpNumber: sanitizeFilingText(settings.icpNumber),
+        icpUrl: resolveIcpUrl(settings.icpUrl),
+        publicSecurityNumber: sanitizeFilingText(settings.publicSecurityNumber),
+      }
       return { settings: demoSettings }
     }
     return request<{ settings: SystemSettings }>('/api/admin/settings', {

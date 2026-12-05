@@ -8,6 +8,7 @@ import {
   subscribeLiveStream,
 } from './api/client'
 import { CommandPalette } from './components/CommandPalette'
+import { SiteFooter } from './components/SiteFooter'
 import { ToastContainer } from './components/ToastContainer'
 import { TopNavBar } from './components/TopNavBar'
 import { SegmentedControl } from './components/ui'
@@ -383,6 +384,9 @@ export function App() {
   }
 
   const handleAdminSettingsChanged = (s: SystemSettings) => {
+    if (s.siteName) {
+      document.title = `${s.siteName} — 分布式服务器与路由拓扑监测平台`
+    }
     setBootstrap((prev) =>
       prev
         ? {
@@ -397,6 +401,10 @@ export function App() {
             requireLogin: s.requireLogin,
             guestPrivacyMode: s.guestPrivacyMode,
             privacyEnforced: !prev.authenticated && Boolean(s.guestPrivacyMode),
+            icpEnabled: Boolean(s.icpEnabled),
+            icpNumber: s.icpEnabled ? s.icpNumber : '',
+            icpUrl: s.icpEnabled ? s.icpUrl : '',
+            publicSecurityNumber: s.icpEnabled ? s.publicSecurityNumber : '',
           }
         : prev,
     )
@@ -432,6 +440,10 @@ export function App() {
             theme={theme}
             onToggleTheme={toggleTheme}
             onSuccess={(user) => void handleLoginSuccess(user)}
+            icpEnabled={bootstrap?.icpEnabled}
+            icpNumber={bootstrap?.icpNumber}
+            icpUrl={bootstrap?.icpUrl}
+            publicSecurityNumber={bootstrap?.publicSecurityNumber}
             onBackToDashboard={
               !requireLogin
                 ? () =>
@@ -656,6 +668,13 @@ export function App() {
               />
             )}
           </main>
+
+          <SiteFooter
+            enabled={bootstrap?.icpEnabled}
+            icpNumber={bootstrap?.icpNumber}
+            icpUrl={bootstrap?.icpUrl}
+            publicSecurityNumber={bootstrap?.publicSecurityNumber}
+          />
         </div>
 
         <CommandPalette

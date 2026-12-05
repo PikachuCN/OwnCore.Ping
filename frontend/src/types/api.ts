@@ -79,6 +79,10 @@ export interface SystemSettings {
   geoDir: string
   windowReportEnabled?: boolean
   reportTimezone?: string
+  icpEnabled: boolean
+  icpNumber: string
+  icpUrl: string
+  publicSecurityNumber: string
 }
 
 export interface NodeCapabilities {
@@ -926,6 +930,10 @@ export interface BootstrapResponse {
   onlineAgentCount?: number
   geoStatus: GeoDBStatus
   appearance?: ResolvedAppearanceState
+  icpEnabled?: boolean
+  icpNumber?: string
+  icpUrl?: string
+  publicSecurityNumber?: string
 }
 
 export interface DashboardOverviewResponse {

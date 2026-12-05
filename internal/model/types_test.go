@@ -10,6 +10,12 @@ func TestDefaultSystemSettings(t *testing.T) {
 	if def.RequireLogin {
 		t.Fatalf("expected DefaultSystemSettings().RequireLogin to be false by default")
 	}
+	if def.ICPEnabled {
+		t.Fatalf("expected DefaultSystemSettings().ICPEnabled to be false by default")
+	}
+	if def.ICPURL != DefaultICPURL {
+		t.Fatalf("expected default ICPURL %q, got %q", DefaultICPURL, def.ICPURL)
+	}
 }
 
 func TestSystemSettingsNormalize(t *testing.T) {
@@ -44,6 +50,38 @@ func TestSystemSettingsNormalize(t *testing.T) {
 	}
 	if s.RawRetentionHours != 48 || s.Rollup5mRetentionDays != 14 || s.Rollup1hRetentionDays != 90 {
 		t.Fatalf("unexpected retention defaults: %+v", s)
+	}
+	if s.ICPURL != DefaultICPURL {
+		t.Fatalf("expected fallback ICPURL %q, got %q", DefaultICPURL, s.ICPURL)
+	}
+}
+
+func TestSystemSettingsNormalizeICPFields(t *testing.T) {
+	s := (SystemSettings{
+		ICPEnabled:           true,
+		ICPNumber:            "  京ICP备2024000001号-1 \r\n ",
+		ICPURL:               "javascript:alert(1)",
+		PublicSecurityNumber: "  京公网安备\t11010502000001号  ",
+	}).Normalize()
+
+	if !s.ICPEnabled {
+		t.Fatalf("expected ICPEnabled=true")
+	}
+	if s.ICPNumber != "京ICP备2024000001号-1" {
+		t.Fatalf("unexpected sanitized ICPNumber: %q", s.ICPNumber)
+	}
+	if s.ICPURL != DefaultICPURL {
+		t.Fatalf("expected unsafe URL scheme to fallback to %q, got %q", DefaultICPURL, s.ICPURL)
+	}
+	if s.PublicSecurityNumber != "京公网安备 11010502000001号" {
+		t.Fatalf("unexpected sanitized PublicSecurityNumber: %q", s.PublicSecurityNumber)
+	}
+
+	custom := (SystemSettings{
+		ICPURL: "https://beian.miit.gov.cn/#/Integrated/index",
+	}).Normalize()
+	if custom.ICPURL != "https://beian.miit.gov.cn/#/Integrated/index" {
+		t.Fatalf("expected valid https ICPURL preserved, got %q", custom.ICPURL)
 	}
 }
 

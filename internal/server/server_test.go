@@ -725,3 +725,137 @@ func TestDashboardMonitorAgentHistoryAndSSEPrivacy(t *testing.T) {
 		t.Fatalf("expected masked IP after settings_update re-enabled guestPrivacyMode, got: %s", sseBody)
 	}
 }
+
+func TestICPFilingConfigurationBootstrapAndSSE(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, adminPass := newTestServer(t)
+	h := srv.Handler()
+	cookie := loginAdmin(t, h, adminPass)
+
+	// 1. Default bootstrap has icpEnabled=false and empty filing fields.
+	defBoot := doReq(t, h, http.MethodGet, "/api/bootstrap", nil)
+	if defBoot.Code != http.StatusOK {
+		t.Fatalf("default bootstrap failed: %d %s", defBoot.Code, defBoot.Body.String())
+	}
+	var bootPayload struct {
+		ICPEnabled           bool   `json:"icpEnabled"`
+		ICPNumber            string `json:"icpNumber"`
+		ICPURL               string `json:"icpUrl"`
+		PublicSecurityNumber string `json:"publicSecurityNumber"`
+		RequireLogin         bool   `json:"requireLogin"`
+		PrivacyEnforced      bool   `json:"privacyEnforced"`
+	}
+	if err := json.Unmarshal(defBoot.Body.Bytes(), &bootPayload); err != nil {
+		t.Fatalf("unmarshal default bootstrap: %v", err)
+	}
+	if bootPayload.ICPEnabled || bootPayload.ICPNumber != "" || bootPayload.PublicSecurityNumber != "" {
+		t.Fatalf("expected ICP disabled & empty by default, got %+v", bootPayload)
+	}
+
+	// 2. Subscribe to SSE stream to verify live settings_update propagation.
+	streamCtx, cancel := context.WithCancel(context.Background())
+	streamReq := httptest.NewRequest(http.MethodGet, "/api/stream", nil).WithContext(streamCtx)
+	streamRec := httptest.NewRecorder()
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		h.ServeHTTP(streamRec, streamReq)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// 3. Configure ICP + Public Security filing via Admin API with an unsafe URL that must sanitize back to official MIIT URL.
+	settings, err := st.GetSettings(ctx)
+	if err != nil {
+		t.Fatalf("get settings: %v", err)
+	}
+	settings.ICPEnabled = true
+	settings.ICPNumber = "  京ICP备2026001234号-1  "
+	settings.ICPURL = "javascript:alert(1)"
+	settings.PublicSecurityNumber = "  京公网安备 11010502051234号  "
+	settings.GuestPrivacyMode = true
+
+	putRec := doReq(t, h, http.MethodPut, "/api/admin/settings", settings, cookie)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("update settings failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+	time.Sleep(40 * time.Millisecond)
+	cancel()
+	<-streamDone
+
+	// Verify SSE broadcasted sanitized ICP fields.
+	sseBody := streamRec.Body.String()
+	if !strings.Contains(sseBody, "event: settings_update") ||
+		!strings.Contains(sseBody, `"icpEnabled":true`) ||
+		!strings.Contains(sseBody, `"icpNumber":"京ICP备2026001234号-1"`) ||
+		!strings.Contains(sseBody, `"icpUrl":"https://beian.miit.gov.cn/"`) ||
+		!strings.Contains(sseBody, `"publicSecurityNumber":"京公网安备 11010502051234号"`) {
+		t.Fatalf("expected sanitized ICP fields in SSE settings_update, got: %s", sseBody)
+	}
+
+	// 4. Guest bootstrap under guestPrivacyMode=true must still expose unmasked ICP info.
+	pubBoot := doReq(t, h, http.MethodGet, "/api/bootstrap", nil)
+	if pubBoot.Code != http.StatusOK {
+		t.Fatalf("public bootstrap failed: %d %s", pubBoot.Code, pubBoot.Body.String())
+	}
+	bootPayload = struct {
+		ICPEnabled           bool   `json:"icpEnabled"`
+		ICPNumber            string `json:"icpNumber"`
+		ICPURL               string `json:"icpUrl"`
+		PublicSecurityNumber string `json:"publicSecurityNumber"`
+		RequireLogin         bool   `json:"requireLogin"`
+		PrivacyEnforced      bool   `json:"privacyEnforced"`
+	}{}
+	if err := json.Unmarshal(pubBoot.Body.Bytes(), &bootPayload); err != nil {
+		t.Fatalf("unmarshal public bootstrap: %v", err)
+	}
+	if !bootPayload.ICPEnabled ||
+		!bootPayload.PrivacyEnforced ||
+		bootPayload.ICPNumber != "京ICP备2026001234号-1" ||
+		bootPayload.ICPURL != model.DefaultICPURL ||
+		bootPayload.PublicSecurityNumber != "京公网安备 11010502051234号" {
+		t.Fatalf("unexpected guest bootstrap ICP payload: %+v", bootPayload)
+	}
+
+	// 5. Even when requireLogin=true, unauthenticated /api/bootstrap must still expose ICP info for login footer compliance.
+	settings.RequireLogin = true
+	if putLocked := doReq(t, h, http.MethodPut, "/api/admin/settings", settings, cookie); putLocked.Code != http.StatusOK {
+		t.Fatalf("enable requireLogin failed: %d %s", putLocked.Code, putLocked.Body.String())
+	}
+	lockedBoot := doReq(t, h, http.MethodGet, "/api/bootstrap", nil)
+	if lockedBoot.Code != http.StatusOK {
+		t.Fatalf("locked bootstrap failed: %d %s", lockedBoot.Code, lockedBoot.Body.String())
+	}
+	bootPayload = struct {
+		ICPEnabled           bool   `json:"icpEnabled"`
+		ICPNumber            string `json:"icpNumber"`
+		ICPURL               string `json:"icpUrl"`
+		PublicSecurityNumber string `json:"publicSecurityNumber"`
+		RequireLogin         bool   `json:"requireLogin"`
+		PrivacyEnforced      bool   `json:"privacyEnforced"`
+	}{}
+	if err := json.Unmarshal(lockedBoot.Body.Bytes(), &bootPayload); err != nil {
+		t.Fatalf("unmarshal locked bootstrap: %v", err)
+	}
+	if !bootPayload.RequireLogin ||
+		!bootPayload.ICPEnabled ||
+		bootPayload.ICPNumber != "京ICP备2026001234号-1" ||
+		bootPayload.ICPURL != model.DefaultICPURL ||
+		bootPayload.PublicSecurityNumber != "京公网安备 11010502051234号" {
+		t.Fatalf("expected ICP info on requireLogin bootstrap, got: %+v", bootPayload)
+	}
+
+	// 6. Disabling icpEnabled hides values from public bootstrap while retaining them in admin settings.
+	settings.ICPEnabled = false
+	settings.RequireLogin = false
+	if putOff := doReq(t, h, http.MethodPut, "/api/admin/settings", settings, cookie); putOff.Code != http.StatusOK {
+		t.Fatalf("disable ICP failed: %d %s", putOff.Code, putOff.Body.String())
+	}
+	offBoot := doReq(t, h, http.MethodGet, "/api/bootstrap", nil)
+	if strings.Contains(offBoot.Body.String(), "京ICP备2026001234号-1") || strings.Contains(offBoot.Body.String(), "11010502051234") {
+		t.Fatalf("expected disabled ICP numbers hidden from public bootstrap, got: %s", offBoot.Body.String())
+	}
+	adminGet := doReq(t, h, http.MethodGet, "/api/admin/settings", nil, cookie)
+	if adminGet.Code != http.StatusOK || !strings.Contains(adminGet.Body.String(), "京ICP备2026001234号-1") {
+		t.Fatalf("expected admin settings to retain stored ICP number when toggled off, got: %d %s", adminGet.Code, adminGet.Body.String())
+	}
+}

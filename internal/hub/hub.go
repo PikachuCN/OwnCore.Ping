@@ -169,12 +169,24 @@ func (h *Hub) BroadcastAlertEvent(ev model.AlertEvent) {
 
 // BroadcastSettings publishes updated global system flags over SSE.
 func (h *Hub) BroadcastSettings(settings model.SystemSettings) {
+	icpNumber := ""
+	icpURL := ""
+	publicSecurityNumber := ""
+	if settings.ICPEnabled {
+		icpNumber = settings.ICPNumber
+		icpURL = settings.ICPURL
+		publicSecurityNumber = settings.PublicSecurityNumber
+	}
 	h.BroadcastSSE("settings_update", map[string]any{
-		"siteName":           settings.SiteName,
-		"monitoringEnabled":  settings.MonitoringEnabled,
-		"centerProbeEnabled": settings.CenterProbeEnabled,
-		"requireLogin":       settings.RequireLogin,
-		"guestPrivacyMode":   settings.GuestPrivacyMode,
+		"siteName":             settings.SiteName,
+		"monitoringEnabled":    settings.MonitoringEnabled,
+		"centerProbeEnabled":   settings.CenterProbeEnabled,
+		"requireLogin":         settings.RequireLogin,
+		"guestPrivacyMode":     settings.GuestPrivacyMode,
+		"icpEnabled":           settings.ICPEnabled,
+		"icpNumber":            icpNumber,
+		"icpUrl":               icpURL,
+		"publicSecurityNumber": publicSecurityNumber,
 	})
 }
 

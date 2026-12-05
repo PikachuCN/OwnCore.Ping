@@ -2,8 +2,10 @@ package model
 
 import (
 	"math"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Node role constants.
@@ -61,6 +63,12 @@ const (
 
 // DefaultCenterNodeID is the fixed ID for the built-in Center local vantage point.
 const DefaultCenterNodeID = "center"
+
+// Official China website filing query endpoints.
+const (
+	DefaultICPURL            = "https://beian.miit.gov.cn/"
+	DefaultPublicSecurityURL = "https://beian.mps.gov.cn/#/query/webSearch"
+)
 
 // GeoInfo describes offline GeoIP/ASN lookup metadata for an IP address.
 type GeoInfo struct {
@@ -122,6 +130,10 @@ type SystemSettings struct {
 	GeoDir                string  `json:"geoDir"`
 	WindowReportEnabled   bool    `json:"windowReportEnabled"`
 	ReportTimezone        string  `json:"reportTimezone"`
+	ICPEnabled            bool    `json:"icpEnabled"`
+	ICPNumber             string  `json:"icpNumber"`
+	ICPURL                string  `json:"icpUrl"`
+	PublicSecurityNumber  string  `json:"publicSecurityNumber"`
 }
 
 // DefaultSystemSettings returns balanced production defaults for 7x24 monitoring.
@@ -150,6 +162,10 @@ func DefaultSystemSettings() SystemSettings {
 		GeoDir:                "./data/geo",
 		WindowReportEnabled:   true,
 		ReportTimezone:        "Asia/Shanghai",
+		ICPEnabled:            false,
+		ICPNumber:             "",
+		ICPURL:                DefaultICPURL,
+		PublicSecurityNumber:  "",
 	}
 }
 
@@ -236,7 +252,62 @@ func (s SystemSettings) Normalize() SystemSettings {
 	} else {
 		s.ReportTimezone = tz
 	}
+	s.ICPNumber = sanitizeSingleLineText(s.ICPNumber, 128)
+	s.ICPURL = normalizeFilingURL(s.ICPURL, DefaultICPURL)
+	s.PublicSecurityNumber = sanitizeSingleLineText(s.PublicSecurityNumber, 128)
 	return s
+}
+
+func sanitizeSingleLineText(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	prevSpace := false
+	runeCount := 0
+	for _, r := range trimmed {
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsControl(r) {
+			if !prevSpace && runeCount > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+				runeCount++
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+				runeCount++
+			}
+		} else {
+			b.WriteRune(r)
+			prevSpace = false
+			runeCount++
+		}
+		if maxRunes > 0 && runeCount >= maxRunes {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func normalizeFilingURL(raw, fallback string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" || len(cleaned) > 256 || strings.ContainsAny(cleaned, "\r\n\t ") {
+		return fallback
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		return fallback
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "https" && scheme != "http") || strings.TrimSpace(u.Host) == "" {
+		return fallback
+	}
+	return cleaned
 }
 
 // NodeCapabilities captures runtime OS, probe privileges, and offline spool state of a node.
