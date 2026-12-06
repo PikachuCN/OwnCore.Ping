@@ -259,3 +259,185 @@ func TestAgentWSProtocolAndSpoolReplay(t *testing.T) {
 		t.Fatalf("expected spool drained to 0 after replay ack, got %d", runner.spool.PendingCount())
 	}
 }
+
+func TestPreparePlatformUninstallRefusesManualTestBinary(t *testing.T) {
+	ack, cleanup := preparePlatformUninstall(protocol.UninstallCmd{
+		CommandID: "u-manual-1",
+		KeepData:  false,
+	})
+	if ack.Accepted || cleanup != nil {
+		t.Fatalf("expected test binary to refuse auto-uninstall, got ack=%+v cleanup!=nil:%v", ack, cleanup != nil)
+	}
+	if ack.InstallType == "" || ack.Error == "" {
+		t.Fatalf("expected informative decline reason, got %+v", ack)
+	}
+}
+
+type agentPipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newAgentPipeListener() *agentPipeListener {
+	return &agentPipeListener{
+		ch:     make(chan net.Conn, 8),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *agentPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *agentPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *agentPipeListener) Addr() net.Addr { return agentPipeAddr("inmem") }
+
+func (l *agentPipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	select {
+	case l.ch <- c2:
+		return c1, nil
+	case <-l.closed:
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type agentPipeAddr string
+
+func (a agentPipeAddr) Network() string { return "pipe" }
+func (a agentPipeAddr) String() string  { return string(a) }
+
+func TestAgentHandleUninstallSendsAckStopsAndRunsPostCleanup(t *testing.T) {
+	ln := newAgentPipeListener()
+	ackCh := make(chan protocol.UninstallAck, 2)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws/node", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		ctx := r.Context()
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var env protocol.Envelope
+			if json.Unmarshal(raw, &env) != nil {
+				continue
+			}
+			if env.Type == protocol.MsgUninstallAck {
+				if ack, dErr := protocol.DecodePayload[protocol.UninstallAck](env); dErr == nil {
+					ackCh <- ack
+				}
+			}
+		}
+	})
+	httpSrv := &http.Server{Handler: mux}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() {
+		_ = httpSrv.Close()
+		_ = ln.Close()
+	}()
+
+	httpClient := &http.Client{
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clientConn, _, err := websocket.Dial(ctx, "ws://inmem/ws/node", &websocket.DialOptions{
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		t.Fatalf("dial inmem ws: %v", err)
+	}
+	defer clientConn.Close(websocket.StatusNormalClosure, "")
+
+	runner, err := newAgentRunner(agentConfig{
+		ServerURL:  "ws://inmem/ws/node",
+		Token:      "tok-uninstall",
+		Mode:       model.RoleAgent,
+		SpoolDir:   t.TempDir(),
+		SpoolMaxMB: 4,
+		PublicIP:   "1.1.1.1",
+	})
+	if err != nil {
+		t.Fatalf("newAgentRunner: %v", err)
+	}
+	defer runner.Close()
+	runner.nodeID = "node-uninstall-1"
+
+	stoppedCh := make(chan struct{})
+	runner.setRunCancel(func() {
+		select {
+		case <-stoppedCh:
+		default:
+			close(stoppedCh)
+		}
+	})
+
+	cleanupRan := false
+	runner.uninstallFn = func(cmd protocol.UninstallCmd) (protocol.UninstallAck, func()) {
+		return protocol.UninstallAck{
+				CommandID:   cmd.CommandID,
+				Accepted:    true,
+				InstallType: "systemd",
+				Message:     "mock scheduled",
+			}, func() {
+				cleanupRan = true
+			}
+	}
+
+	sess := &wsSession{conn: clientConn}
+	env, err := protocol.NewEnvelope(protocol.MsgUninstall, "cmd-u-1", protocol.UninstallCmd{
+		CommandID: "cmd-u-1",
+		KeepData:  true,
+	})
+	if err != nil {
+		t.Fatalf("new envelope: %v", err)
+	}
+	runner.handleEnvelope(ctx, sess, env)
+
+	select {
+	case ack := <-ackCh:
+		if !ack.Accepted || ack.CommandID != "cmd-u-1" || ack.NodeID != "node-uninstall-1" || ack.InstallType != "systemd" {
+			t.Fatalf("unexpected ack: %+v", ack)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for uninstall_ack")
+	}
+
+	select {
+	case <-stoppedCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for runner stop after uninstall acceptance")
+	}
+
+	if !runner.isUninstalling() {
+		t.Fatalf("expected runner.isUninstalling() == true")
+	}
+	runner.RunPostStopUninstall()
+	if !cleanupRan {
+		t.Fatalf("expected post-stop uninstall cleanup function to execute")
+	}
+}

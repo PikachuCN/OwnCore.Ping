@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"owncore.ping/internal/geo"
+	"owncore.ping/internal/hub"
 	"owncore.ping/internal/model"
 	"owncore.ping/internal/network"
 	"owncore.ping/internal/store"
@@ -548,6 +549,65 @@ func (s *Server) handleAdminRotateNodeToken(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":    id,
 		"token": plainToken,
+	})
+}
+
+func (s *Server) handleAdminUninstallNode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == model.DefaultCenterNodeID {
+		writeError(w, http.StatusBadRequest, "主控本机节点不可卸载")
+		return
+	}
+
+	node, err := s.store.GetNode(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || node == nil {
+		writeError(w, http.StatusNotFound, "未找到监控节点")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "查询监控节点失败")
+		return
+	}
+
+	var req struct {
+		KeepData   bool `json:"keepData"`
+		DeleteNode bool `json:"deleteNode"`
+	}
+	if r.Body != nil {
+		_ = decodeJSONBody(r, &req)
+	}
+
+	if s.hub == nil || !s.hub.IsNodeConnected(id) {
+		writeError(w, http.StatusConflict, "节点当前处于离线状态，无法下发远程卸载指令，请复制一键卸载代码在被控机执行")
+		return
+	}
+
+	ack, err := s.hub.DispatchUninstall(ctx, id, req.KeepData)
+	if errors.Is(err, hub.ErrNodeNotConnected) {
+		writeError(w, http.StatusConflict, "节点当前处于离线状态，无法下发远程卸载指令，请复制一键卸载代码在被控机执行")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "下发远程卸载指令失败: "+err.Error())
+		return
+	}
+
+	deleted := false
+	if ack.Accepted && req.DeleteNode {
+		if delErr := s.store.DeleteNode(ctx, id); delErr == nil {
+			deleted = true
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodeId":      id,
+		"commandId":   ack.CommandID,
+		"accepted":    ack.Accepted,
+		"deleted":     deleted,
+		"installType": ack.InstallType,
+		"message":     ack.Message,
+		"error":       ack.Error,
 	})
 }
 

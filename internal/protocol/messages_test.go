@@ -51,3 +51,38 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 		t.Fatalf("decoded batch mismatch: %+v", decodedBatch)
 	}
 }
+
+func TestUninstallEnvelopeRoundTrip(t *testing.T) {
+	cmdEnv, err := NewEnvelope(MsgUninstall, "u-1", UninstallCmd{
+		CommandID: "u-1",
+		KeepData:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope uninstall failed: %v", err)
+	}
+	cmd, err := DecodePayload[UninstallCmd](cmdEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload UninstallCmd failed: %v", err)
+	}
+	if cmd.CommandID != "u-1" || !cmd.KeepData {
+		t.Fatalf("unexpected UninstallCmd: %+v", cmd)
+	}
+
+	ackEnv, err := NewEnvelope(MsgUninstallAck, "u-1", UninstallAck{
+		CommandID:   "u-1",
+		NodeID:      "node-1",
+		Accepted:    true,
+		InstallType: "systemd",
+		Message:     "scheduled",
+	})
+	if err != nil {
+		t.Fatalf("NewEnvelope uninstall_ack failed: %v", err)
+	}
+	ack, err := DecodePayload[UninstallAck](ackEnv)
+	if err != nil {
+		t.Fatalf("DecodePayload UninstallAck failed: %v", err)
+	}
+	if ack.CommandID != "u-1" || !ack.Accepted || ack.InstallType != "systemd" {
+		t.Fatalf("unexpected UninstallAck: %+v", ack)
+	}
+}

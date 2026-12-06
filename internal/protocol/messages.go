@@ -17,11 +17,13 @@ const (
 	MsgProbeBatch  = "probe_batch"
 	MsgBatchAck    = "batch_ack"
 	MsgHostMetric  = "host_metric"
-	MsgRunTrace    = "run_trace"
-	MsgTraceResult = "trace_result"
-	MsgPing        = "ping"
-	MsgPong        = "pong"
-	MsgError       = "error"
+	MsgRunTrace     = "run_trace"
+	MsgTraceResult  = "trace_result"
+	MsgUninstall    = "uninstall"
+	MsgUninstallAck = "uninstall_ack"
+	MsgPing         = "ping"
+	MsgPong         = "pong"
+	MsgError        = "error"
 )
 
 // Envelope wraps every JSON-over-WebSocket frame exchanged between Center and nodes.
@@ -159,6 +161,22 @@ type TraceResultMsg struct {
 	NodeID    string                   `json:"nodeId,omitempty"`
 	Snapshot  model.TracerouteSnapshot `json:"snapshot"`
 	Error     string                   `json:"error,omitempty"`
+}
+
+// UninstallCmd requests an online Probe/Agent to cleanly stop and remove its standard installation.
+type UninstallCmd struct {
+	CommandID string `json:"commandId"`
+	KeepData  bool   `json:"keepData,omitempty"`
+}
+
+// UninstallAck reports whether the Probe/Agent accepted and scheduled local self-uninstall.
+type UninstallAck struct {
+	CommandID   string `json:"commandId"`
+	NodeID      string `json:"nodeId,omitempty"`
+	Accepted    bool   `json:"accepted"`
+	InstallType string `json:"installType,omitempty"` // "systemd", "windows_task", "docker", "manual", "unsupported"
+	Message     string `json:"message,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 // ErrorMsg carries protocol-level error feedback over WebSocket.

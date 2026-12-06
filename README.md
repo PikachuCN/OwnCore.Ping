@@ -122,7 +122,8 @@ OWNCORE_ADMIN_USER=admin OWNCORE_ADMIN_PASS=ChangeMe2026! docker compose up -d -
 ## 接入远端探针与目标机 Agent
 
 1. 登录 `/admin` -> **探针与 Agent** -> 点击**新增节点**，选择角色（`probe` / `agent` / `both`）并填写节点地域与经纬度。
-2. 创建完成后在弹窗中直接复制对应平台的部署命令（Linux systemd / Windows PowerShell / Docker）。一键安装脚本默认直接从 GitHub Releases（`https://github.com/PikachuCN/OwnCore.Ping/releases`）拉取对应架构预编译二进制并自动校验 `SHA256SUMS.txt`（支持指定版本、配置 GitHub 加速代理，或在离线内网环境切换为主控本地 `/downloads` 目录）；Docker Compose 默认使用 `ghcr.io/pikachucn/owncore-agent` 多架构镜像。也可手动运行：
+2. 创建完成后在弹窗中直接复制对应平台的部署命令（Linux systemd / Windows PowerShell / Docker）。一键安装脚本默认直接从 GitHub Releases（`https://github.com/PikachuCN/OwnCore.Ping/releases`）拉取对应架构预编译二进制并自动校验 `SHA256SUMS.txt`（支持指定版本、配置 GitHub 加速代理，或在离线内网环境切换为主控本地 `/downloads` 目录）；Docker Compose 默认使用 `ghcr.io/pikachucn/owncore-agent` 多架构镜像。
+3. 需要下线或卸载节点时，可在 `/admin` -> **探针与 Agent** 页面点击节点行的**卸载**按钮向在线标准安装节点下发远程一键卸载指令，或点击**一键卸载代码**复制 Linux systemd（`/api/uninstall/agent.sh`）、Windows PowerShell（`/api/uninstall/agent.ps1`）、离线直执行代码及 Docker 清理命令。也可手动运行：
 
 ```bash
 # 远端探测点模式（含断网本地 Spool 缓冲）

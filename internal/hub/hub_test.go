@@ -439,9 +439,39 @@ drainSSE:
 		}
 	}
 
-	// 9. Disconnect node from center.
+	// 9. Dispatch remote uninstall command and verify UninstallAck roundtrip.
+	uninstallDone := make(chan protocol.UninstallAck, 1)
+	uninstallErrCh := make(chan error, 1)
+	go func() {
+		ack, dErr := h.DispatchUninstall(ctx, node.ID, true)
+		uninstallDone <- ack
+		uninstallErrCh <- dErr
+	}()
+
+	uEnv := readEnvOfType(t, ctx, conn, protocol.MsgUninstall)
+	uCmd, err := protocol.DecodePayload[protocol.UninstallCmd](uEnv)
+	if err != nil || uCmd.CommandID == "" || !uCmd.KeepData {
+		t.Fatalf("unexpected uninstall cmd: %+v err=%v", uCmd, err)
+	}
+	sendEnv(t, ctx, conn, protocol.MsgUninstallAck, uCmd.CommandID, protocol.UninstallAck{
+		CommandID:   uCmd.CommandID,
+		Accepted:    true,
+		InstallType: "systemd",
+		Message:     "scheduled",
+	})
+
+	uAck := <-uninstallDone
+	uErr := <-uninstallErrCh
+	if uErr != nil || !uAck.Accepted || uAck.InstallType != "systemd" || uAck.NodeID != node.ID {
+		t.Fatalf("unexpected uninstall ack: %+v err=%v", uAck, uErr)
+	}
+
+	// 10. Disconnect node from center and confirm DispatchUninstall reports ErrNodeNotConnected.
 	h.DisconnectNode(node.ID)
 	if h.IsNodeConnected(node.ID) {
 		t.Fatalf("expected node %s to be disconnected", node.ID)
+	}
+	if _, offErr := h.DispatchUninstall(ctx, node.ID, false); !errors.Is(offErr, ErrNodeNotConnected) {
+		t.Fatalf("expected ErrNodeNotConnected for offline node, got %v", offErr)
 	}
 }

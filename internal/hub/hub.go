@@ -47,6 +47,7 @@ type nodeConn struct {
 	node        model.MonitorNode
 	conn        *websocket.Conn
 	sendCh      chan []byte
+	closedCh    chan struct{}
 	remoteIP    string
 	connectedAt time.Time
 	closeOnce   sync.Once
@@ -64,6 +65,9 @@ func (nc *nodeConn) enqueue(raw []byte) bool {
 
 func (nc *nodeConn) close(code websocket.StatusCode, reason string) {
 	nc.closeOnce.Do(func() {
+		if nc.closedCh != nil {
+			close(nc.closedCh)
+		}
 		if nc.cancel != nil {
 			nc.cancel()
 		}
@@ -86,16 +90,20 @@ type Hub struct {
 	conns    map[string]*nodeConn
 	sseMu    sync.RWMutex
 	sseSubs  map[string]*SSESubscriber
+
+	uninstallMu      sync.Mutex
+	uninstallWaiters map[string]chan protocol.UninstallAck
 }
 
 // New creates a new Hub wired to the SQLite store, optional GeoIP resolver, and optional alert engine.
 func New(st *store.Store, geoResolver *geo.Resolver, alertEngine *alert.Engine) *Hub {
 	h := &Hub{
-		store:       st,
-		geo:         geoResolver,
-		alertEngine: alertEngine,
-		conns:       make(map[string]*nodeConn),
-		sseSubs:     make(map[string]*SSESubscriber),
+		store:            st,
+		geo:              geoResolver,
+		alertEngine:      alertEngine,
+		conns:            make(map[string]*nodeConn),
+		sseSubs:          make(map[string]*SSESubscriber),
+		uninstallWaiters: make(map[string]chan protocol.UninstallAck),
 	}
 	h.configVersion.Store(1)
 	return h
@@ -280,6 +288,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		node:        *node,
 		conn:        wsConn,
 		sendCh:      make(chan []byte, 64),
+		closedCh:    make(chan struct{}),
 		remoteIP:    remoteIP,
 		connectedAt: time.Now().UTC(),
 		cancel:      cancel,
@@ -411,6 +420,8 @@ func (h *Hub) handleEnvelope(ctx context.Context, nc *nodeConn, env protocol.Env
 		h.handleHostMetric(ctx, nc, env)
 	case protocol.MsgTraceResult:
 		h.handleTraceResult(ctx, nc, env)
+	case protocol.MsgUninstallAck:
+		h.handleUninstallAck(nc, env)
 	case protocol.MsgPing:
 		h.sendEnvelope(nc, protocol.MsgPong, env.RequestID, map[string]int64{"serverTime": time.Now().UTC().Unix()})
 	case protocol.MsgPong:
@@ -841,6 +852,116 @@ func (h *Hub) DispatchRunTrace(ctx context.Context, srv model.ServerTarget, targ
 		}
 	}
 	return cmdID, dispatched
+}
+
+// DispatchUninstall sends a remote self-uninstall command to an online node and waits briefly for its UninstallAck.
+func (h *Hub) DispatchUninstall(ctx context.Context, nodeID string, keepData bool) (protocol.UninstallAck, error) {
+	h.mu.RLock()
+	nc, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok || nc == nil {
+		return protocol.UninstallAck{}, ErrNodeNotConnected
+	}
+
+	cmdID := randomHexID("uninstall")
+	waitCh := make(chan protocol.UninstallAck, 1)
+	h.uninstallMu.Lock()
+	h.uninstallWaiters[cmdID] = waitCh
+	h.uninstallMu.Unlock()
+	defer func() {
+		h.uninstallMu.Lock()
+		delete(h.uninstallWaiters, cmdID)
+		h.uninstallMu.Unlock()
+	}()
+
+	cmd := protocol.UninstallCmd{
+		CommandID: cmdID,
+		KeepData:  keepData,
+	}
+	if !h.sendEnvelope(nc, protocol.MsgUninstall, cmdID, cmd) {
+		return protocol.UninstallAck{
+			CommandID: cmdID,
+			NodeID:    nodeID,
+			Accepted:  false,
+			Error:     "节点下发队列已满，请稍后重试",
+		}, errors.New("node send queue is full")
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case ack := <-waitCh:
+		if ack.CommandID == "" {
+			ack.CommandID = cmdID
+		}
+		if ack.NodeID == "" {
+			ack.NodeID = nodeID
+		}
+		return ack, nil
+	case <-nc.closedCh:
+		select {
+		case ack := <-waitCh:
+			if ack.CommandID == "" {
+				ack.CommandID = cmdID
+			}
+			if ack.NodeID == "" {
+				ack.NodeID = nodeID
+			}
+			return ack, nil
+		default:
+		}
+		return protocol.UninstallAck{
+			CommandID:   cmdID,
+			NodeID:      nodeID,
+			Accepted:    false,
+			InstallType: "disconnected",
+			Error:       "等待节点卸载回执期间连接已断开，请确认被控机服务状态或复制一键卸载命令清理",
+		}, nil
+	case <-ctx.Done():
+		return protocol.UninstallAck{
+			CommandID: cmdID,
+			NodeID:    nodeID,
+			Accepted:  false,
+			Error:     ctx.Err().Error(),
+		}, ctx.Err()
+	case <-timer.C:
+		return protocol.UninstallAck{
+			CommandID:   cmdID,
+			NodeID:      nodeID,
+			Accepted:    false,
+			InstallType: "unsupported",
+			Error:       "远端节点未响应远程卸载指令（可能是旧版本 Agent 尚未支持），请复制下方一键卸载命令在被控机执行",
+		}, nil
+	}
+}
+
+func (h *Hub) handleUninstallAck(nc *nodeConn, env protocol.Envelope) {
+	ack, err := protocol.DecodePayload[protocol.UninstallAck](env)
+	if err != nil {
+		return
+	}
+	if ack.NodeID == "" {
+		ack.NodeID = nc.nodeID
+	}
+	if ack.CommandID == "" {
+		ack.CommandID = env.RequestID
+	}
+	if ack.CommandID == "" {
+		return
+	}
+	h.uninstallMu.Lock()
+	ch, ok := h.uninstallWaiters[ack.CommandID]
+	if ok {
+		delete(h.uninstallWaiters, ack.CommandID)
+	}
+	h.uninstallMu.Unlock()
+	if ok {
+		select {
+		case ch <- ack:
+		default:
+		}
+	}
 }
 
 // EnrichTraceroute populates missing hop GeoIP/ASN/carrier info, country path, backbone tags,

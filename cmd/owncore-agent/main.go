@@ -101,6 +101,10 @@ func main() {
 		Version, cfg.Mode, runner.wsURL, cfg.SpoolDir, cfg.SpoolMaxMB)
 
 	runner.Run(ctx)
+	if cErr := runner.Close(); cErr != nil {
+		log.Printf("agent cleanup warning: %v", cErr)
+	}
+	runner.RunPostStopUninstall()
 	log.Printf("owncore-agent stopped cleanly")
 }
 
@@ -220,6 +224,15 @@ type agentRunner struct {
 	hostConfigChangedCh chan struct{}
 	replayCh            chan struct{}
 	traceSem            chan struct{}
+
+	runCancelMu sync.Mutex
+	runCancel   context.CancelFunc
+
+	uninstallOnce     sync.Once
+	postStopMu        sync.Mutex
+	uninstalling      bool
+	postStopUninstall func()
+	uninstallFn       func(cmd protocol.UninstallCmd) (protocol.UninstallAck, func())
 }
 
 func newAgentRunner(cfg agentConfig) (*agentRunner, error) {
@@ -292,12 +305,19 @@ func (r *agentRunner) canReportHost() bool {
 }
 
 // Run starts the WebSocket reconnect loop, probe loop, spool replay loop, and host telemetry loop,
-// blocking until ctx is canceled.
+// blocking until ctx is canceled or a remote uninstall triggers clean shutdown.
 func (r *agentRunner) Run(ctx context.Context) {
+	runCtx, runCancel := context.WithCancel(ctx)
+	r.setRunCancel(runCancel)
+	defer func() {
+		r.setRunCancel(nil)
+		runCancel()
+	}()
+
 	// Detect public egress IP with a short bounded wait before opening the first WS session
 	// so the very first Hello carries the real egress IP without blocking offline startups.
 	if r.cfg.PublicIP == "" {
-		r.refreshPublicIP(ctx, startupPublicIPWait)
+		r.refreshPublicIP(runCtx, startupPublicIPWait)
 	}
 
 	var wg sync.WaitGroup
@@ -306,7 +326,7 @@ func (r *agentRunner) Run(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.publicIPLoop(ctx)
+			r.publicIPLoop(runCtx)
 		}()
 	}
 
@@ -314,13 +334,13 @@ func (r *agentRunner) Run(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.probeLoop(ctx)
+			r.probeLoop(runCtx)
 		}()
 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.replayLoop(ctx)
+			r.replayLoop(runCtx)
 		}()
 	}
 
@@ -328,12 +348,27 @@ func (r *agentRunner) Run(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.hostMetricLoop(ctx)
+			r.hostMetricLoop(runCtx)
 		}()
 	}
 
-	r.connectionLoop(ctx)
+	r.connectionLoop(runCtx)
 	wg.Wait()
+}
+
+func (r *agentRunner) setRunCancel(cancel context.CancelFunc) {
+	r.runCancelMu.Lock()
+	r.runCancel = cancel
+	r.runCancelMu.Unlock()
+}
+
+func (r *agentRunner) requestStop() {
+	r.runCancelMu.Lock()
+	cancel := r.runCancel
+	r.runCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (r *agentRunner) connectionLoop(ctx context.Context) {
@@ -495,6 +530,14 @@ func (r *agentRunner) handleEnvelope(ctx context.Context, sess *wsSession, env p
 		}
 		go r.executeOnDemandTrace(ctx, sess, env.RequestID, cmd)
 
+	case protocol.MsgUninstall:
+		cmd, err := protocol.DecodePayload[protocol.UninstallCmd](env)
+		if err != nil {
+			log.Printf("decode uninstall error: %v", err)
+			return
+		}
+		go r.handleUninstall(ctx, sess, env.RequestID, cmd)
+
 	case protocol.MsgPing:
 		if pong, err := protocol.NewEnvelope(protocol.MsgPong, env.RequestID, nil); err == nil {
 			_ = sess.send(ctx, pong)
@@ -595,8 +638,8 @@ func (r *agentRunner) probeLoop(ctx context.Context) {
 
 		samples, traces := r.prober.ProbeTargets(ctx, cfg.Targets, opts, concurrency)
 		if ctx.Err() != nil {
-			// Still spool completed samples on shutdown if any exist.
-			if len(samples) > 0 || len(traces) > 0 {
+			// Still spool completed samples on normal shutdown if any exist, unless uninstalling.
+			if !r.isUninstalling() && (len(samples) > 0 || len(traces) > 0) {
 				batch := protocol.ProbeBatch{
 					BatchID:     newBatchID(),
 					NodeID:      r.getNodeID(),

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Cpu,
   Edit3,
@@ -10,12 +11,14 @@ import {
   Plus,
   Terminal,
   Trash2,
+  Unplug,
 } from 'lucide-react'
 import { api } from '../../api/client'
 import { CountryBadge } from '../../components/CountryBadge'
 import {
   Badge,
   Button,
+  CheckBox,
   EmptyState,
   FieldInput,
   FieldSelect,
@@ -26,7 +29,11 @@ import {
   SurfaceCard,
   cn,
 } from '../../components/ui'
-import type { GeoInfo, MonitorNode } from '../../types/api'
+import type {
+  GeoInfo,
+  MonitorNode,
+  UninstallNodeResponse,
+} from '../../types/api'
 import {
   extractErrorMessage,
   formatBytes,
@@ -102,8 +109,28 @@ interface AdminNodesPageProps {
 
 type InstallTab = 'linux' | 'windows' | 'docker'
 type DownloadSource = 'github' | 'local'
+type UninstallCmdStyle = 'script' | 'inline'
 
 const GITHUB_RELEASES_URL = 'https://github.com/PikachuCN/OwnCore.Ping/releases'
+
+function formatUninstallInstallType(installType?: string): string {
+  switch ((installType ?? '').toLowerCase()) {
+    case 'systemd':
+      return 'Linux systemd'
+    case 'windows_task':
+      return 'Windows 计划任务'
+    case 'docker':
+      return 'Docker 容器'
+    case 'manual':
+      return '手动运行'
+    case 'unsupported':
+      return '旧版 Agent'
+    case 'disconnected':
+      return '连接已断开'
+    default:
+      return installType || '未知环境'
+  }
+}
 
 function normalizeReleaseTag(raw: string): string {
   const trimmed = raw.trim()
@@ -140,6 +167,21 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080',
   )
   const [copiedCmd, setCopiedCmd] = useState(false)
+
+  // One-Click Uninstall Modal (supports both remote uninstall for a node & generic uninstall commands)
+  const [uninstallModal, setUninstallModal] = useState<{
+    node: MonitorNode | null
+  } | null>(null)
+  const [uninstallTab, setUninstallTab] = useState<InstallTab>('linux')
+  const [uninstallCmdStyle, setUninstallCmdStyle] =
+    useState<UninstallCmdStyle>('script')
+  const [uninstallKeepData, setUninstallKeepData] = useState(false)
+  const [uninstallDeleteNode, setUninstallDeleteNode] = useState(true)
+  const [confirmRemoteUninstall, setConfirmRemoteUninstall] = useState(false)
+  const [uninstalling, setUninstalling] = useState(false)
+  const [uninstallResult, setUninstallResult] =
+    useState<UninstallNodeResponse | null>(null)
+  const [copiedUninstallCmd, setCopiedUninstallCmd] = useState(false)
 
   const loadNodes = async () => {
     try {
@@ -245,7 +287,13 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
   }
 
   const handleDelete = async (node: MonitorNode) => {
-    if (!window.confirm(`确定删除节点「${node.name}」？`)) return
+    if (
+      !window.confirm(
+        `确定删除节点「${node.name}」？\n仅会移除主控端记录；如需一并停止并清理被控机程序，请使用「卸载」功能。`,
+      )
+    ) {
+      return
+    }
     try {
       await api.deleteNode(node.id)
       onNotify('info', `已删除节点「${node.name}」`)
@@ -253,6 +301,135 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
       onMutated()
     } catch (err) {
       onNotify('error', '删除节点失败', extractErrorMessage(err))
+    }
+  }
+
+  const openUninstallModal = (node: MonitorNode | null) => {
+    const os = (node?.capabilities?.os ?? node?.hostMeta?.os ?? '').toLowerCase()
+    setUninstallTab(os.includes('win') ? 'windows' : 'linux')
+    setUninstallCmdStyle('script')
+    setUninstallKeepData(false)
+    setUninstallDeleteNode(true)
+    setConfirmRemoteUninstall(false)
+    setUninstalling(false)
+    setUninstallResult(null)
+    setCopiedUninstallCmd(false)
+    setUninstallModal({ node })
+  }
+
+  const handleRemoteUninstall = async () => {
+    const node = uninstallModal?.node
+    if (!node) return
+    setUninstalling(true)
+    setUninstallResult(null)
+    try {
+      const res = await api.uninstallNode(node.id, {
+        keepData: uninstallKeepData,
+        deleteNode: uninstallDeleteNode,
+      })
+      setUninstallResult(res)
+      setConfirmRemoteUninstall(false)
+      if (res.accepted) {
+        onNotify(
+          'success',
+          `已向节点「${node.name}」下发远程卸载指令`,
+          res.deleted
+            ? '远端服务正在自动清理，节点记录已从主控移除'
+            : res.message || '远端服务正在自动停止并清理安装文件',
+        )
+        await loadNodes()
+        onMutated()
+      } else {
+        if (res.installType === 'docker') {
+          setUninstallTab('docker')
+        }
+        onNotify(
+          'warning',
+          '远端节点未执行自动卸载',
+          res.error || '请复制下方一键卸载代码在被控机终端执行',
+        )
+      }
+    } catch (err) {
+      setConfirmRemoteUninstall(false)
+      onNotify('error', '远程卸载失败', extractErrorMessage(err))
+    } finally {
+      setUninstalling(false)
+    }
+  }
+
+  const buildUninstallCommand = (
+    node: MonitorNode | null,
+    tab: InstallTab,
+    style: UninstallCmdStyle,
+    keepData: boolean,
+  ): string => {
+    const cleanBase = centerBaseUrl.replace(/\/+$/, '')
+    const querySuffix = keepData ? '?keep_data=1' : ''
+
+    if (tab === 'linux') {
+      if (style === 'script') {
+        return `curl -fsSL "${cleanBase}/api/uninstall/agent.sh${querySuffix}" | sudo bash`
+      }
+      const dataStep = keepData
+        ? '# 已保留本地缓冲目录 /var/lib/owncore-agent'
+        : 'rm -rf /var/lib/owncore-agent'
+      return `sudo bash -c '
+systemctl stop owncore-agent.service 2>/dev/null || true
+systemctl disable owncore-agent.service 2>/dev/null || true
+rm -f /etc/systemd/system/owncore-agent.service
+systemctl daemon-reload 2>/dev/null || true
+systemctl reset-failed owncore-agent.service 2>/dev/null || true
+pkill -x owncore-agent 2>/dev/null || true
+rm -f /usr/local/bin/owncore-agent /usr/local/bin/owncore-agent.tmp /usr/local/bin/owncore-agent.sha256.tmp
+${dataStep}
+echo "[OwnCore.Ping] Uninstall complete."
+'`
+    }
+
+    if (tab === 'windows') {
+      if (style === 'script') {
+        return `irm "${cleanBase}/api/uninstall/agent.ps1${querySuffix}" | iex`
+      }
+      const dataStep = keepData
+        ? `$Dir = Join-Path $env:ProgramData "OwnCore.Ping"
+Remove-Item -Force (Join-Path $Dir "owncore-agent.exe"),(Join-Path $Dir "owncore-agent.exe.tmp"),(Join-Path $Dir "owncore-agent.exe.sha256.tmp") -ErrorAction SilentlyContinue`
+        : `Remove-Item -Recurse -Force (Join-Path $env:ProgramData "OwnCore.Ping") -ErrorAction SilentlyContinue`
+      return `Stop-ScheduledTask -TaskName "OwnCorePingAgent" -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName "OwnCorePingAgent" -Confirm:$false -ErrorAction SilentlyContinue
+Get-Process -Name "owncore-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+${dataStep}
+Write-Host "[OwnCore.Ping] Uninstall complete."`
+    }
+
+    const containerName = node
+      ? `owncore-agent-${node.id.slice(0, 8)}`
+      : 'owncore-agent'
+    const lines = [
+      '# 停止并移除探针 / Agent 容器',
+      `docker rm -f ${containerName}`,
+      '',
+      '# 若通过 Docker Compose 部署，可在对应编排目录执行：',
+      'docker compose down --remove-orphans',
+    ]
+    if (!keepData) {
+      lines.push(
+        '',
+        '# 如需同时清理本地 Spool 缓冲目录与镜像（可选）：',
+        '# rm -rf ./spool && docker rmi ghcr.io/pikachucn/owncore-agent:latest',
+      )
+    }
+    return lines.join('\n')
+  }
+
+  const copyUninstallCommand = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedUninstallCmd(true)
+      window.setTimeout(() => setCopiedUninstallCmd(false), 2000)
+      onNotify('success', '卸载命令已复制到剪贴板')
+    } catch (err) {
+      onNotify('error', '复制失败', extractErrorMessage(err))
     }
   }
 
@@ -332,12 +509,22 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
       <PageHeader
         step="03"
         title="远端探针与主机 Agent"
-        description="管理分布式远端探测点（Probe）与目标主机监控节点（Agent / Both），支持一键生成 Linux / Windows / Docker 部署命令"
+        description="管理分布式远端探测点（Probe）与目标主机监控节点（Agent / Both），支持一键生成 Linux / Windows / Docker 部署与卸载命令"
         actions={
-          <Button variant="accent" size="sm" onClick={openCreate}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>新增探针 / Agent</span>
-          </Button>
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openUninstallModal(null)}
+            >
+              <Unplug className="h-3.5 w-3.5" />
+              <span>一键卸载代码</span>
+            </Button>
+            <Button variant="accent" size="sm" onClick={openCreate}>
+              <Plus className="h-3.5 w-3.5" />
+              <span>新增探针 / Agent</span>
+            </Button>
+          </>
         }
       />
 
@@ -360,7 +547,7 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[1020px] border-collapse text-left text-xs">
               <thead className="bg-[#F4F4F6]/90 dark:bg-[#141418]/90">
                 <tr className="border-b border-zinc-200/80 text-[11px] font-medium text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
                   <th className="px-4 py-2">节点名称 / 角色</th>
@@ -566,6 +753,16 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
                               <Button
                                 variant="ghost"
                                 size="xs"
+                                title="远程一键卸载或复制卸载代码"
+                                onClick={() => openUninstallModal(node)}
+                                className="hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                              >
+                                <Unplug className="h-3.5 w-3.5" />
+                                <span>卸载</span>
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
                                 title="重置接入 Token"
                                 onClick={() => void handleRotateToken(node)}
                               >
@@ -577,6 +774,7 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
                           <Button
                             variant="ghost"
                             size="xs"
+                            title="编辑节点信息"
                             onClick={() => openEdit(node)}
                           >
                             <Edit3 className="h-3.5 w-3.5" />
@@ -585,6 +783,7 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
                             <Button
                               variant="ghost"
                               size="xs"
+                              title="仅删除主控节点记录"
                               onClick={() => void handleDelete(node)}
                               className="text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
                             >
@@ -700,9 +899,28 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
         maxWidthClass="max-w-2xl"
         onClose={() => setInstallModal(null)}
         footer={
-          <Button variant="secondary" size="sm" onClick={() => setInstallModal(null)}>
-            关闭
-          </Button>
+          <div className="flex w-full items-center justify-between gap-2">
+            {installModal ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  const targetNode = installModal.node
+                  setInstallModal(null)
+                  openUninstallModal(targetNode)
+                }}
+                className="text-zinc-600 hover:bg-rose-500/10 hover:text-rose-600 dark:text-zinc-400 dark:hover:text-rose-400"
+              >
+                <Unplug className="h-3.5 w-3.5" />
+                <span>查看卸载代码</span>
+              </Button>
+            ) : (
+              <span />
+            )}
+            <Button variant="secondary" size="sm" onClick={() => setInstallModal(null)}>
+              关闭
+            </Button>
+          </div>
         }
       >
         {installModal && (
@@ -865,6 +1083,277 @@ export function AdminNodesPage({ onMutated, onNotify }: AdminNodesPageProps) {
                 installTab,
               )}
             </pre>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* One-Click Uninstall & Cleanup Modal */}
+      <ModalDialog
+        open={Boolean(uninstallModal)}
+        title={
+          uninstallModal?.node
+            ? `一键卸载节点 · ${uninstallModal.node.name}`
+            : '探针 / Agent 一键卸载代码'
+        }
+        subtitle={
+          uninstallModal?.node
+            ? '支持向在线标准安装节点下发远程自卸载指令，或复制下方平台卸载代码在被控机执行'
+            : '在被控节点终端执行下方命令，自动停止服务并清理 owncore-agent 程序与缓存目录'
+        }
+        maxWidthClass="max-w-2xl"
+        onClose={() => setUninstallModal(null)}
+        footer={
+          <Button variant="secondary" size="sm" onClick={() => setUninstallModal(null)}>
+            关闭
+          </Button>
+        }
+      >
+        {uninstallModal && (
+          <div className="space-y-4">
+            {/* Section 1: Remote One-Click Uninstall (only when opened for a specific node) */}
+            {uninstallModal.node && (() => {
+              const targetNode = uninstallModal.node
+              const liveNode = nodes.find((n) => n.id === targetNode.id) ?? targetNode
+              const isDeleted = Boolean(uninstallResult?.deleted)
+              const isOnline = !isDeleted && liveNode.status === 'online'
+              const isAccepted = Boolean(uninstallResult?.accepted)
+              return (
+                <div className="space-y-3 rounded-xl border border-rose-500/20 bg-rose-500/[0.04] p-3.5 dark:border-rose-400/20 dark:bg-rose-500/[0.06]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Unplug className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                      <span className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100">
+                        远程一键卸载（实时下发）
+                      </span>
+                    </div>
+                    <Badge
+                      tone={isDeleted ? 'neutral' : isOnline ? 'emerald' : 'neutral'}
+                      dot
+                      size="xs"
+                    >
+                      {isDeleted ? '节点已删除' : isOnline ? '在线可执行' : '节点离线'}
+                    </Badge>
+                  </div>
+
+                  <p className="text-[11.5px] leading-relaxed text-zinc-600 dark:text-zinc-400">
+                    {isOnline
+                      ? '通过当前 WebSocket 长连接向被控节点下发自卸载指令，自动停止服务并清理标准路径下的程序与缓冲目录；适用于一键脚本安装的 Linux systemd 与 Windows 计划任务节点。Docker 容器或旧版 Agent 请使用下方一键卸载代码。'
+                      : '该节点当前未在线，无法下发远程卸载指令；请直接复制下方一键卸载代码在被控机终端执行。'}
+                  </p>
+
+                  <div className="flex flex-col gap-2 pt-0.5 text-[12px] text-zinc-700 dark:text-zinc-300">
+                    <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                      <CheckBox
+                        checked={uninstallDeleteNode}
+                        disabled={uninstalling || isAccepted}
+                        onToggle={() => setUninstallDeleteNode((v) => !v)}
+                        ariaLabel="卸载成功后同步删除主控节点记录"
+                      />
+                      <span>卸载指令生效后，同时从主控删除该节点记录</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                      <CheckBox
+                        checked={uninstallKeepData}
+                        disabled={uninstalling || isAccepted}
+                        onToggle={() => setUninstallKeepData((v) => !v)}
+                        ariaLabel="保留本地 Spool 断网缓冲目录"
+                      />
+                      <span>保留本地 Spool 断网缓冲数据（keep_data）</span>
+                    </label>
+                  </div>
+
+                  {uninstallResult && (
+                    <div
+                      className={cn(
+                        'flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[11.5px]',
+                        uninstallResult.accepted
+                          ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/25 dark:text-emerald-200'
+                          : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/25 dark:text-amber-300',
+                      )}
+                    >
+                      {uninstallResult.accepted ? (
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-0.5 leading-snug">
+                        <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                          <span>
+                            {uninstallResult.accepted
+                              ? '远程卸载指令已生效'
+                              : '远程自动卸载未执行'}
+                          </span>
+                          {uninstallResult.installType && (
+                            <Badge
+                              tone={uninstallResult.accepted ? 'emerald' : 'amber'}
+                              size="xs"
+                            >
+                              {formatUninstallInstallType(uninstallResult.installType)}
+                            </Badge>
+                          )}
+                          {uninstallResult.deleted && (
+                            <Badge tone="neutral" size="xs">
+                              已从主控删除
+                            </Badge>
+                          )}
+                        </div>
+                        <p>
+                          {uninstallResult.accepted
+                            ? uninstallResult.message ||
+                              '被控节点正在停止服务并清理安装文件。'
+                            : uninstallResult.error ||
+                              '请使用下方一键卸载代码手动执行清理。'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+                    {confirmRemoteUninstall ? (
+                      <>
+                        <span className="mr-auto text-[11.5px] font-medium text-rose-700 dark:text-rose-300">
+                          确认立即向「{targetNode.name}」下发远程卸载指令？此操作不可撤销。
+                        </span>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={uninstalling}
+                          onClick={() => setConfirmRemoteUninstall(false)}
+                        >
+                          取消
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="xs"
+                          loading={uninstalling}
+                          onClick={() => void handleRemoteUninstall()}
+                        >
+                          <Unplug className="h-3.5 w-3.5" />
+                          <span>确认远程卸载</span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={!isOnline || uninstalling || isAccepted}
+                        onClick={() => setConfirmRemoteUninstall(true)}
+                      >
+                        <Unplug className="h-3.5 w-3.5" />
+                        <span>
+                          {isAccepted ? '已下发卸载指令' : '一键远程卸载该节点'}
+                        </span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })()}
+
+            {/* Section 2: Copyable One-Click Uninstall Code */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100">
+                  一键卸载代码（支持离线 / Docker / 任意版本节点）
+                </div>
+                {!uninstallModal.node && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-zinc-600 select-none dark:text-zinc-400">
+                    <CheckBox
+                      checked={uninstallKeepData}
+                      onToggle={() => setUninstallKeepData((v) => !v)}
+                      ariaLabel="保留本地 Spool 缓冲目录"
+                    />
+                    <span>保留 Spool 缓冲目录</span>
+                  </label>
+                )}
+              </div>
+
+              {uninstallTab !== 'docker' && uninstallCmdStyle === 'script' && (
+                <div className="space-y-2">
+                  <FieldInput
+                    label="主控中心访问地址（用于拉取在线卸载脚本）"
+                    mono
+                    value={centerBaseUrl}
+                    onChange={(e) => setCenterBaseUrl(e.target.value)}
+                    placeholder="https://ping.example.com"
+                  />
+                  {isPrivateOrLoopbackAddress(centerBaseUrl) && (
+                    <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-400/25 dark:text-amber-300">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span className="leading-snug">
+                        当前主控地址为内网地址；若远端主机无法访问主控，可切换下方「离线代码」直接复制执行，无需联网拉取脚本。
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <SegmentedControl<InstallTab>
+                  size="sm"
+                  value={uninstallTab}
+                  onChange={setUninstallTab}
+                  className="max-w-full overflow-x-auto"
+                  options={[
+                    { value: 'linux', label: 'Linux systemd' },
+                    { value: 'windows', label: 'Windows PowerShell' },
+                    { value: 'docker', label: 'Docker Compose' },
+                  ]}
+                />
+
+                <div className="flex items-center gap-2">
+                  {uninstallTab !== 'docker' && (
+                    <SegmentedControl<UninstallCmdStyle>
+                      size="xs"
+                      value={uninstallCmdStyle}
+                      onChange={setUninstallCmdStyle}
+                      options={[
+                        { value: 'script', label: '在线脚本' },
+                        { value: 'inline', label: '离线代码' },
+                      ]}
+                    />
+                  )}
+                  <Button
+                    variant="accent"
+                    size="xs"
+                    onClick={() =>
+                      void copyUninstallCommand(
+                        buildUninstallCommand(
+                          uninstallModal.node,
+                          uninstallTab,
+                          uninstallCmdStyle,
+                          uninstallKeepData,
+                        ),
+                      )
+                    }
+                  >
+                    {copiedUninstallCmd ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>{copiedUninstallCmd ? '已复制' : '一键复制'}</span>
+                  </Button>
+                </div>
+              </div>
+
+              <pre className="font-mono-code overflow-x-auto rounded-xl border border-zinc-200/90 bg-zinc-950 p-3.5 text-[11.5px] leading-relaxed text-zinc-100 dark:border-white/[0.1] dark:bg-[#09090B]">
+                {buildUninstallCommand(
+                  uninstallModal.node,
+                  uninstallTab,
+                  uninstallCmdStyle,
+                  uninstallKeepData,
+                )}
+              </pre>
+
+              <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-[11px] leading-relaxed text-zinc-500 dark:border-white/[0.08] dark:bg-white/[0.02] dark:text-zinc-400">
+                {uninstallTab === 'linux'
+                  ? `清理范围：停止并禁用 systemd 服务 owncore-agent.service，删除 /etc/systemd/system/owncore-agent.service 与 /usr/local/bin/owncore-agent${uninstallKeepData ? '（已勾选保留 /var/lib/owncore-agent）' : ' 及缓冲目录 /var/lib/owncore-agent'}。`
+                  : uninstallTab === 'windows'
+                    ? `清理范围：需以管理员身份打开 PowerShell 执行，将停止并注销计划任务 OwnCorePingAgent，结束进程并删除 %ProgramData%\\OwnCore.Ping${uninstallKeepData ? '\\owncore-agent.exe（保留本地缓冲目录）' : ' 目录'}。`
+                    : '清理范围：停止并删除对应的 owncore-agent 容器；若通过 docker compose 管理，可在编排目录执行 docker compose down 完成清理。'}
+              </div>
+            </div>
           </div>
         )}
       </ModalDialog>

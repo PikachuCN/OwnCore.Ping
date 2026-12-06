@@ -1,13 +1,23 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"owncore.ping/internal/model"
+	"owncore.ping/internal/protocol"
 )
 
 func TestInstallScriptsGitHubDefaultAndOptions(t *testing.T) {
@@ -186,6 +196,8 @@ func TestInstallScriptsSyntaxValidity(t *testing.T) {
 		"/api/install/agent.sh?server=https://ping.example.com&token=ocp_test&mode=both",
 		"/api/install/agent.sh?server=https://ping.example.com&token=ocp_test&mode=probe&source=github&version=1.0.13&gh_proxy=https://ghfast.top/",
 		"/api/install/agent.sh?server=http://10.0.0.5:8080&token=ocp_test&mode=agent&source=local",
+		"/api/uninstall/agent.sh",
+		"/api/uninstall/agent.sh?keep_data=1",
 	}
 
 	var bashPath string
@@ -232,6 +244,8 @@ func TestInstallScriptsSyntaxValidity(t *testing.T) {
 				"/api/install/agent.ps1?server=https://ping.example.com&token=ocp_test&mode=both",
 				"/api/install/agent.ps1?server=https://ping.example.com&token=ocp_test&mode=probe&source=github&version=v1.0.13&gh_proxy=https://ghfast.top/",
 				"/api/install/agent.ps1?server=http://10.0.0.5:8080&token=ocp_test&mode=agent&source=local",
+				"/api/uninstall/agent.ps1",
+				"/api/uninstall/agent.ps1?keep_data=1",
 			}
 			for idx, target := range psCases {
 				rec := doReq(t, h, http.MethodGet, target, nil)
@@ -249,5 +263,230 @@ func TestInstallScriptsSyntaxValidity(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestUninstallScriptsRenderingAndKeepData(t *testing.T) {
+	srv, _, _, _ := newTestServer(t)
+	h := srv.Handler()
+
+	shRec := doReq(t, h, http.MethodGet, "/api/uninstall/agent.sh", nil)
+	if shRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for uninstall agent.sh, got %d", shRec.Code)
+	}
+	shBody := shRec.Body.String()
+	for _, want := range []string{
+		`SERVICE_FILE="/etc/systemd/system/owncore-agent.service"`,
+		`INSTALL_BIN="/usr/local/bin/owncore-agent"`,
+		`DATA_DIR="/var/lib/owncore-agent"`,
+		`DEFAULT_KEEP_DATA='0'`,
+		`systemctl disable "${SERVICE_NAME}"`,
+		`rm -rf "${DATA_DIR}"`,
+	} {
+		if !strings.Contains(shBody, want) {
+			t.Errorf("uninstall agent.sh missing %q", want)
+		}
+	}
+
+	shKeep := doReq(t, h, http.MethodGet, "/api/uninstall/agent.sh?keep_data=1", nil)
+	if shKeep.Code != http.StatusOK || !strings.Contains(shKeep.Body.String(), `DEFAULT_KEEP_DATA='1'`) {
+		t.Fatalf("expected DEFAULT_KEEP_DATA='1' when keep_data=1, status=%d", shKeep.Code)
+	}
+
+	psRec := doReq(t, h, http.MethodGet, "/api/uninstall/agent.ps1", nil)
+	if psRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for uninstall agent.ps1, got %d", psRec.Code)
+	}
+	psBody := psRec.Body.String()
+	for _, want := range []string{
+		`[switch]$KeepData = $false`,
+		`$TaskName = "OwnCorePingAgent"`,
+		`Unregister-ScheduledTask -TaskName $TaskName`,
+		`Remove-Item -Recurse -Force $InstallDir`,
+	} {
+		if !strings.Contains(psBody, want) {
+			t.Errorf("uninstall agent.ps1 missing %q", want)
+		}
+	}
+
+	psKeep := doReq(t, h, http.MethodGet, "/api/uninstall/agent.ps1?keep_data=true", nil)
+	if psKeep.Code != http.StatusOK || !strings.Contains(psKeep.Body.String(), `[switch]$KeepData = $true`) {
+		t.Fatalf("expected $KeepData = $true when keep_data=true, status=%d", psKeep.Code)
+	}
+}
+
+type testServerPipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newTestServerPipeListener() *testServerPipeListener {
+	return &testServerPipeListener{
+		ch:     make(chan net.Conn, 8),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *testServerPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *testServerPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *testServerPipeListener) Addr() net.Addr { return testServerPipeAddr("inmem") }
+
+func (l *testServerPipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	select {
+	case l.ch <- c2:
+		return c1, nil
+	case <-l.closed:
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type testServerPipeAddr string
+
+func (a testServerPipeAddr) Network() string { return "pipe" }
+func (a testServerPipeAddr) String() string  { return string(a) }
+
+func TestAdminUninstallNodeEndpoint(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, adminPass := newTestServer(t)
+	h := srv.Handler()
+	cookie := loginAdmin(t, h, adminPass)
+
+	node, plainToken, err := st.CreateNode(ctx, model.MonitorNode{
+		Name:       "HK-Remote-Uninstall",
+		Role:       model.RoleBoth,
+		RegionCode: "HK",
+		RegionName: "香港",
+	})
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+
+	// 1. Unauthenticated request rejected.
+	if rec := doReq(t, h, http.MethodPost, "/api/admin/nodes/"+node.ID+"/uninstall", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauth uninstall, got %d", rec.Code)
+	}
+
+	// 2. Center node protected.
+	if rec := doReq(t, h, http.MethodPost, "/api/admin/nodes/center/uninstall", nil, cookie); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for center uninstall, got %d", rec.Code)
+	}
+
+	// 3. Unknown node returns 404.
+	if rec := doReq(t, h, http.MethodPost, "/api/admin/nodes/nonexistent/uninstall", nil, cookie); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown node uninstall, got %d", rec.Code)
+	}
+
+	// 4. Offline node returns 409 Conflict.
+	if rec := doReq(t, h, http.MethodPost, "/api/admin/nodes/"+node.ID+"/uninstall", map[string]any{"deleteNode": true}, cookie); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for offline node uninstall, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Online node accepts uninstall command and deletes node record when deleteNode=true.
+	ln := newTestServerPipeListener()
+	httpSrv := &http.Server{Handler: h}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() {
+		srv.hub.CloseAll()
+		_ = httpSrv.Close()
+		_ = ln.Close()
+	}()
+
+	wsClient := &http.Client{
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+	dialCtx, dialCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer dialCancel()
+	wsConn, _, err := websocket.Dial(dialCtx, "ws://inmem/ws/node", &websocket.DialOptions{
+		HTTPClient: wsClient,
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + plainToken}},
+	})
+	if err != nil {
+		t.Fatalf("dial node ws: %v", err)
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "")
+
+	// Wait until Hub registers connection.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !srv.hub.IsNodeConnected(node.ID) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !srv.hub.IsNodeConnected(node.ID) {
+		t.Fatalf("node did not become connected in hub")
+	}
+
+	// Mock node goroutine reading WS frames and acknowledging MsgUninstall.
+	go func() {
+		readCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		for {
+			_, raw, rErr := wsConn.Read(readCtx)
+			if rErr != nil {
+				return
+			}
+			var env protocol.Envelope
+			if json.Unmarshal(raw, &env) != nil {
+				continue
+			}
+			if env.Type == protocol.MsgUninstall {
+				cmd, dErr := protocol.DecodePayload[protocol.UninstallCmd](env)
+				if dErr != nil {
+					return
+				}
+				ackEnv, _ := protocol.NewEnvelope(protocol.MsgUninstallAck, cmd.CommandID, protocol.UninstallAck{
+					CommandID:   cmd.CommandID,
+					Accepted:    true,
+					InstallType: "systemd",
+					Message:     "mock uninstall accepted",
+				})
+				b, _ := json.Marshal(ackEnv)
+				_ = wsConn.Write(readCtx, websocket.MessageText, b)
+				return
+			}
+		}
+	}()
+
+	rec := doReq(t, h, http.MethodPost, "/api/admin/nodes/"+node.ID+"/uninstall", map[string]any{
+		"keepData":   false,
+		"deleteNode": true,
+	}, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for online uninstall, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Accepted    bool   `json:"accepted"`
+		Deleted     bool   `json:"deleted"`
+		InstallType string `json:"installType"`
+		Message     string `json:"message"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal uninstall response: %v", err)
+	}
+	if !resp.Accepted || !resp.Deleted || resp.InstallType != "systemd" {
+		t.Fatalf("unexpected uninstall response: %+v", resp)
+	}
+
+	// Verify node record was removed from store.
+	if _, gErr := st.GetNode(ctx, node.ID); gErr == nil {
+		t.Fatalf("expected node %s to be deleted after accepted uninstall with deleteNode=true", node.ID)
 	}
 }

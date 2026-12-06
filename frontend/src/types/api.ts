@@ -1016,6 +1016,16 @@ export interface RotateTokenResponse {
   token: string
 }
 
+export interface UninstallNodeResponse {
+  nodeId: string
+  commandId?: string
+  accepted: boolean
+  deleted: boolean
+  installType?: string
+  message?: string
+  error?: string
+}
+
 export interface SSEEventPayload {
   type: string
   timestamp?: number

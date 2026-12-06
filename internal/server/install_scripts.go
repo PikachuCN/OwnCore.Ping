@@ -49,6 +49,33 @@ func (s *Server) handleInstallAgentPs1(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(script))
 }
 
+func (s *Server) handleUninstallAgentSh(w http.ResponseWriter, r *http.Request) {
+	keepData := parseBoolQueryParam(r.URL.Query().Get("keep_data"))
+	script := renderLinuxUninstallScript(keepData)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(script))
+}
+
+func (s *Server) handleUninstallAgentPs1(w http.ResponseWriter, r *http.Request) {
+	keepData := parseBoolQueryParam(r.URL.Query().Get("keep_data"))
+	script := renderWindowsUninstallScript(keepData)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(script))
+}
+
+func parseBoolQueryParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) resolveInstallScriptConfig(r *http.Request) installScriptConfig {
 	q := r.URL.Query()
 	httpBase, wsURL := resolveServerEndpoints(r, q.Get("server"))
@@ -528,4 +555,140 @@ Write-Host "[OwnCore.Ping] Agent task '$TaskName' installed and started (mode=$M
 		psSingleQuote(cfg.GitHubProxy),
 		psSingleQuote(cfg.HTTPBase),
 	)
+}
+
+func renderLinuxUninstallScript(keepData bool) string {
+	defaultKeepData := "0"
+	if keepData {
+		defaultKeepData = "1"
+	}
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+# OwnCore.Ping Agent / Probe Linux systemd uninstaller
+INSTALL_BIN="/usr/local/bin/owncore-agent"
+DATA_DIR="/var/lib/owncore-agent"
+SERVICE_NAME="owncore-agent.service"
+SERVICE_FILE="/etc/systemd/system/owncore-agent.service"
+DEFAULT_KEEP_DATA=%s
+KEEP_DATA="${OWNCORE_KEEP_DATA:-$DEFAULT_KEEP_DATA}"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[OwnCore.Ping] Error: please run this uninstaller as root (sudo)." >&2
+  exit 1
+fi
+
+echo "[OwnCore.Ping] Uninstalling owncore-agent..."
+
+if command -v systemctl >/dev/null 2>&1; then
+  if systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -Fxq "${SERVICE_NAME}" || [ -f "${SERVICE_FILE}" ]; then
+    echo "[OwnCore.Ping] Stopping and disabling ${SERVICE_NAME}..."
+    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+    systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+  fi
+fi
+
+if [ -f "${SERVICE_FILE}" ]; then
+  rm -f "${SERVICE_FILE}"
+  echo "[OwnCore.Ping] Removed systemd unit: ${SERVICE_FILE}"
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl reset-failed "${SERVICE_NAME}" 2>/dev/null || true
+fi
+
+if command -v pkill >/dev/null 2>&1; then
+  pkill -x owncore-agent 2>/dev/null || true
+fi
+
+for f in "${INSTALL_BIN}" "${INSTALL_BIN}.tmp" "${INSTALL_BIN}.sha256.tmp"; do
+  if [ -e "$f" ]; then
+    rm -f "$f"
+    echo "[OwnCore.Ping] Removed file: $f"
+  fi
+done
+
+if [ "${KEEP_DATA}" = "1" ] || [ "${KEEP_DATA}" = "true" ]; then
+  echo "[OwnCore.Ping] Keeping data directory as requested: ${DATA_DIR}"
+elif [ -d "${DATA_DIR}" ]; then
+  rm -rf "${DATA_DIR}"
+  echo "[OwnCore.Ping] Removed data directory: ${DATA_DIR}"
+fi
+
+echo "[OwnCore.Ping] Uninstall complete."
+`, shSingleQuote(defaultKeepData))
+}
+
+func renderWindowsUninstallScript(keepData bool) string {
+	defaultKeepData := "$false"
+	if keepData {
+		defaultKeepData = "$true"
+	}
+	return fmt.Sprintf(`# OwnCore.Ping Agent / Probe Windows PowerShell Uninstaller
+param(
+    [switch]$KeepData = %s
+)
+
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+if ($env:OWNCORE_KEEP_DATA -eq "1" -or $env:OWNCORE_KEEP_DATA -eq "true") {
+    $KeepData = $true
+}
+
+$InstallDir = Join-Path $env:ProgramData "OwnCore.Ping"
+$ExePath = Join-Path $InstallDir "owncore-agent.exe"
+$TaskName = "OwnCorePingAgent"
+
+Write-Host "[OwnCore.Ping] Uninstalling owncore-agent..."
+
+try {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -ne $task) {
+        Write-Host "[OwnCore.Ping] Stopping and removing scheduled task: $TaskName"
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+} catch {
+    Write-Host "[OwnCore.Ping] Warning: failed to remove scheduled task '$TaskName': $($_.Exception.Message)"
+}
+
+try {
+    $procs = Get-Process -Name "owncore-agent" -ErrorAction SilentlyContinue | Where-Object {
+        -not $_.Path -or $_.Path -ieq $ExePath
+    }
+    if ($procs) {
+        Write-Host "[OwnCore.Ping] Stopping running owncore-agent process..."
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+    }
+} catch {}
+
+foreach ($file in @($ExePath, "$ExePath.tmp", "$ExePath.sha256.tmp")) {
+    if (Test-Path $file) {
+        for ($i = 0; $i -lt 5; $i++) {
+            try {
+                Remove-Item -Force $file -ErrorAction Stop
+                Write-Host "[OwnCore.Ping] Removed file: $file"
+                break
+            } catch {
+                if ($i -eq 4) {
+                    throw "[OwnCore.Ping] Failed to remove $file : $($_.Exception.Message)"
+                }
+                Start-Sleep -Milliseconds 400
+            }
+        }
+    }
+}
+
+if ($KeepData) {
+    Write-Host "[OwnCore.Ping] Keeping data directory as requested: $InstallDir"
+} elseif (Test-Path $InstallDir) {
+    Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
+    Write-Host "[OwnCore.Ping] Removed directory: $InstallDir"
+}
+
+Write-Host "[OwnCore.Ping] Uninstall complete."
+`, defaultKeepData)
 }

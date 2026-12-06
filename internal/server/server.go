@@ -115,9 +115,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/dashboard/reports/windows/archives/{id}/export", s.requireDashboardAccess(s.handleDashboardExportWindowArchive))
 	s.mux.HandleFunc("GET /api/stream", s.requireDashboardAccess(s.handleStream))
 
-	// Install scripts
+	// Install & uninstall scripts
 	s.mux.HandleFunc("GET /api/install/agent.sh", s.handleInstallAgentSh)
 	s.mux.HandleFunc("GET /api/install/agent.ps1", s.handleInstallAgentPs1)
+	s.mux.HandleFunc("GET /api/uninstall/agent.sh", s.handleUninstallAgentSh)
+	s.mux.HandleFunc("GET /api/uninstall/agent.ps1", s.handleUninstallAgentPs1)
 
 	// Optional agent binary downloads directory
 	s.mux.HandleFunc("GET /downloads/{filename}", s.handleDownloadBinary)
@@ -161,6 +163,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/admin/nodes/{id}", s.requireAdmin(s.handleAdminUpdateNode))
 	s.mux.HandleFunc("DELETE /api/admin/nodes/{id}", s.requireAdmin(s.handleAdminDeleteNode))
 	s.mux.HandleFunc("POST /api/admin/nodes/{id}/rotate-token", s.requireAdmin(s.handleAdminRotateNodeToken))
+	s.mux.HandleFunc("POST /api/admin/nodes/{id}/uninstall", s.requireAdmin(s.handleAdminUninstallNode))
 
 	// Admin Alerts
 	s.mux.HandleFunc("GET /api/admin/alerts/rules", s.requireAdmin(s.handleAdminListAlertRules))

@@ -36,6 +36,7 @@ import type {
   SystemSettings,
   TimeRange,
   TimeWindowAnalysis,
+  UninstallNodeResponse,
   WindowArchivesResponse,
   WindowReport,
 } from '../types/api'
@@ -927,6 +928,54 @@ export const api = {
     return request<RotateTokenResponse>(
       `/api/admin/nodes/${encodeURIComponent(id)}/rotate-token`,
       { method: 'POST' },
+    )
+  },
+
+  async uninstallNode(
+    id: string,
+    options?: { keepData?: boolean; deleteNode?: boolean },
+  ): Promise<UninstallNodeResponse> {
+    if (isDemoMode()) {
+      const target = demoNodes.find((n) => n.id === id)
+      if (!target) {
+        throw new ApiError(404, '未找到监控节点')
+      }
+      if (target.status !== 'online') {
+        throw new ApiError(
+          409,
+          '节点当前处于离线状态，无法下发远程卸载指令，请复制一键卸载代码在被控机执行',
+        )
+      }
+      const isWin = (target.capabilities?.os ?? '').toLowerCase().includes('win')
+      const installType = isWin ? 'windows_task' : 'systemd'
+      const deleted = Boolean(options?.deleteNode)
+      if (deleted) {
+        demoNodes = demoNodes.filter((n) => n.id !== id)
+      } else {
+        demoNodes = demoNodes.map((n) =>
+          n.id === id ? { ...n, status: 'offline' } : n,
+        )
+      }
+      return {
+        nodeId: id,
+        commandId: `demo-uninstall-${Date.now().toString(36)}`,
+        accepted: true,
+        deleted,
+        installType,
+        message: isWin
+          ? '已接收远程卸载指令，正在注销 Windows 计划任务并清理安装目录（演示模式）'
+          : '已接收远程卸载指令，正在停止 systemd 服务并清理安装文件（演示模式）',
+      }
+    }
+    return request<UninstallNodeResponse>(
+      `/api/admin/nodes/${encodeURIComponent(id)}/uninstall`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          keepData: Boolean(options?.keepData),
+          deleteNode: Boolean(options?.deleteNode),
+        }),
+      },
     )
   },
 
