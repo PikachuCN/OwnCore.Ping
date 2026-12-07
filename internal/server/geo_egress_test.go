@@ -19,6 +19,7 @@ import (
 
 	"owncore.ping/internal/hub"
 	"owncore.ping/internal/model"
+	"owncore.ping/internal/network"
 	"owncore.ping/internal/protocol"
 	"owncore.ping/internal/scheduler"
 )
@@ -671,5 +672,74 @@ func TestQQWryUploadLiveEnrichmentBoundAgentFallbackAndPrivacy(t *testing.T) {
 				t.Errorf("guest %s leaked raw IP %q: %s", ep, leaked, gBody)
 			}
 		}
+	}
+}
+
+func TestLiveTracerouteEnrichmentPreservesSquattedAndImplausibleSanitization(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, adminPass := newTestServer(t)
+	h := srv.Handler()
+	cookie := loginAdmin(t, h, adminPass)
+
+	probe, _, err := st.CreateNode(ctx, model.MonitorNode{
+		Name: "SZ-Aliyun", Role: model.RoleProbe, RegionCode: "CN", RegionName: "广东 深圳",
+	})
+	if err != nil {
+		t.Fatalf("CreateNode failed: %v", err)
+	}
+	target, err := st.CreateServer(ctx, model.ServerTarget{
+		Name: "SG-Target", Host: "18.143.237.221", TCPPort: 443, EnableTrace: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateServer failed: %v", err)
+	}
+
+	now := time.Now().UTC().Unix()
+	_ = st.InsertProbeSample(ctx, model.ProbeSample{
+		ServerID: target.ID, ProbeNodeID: probe.ID, TsUnix: now,
+		ResolvedIP: "18.143.237.221", EffectiveMs: 51.8, Reachable: true,
+	})
+	_ = st.InsertTracerouteSnapshot(ctx, model.TracerouteSnapshot{
+		ServerID:         target.ID,
+		ProbeNodeID:      probe.ID,
+		TsUnix:           now,
+		ResolvedIP:       "18.143.237.221",
+		EntryCountry:     "SG",
+		EntryCountryName: "新加坡",
+		HopCount:         4,
+		CountryPath:      []string{"CN", "SG"},
+		Hops: []model.RouteHop{
+			// Simulate an un-cleaned 11.73.x.x squatted hop plus a low-RTT US Anycast hop (1.1.1.1 at 20ms).
+			{TTL: 1, IP: "11.73.1.132", RTTMs: 1.8, CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+			{TTL: 2, IP: "114.114.114.114", RTTMs: 6.0, CountryCode: "CN", CountryName: "中国"},
+			{TTL: 3, IP: "1.1.1.1", RTTMs: 20.0, CountryCode: "", CountryName: network.HopCountryNameUnlocated},
+			{TTL: 4, IP: "18.143.237.221", RTTMs: 51.8, CountryCode: "SG", CountryName: "新加坡"},
+		},
+	})
+
+	rec := doReq(t, h, http.MethodGet, "/api/dashboard/server/"+target.ID+"/detail?range=24h&probeId="+probe.ID, nil, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("detail request failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	var detail model.ServerDetailView
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode detail failed: %v", err)
+	}
+	var probeTrace *model.TracerouteSnapshot
+	for _, pp := range detail.PerProbe {
+		if pp.ProbeNodeID == probe.ID {
+			probeTrace = pp.LatestTrace
+			break
+		}
+	}
+	if probeTrace == nil || len(probeTrace.Hops) != 4 {
+		t.Fatalf("unexpected perProbe trace for %s: %+v", probe.ID, detail.PerProbe)
+	}
+	hops := probeTrace.Hops
+	if !hops[0].IsPrivate || hops[0].CountryCode != "" || hops[0].ASN != 0 {
+		t.Fatalf("expected live enrichment to sanitize 11.73.1.132 as private underlay, got %+v", hops[0])
+	}
+	if hops[2].IsPrivate || hops[2].CountryCode != "" || hops[2].CountryName != network.HopCountryNameUnlocated || hops[2].ASN != 13335 {
+		t.Fatalf("expected live enrichment to keep low-RTT Anycast hop unlocated while retaining ASN 13335, got %+v", hops[2])
 	}
 }

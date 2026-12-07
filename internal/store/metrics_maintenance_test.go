@@ -426,3 +426,122 @@ func TestReenrichTracerouteSnapshots(t *testing.T) {
 		t.Fatalf("unexpected HK country path: %+v", hkSnap.CountryPath)
 	}
 }
+
+func TestReenrichTracerouteSnapshotsCleansSquattedDetourAndSlimRows(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	probe, _, err := st.CreateNode(ctx, model.MonitorNode{
+		Name: "SZ-Aliyun", Role: model.RoleProbe, RegionCode: "CN", RegionName: "广东 深圳",
+	})
+	if err != nil {
+		t.Fatalf("CreateNode failed: %v", err)
+	}
+	srvSG, err := st.CreateServer(ctx, model.ServerTarget{
+		Name: "SG-AWS", Host: "18.143.237.221", TCPPort: 443, EnableTrace: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateServer failed: %v", err)
+	}
+
+	nowUnix := time.Now().UTC().Unix()
+	oldHops := []model.RouteHop{
+		{TTL: 1, IP: "11.73.1.132", RTTMs: 1.8, CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+		{TTL: 2, IP: "11.73.35.166", RTTMs: 3.3, CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+		{TTL: 3, IP: "172.29.229.111", RTTMs: 5.3, IsPrivate: true},
+		{TTL: 4, IP: "183.2.182.185", RTTMs: 5.2, CountryCode: "CN", CountryName: "中国", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+		{TTL: 5, IP: "18.143.237.221", RTTMs: 51.8, CountryCode: "SG", CountryName: "新加坡", ASN: 16509, Org: "Amazon.com, Inc.", CarrierTag: "AWS"},
+	}
+
+	// Insert 3 snapshots with identical old buggy detour signature so #2 and #3 get slimmed (hops_json == "[]").
+	for i := 0; i < 3; i++ {
+		ts := nowUnix - int64((3-i)*60)
+		if err := st.InsertProbeSample(ctx, model.ProbeSample{
+			ServerID: srvSG.ID, ProbeNodeID: probe.ID, TsUnix: ts,
+			ResolvedIP: "18.143.237.221", EffectiveMs: 51.8, Reachable: true,
+		}); err != nil {
+			t.Fatalf("InsertProbeSample #%d: %v", i, err)
+		}
+		if err := st.InsertTracerouteSnapshot(ctx, model.TracerouteSnapshot{
+			ServerID:         srvSG.ID,
+			ProbeNodeID:      probe.ID,
+			TsUnix:           ts,
+			ResolvedIP:       "18.143.237.221",
+			EntryCountry:     "SG",
+			EntryCountryName: "新加坡",
+			EntryASN:         16509,
+			EntryOrg:         "Amazon.com, Inc.",
+			HopCount:         len(oldHops),
+			Hops:             oldHops,
+			CountryPath:      []string{"US", "CN", "SG"},
+			CarrierTags:      []string{"电信 163", "AWS"},
+			PrimaryCarrier:   "AWS",
+			IsDetour:         true,
+			DetourReason:     "绕美访问亚洲节点 (CN -> US -> CN -> SG)",
+			PathSignature:    "US->CN->SG|AWS",
+		}); err != nil {
+			t.Fatalf("InsertTracerouteSnapshot #%d: %v", i, err)
+		}
+	}
+
+	resolver := &stubGeoResolver{
+		records: map[string]model.GeoInfo{
+			"11.73.1.132":    {IP: "11.73.1.132", CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+			"11.73.35.166":   {IP: "11.73.35.166", CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+			"172.29.229.111": {IP: "172.29.229.111", CountryName: "内网/保留", IsPrivate: true},
+			"183.2.182.185":  {IP: "183.2.182.185", CountryCode: "CN", CountryName: "中国", City: "广东省广州市", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+			"18.143.237.221": {IP: "18.143.237.221", CountryCode: "SG", CountryName: "新加坡", ASN: 16509, Org: "Amazon.com, Inc.", CarrierTag: "AWS"},
+		},
+	}
+
+	updated, err := st.ReenrichTracerouteSnapshots(ctx, resolver, map[string]string{probe.ID: "CN"})
+	if err != nil {
+		t.Fatalf("ReenrichTracerouteSnapshots failed: %v", err)
+	}
+	if updated != 3 {
+		t.Fatalf("expected 3 updated snapshots, got %d", updated)
+	}
+
+	latest, err := st.GetLatestTraceroute(ctx, srvSG.ID, probe.ID)
+	if err != nil {
+		t.Fatalf("GetLatestTraceroute failed: %v", err)
+	}
+	if latest.IsDetour || latest.DetourReason != "" {
+		t.Fatalf("expected cleaned latest trace without detour, got detour=%v reason=%q", latest.IsDetour, latest.DetourReason)
+	}
+	if len(latest.CountryPath) != 2 || latest.CountryPath[0] != "CN" || latest.CountryPath[1] != "SG" {
+		t.Fatalf("expected CountryPath=[CN SG], got %v", latest.CountryPath)
+	}
+	if !latest.Hops[0].IsPrivate || latest.Hops[0].ASN != 0 || !latest.Hops[1].IsPrivate || latest.Hops[1].ASN != 0 {
+		t.Fatalf("expected 11.73.x.x hops sanitized as private underlay, got hop0=%+v hop1=%+v", latest.Hops[0], latest.Hops[1])
+	}
+
+	// Verify both full and slimmed rows in traceroute_snapshots are cleaned and slim rows stay slim.
+	var detourRows, slimRows int
+	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM traceroute_snapshots WHERE is_detour = 1`).Scan(&detourRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM traceroute_snapshots WHERE hops_json = '[]'`).Scan(&slimRows); err != nil {
+		t.Fatal(err)
+	}
+	if detourRows != 0 || slimRows != 2 {
+		t.Fatalf("expected 0 detour rows and 2 slim rows, got detourRows=%d slimRows=%d", detourRows, slimRows)
+	}
+
+	report, err := st.BuildStabilityReport(ctx, probe.ID, "24h")
+	if err != nil {
+		t.Fatalf("BuildStabilityReport failed: %v", err)
+	}
+	if len(report.Servers) != 1 || report.Servers[0].DetourCount != 0 {
+		t.Fatalf("expected StabilityReport DetourCount=0 after reenrich, got %+v", report.Servers)
+	}
+
+	// Also verify exported maintenance state getter/setter roundtrip.
+	if err := st.SetMaintenanceInt(ctx, "route_enrichment_v", 1); err != nil {
+		t.Fatalf("SetMaintenanceInt failed: %v", err)
+	}
+	gotVer, err := st.GetMaintenanceInt(ctx, "route_enrichment_v")
+	if err != nil || gotVer != 1 {
+		t.Fatalf("GetMaintenanceInt = (%d, %v), want (1, nil)", gotVer, err)
+	}
+}

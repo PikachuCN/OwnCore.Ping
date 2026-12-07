@@ -461,6 +461,229 @@ func TestEnrichTracerouteEntryCity(t *testing.T) {
 	}
 }
 
+func TestEnrichTracerouteAliyunSquattedDoDNoFalseDetour(t *testing.T) {
+	geo := &stubGeoResolver{
+		byIP: map[string]model.GeoInfo{
+			"11.73.1.132":    {IP: "11.73.1.132", CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+			"11.73.35.166":   {IP: "11.73.35.166", CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+			"11.73.76.107":   {IP: "11.73.76.107", CountryCode: "US", CountryName: "美国", ASN: 749, Org: "United States Department of Defense"},
+			"183.2.182.185":  {IP: "183.2.182.185", CountryCode: "CN", CountryName: "中国", City: "广东广州电信", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+			"113.147.220.69": {IP: "113.147.220.69", CountryCode: "CN", CountryName: "中国", City: "广东深圳", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+			"18.143.237.221": {IP: "18.143.237.221", CountryCode: "SG", CountryName: "新加坡", ASN: 16509, Org: "Amazon.com, Inc.", CarrierTag: "AWS"},
+		},
+	}
+
+	makeSnap := func() model.TracerouteSnapshot {
+		return model.TracerouteSnapshot{
+			ServerID:    "srv-sg-aws",
+			ProbeNodeID: "probe-sz-aliyun",
+			ResolvedIP:  "18.143.237.221",
+			Hops: []model.RouteHop{
+				{TTL: 1, IP: "11.73.1.132", RTTMs: 1.8},
+				{TTL: 2, IP: "11.73.35.166", RTTMs: 3.3},
+				{TTL: 3, IP: "11.73.76.107", RTTMs: 1.9},
+				{TTL: 4, IP: "172.29.229.111", RTTMs: 5.3},
+				{TTL: 5, IP: "10.250.61.242", RTTMs: 57.4},
+				{TTL: 6, IP: "10.210.210.123", RTTMs: 5.1},
+				{TTL: 7, IP: "10.210.153.22", RTTMs: 4.2},
+				{TTL: 8, Timeout: true},
+				{TTL: 9, IP: "183.2.182.185", RTTMs: 5.2},
+				{TTL: 10, IP: "113.147.220.69", RTTMs: 8.5},
+				{TTL: 11, Timeout: true},
+			},
+		}
+	}
+
+	for _, origin := range []string{"CN", ""} {
+		snap := makeSnap()
+		EnrichTraceroute(&snap, origin, geo)
+
+		if snap.IsDetour {
+			t.Fatalf("origin=%q: expected IsDetour=false, got true (%s)", origin, snap.DetourReason)
+		}
+		if !reflect.DeepEqual(snap.CountryPath, []string{"CN", "SG"}) {
+			t.Fatalf("origin=%q: CountryPath = %v, want [CN SG]", origin, snap.CountryPath)
+		}
+		if snap.PrimaryCarrier != "AWS" {
+			t.Fatalf("origin=%q: PrimaryCarrier = %q, want AWS", origin, snap.PrimaryCarrier)
+		}
+		for i := 0; i < 3; i++ {
+			h := snap.Hops[i]
+			if !h.IsPrivate || h.CountryCode != "" || h.CountryName != HopCountryNameSquatted || h.ASN != 0 || h.Org != "" {
+				t.Fatalf("origin=%q: hop #%d (%s) expected sanitized squatted private hop, got %+v", origin, h.TTL, h.IP, h)
+			}
+		}
+		if snap.Hops[8].CountryCode != "CN" || snap.Hops[8].IsPrivate {
+			t.Fatalf("origin=%q: expected hop #9 to stay CN public, got %+v", origin, snap.Hops[8])
+		}
+	}
+
+	// Even without intervening RFC1918 hops, Layer 1 still neutralizes squatted DoD /8 underlay.
+	noPrivateSnap := model.TracerouteSnapshot{
+		ServerID:    "srv-sg-aws",
+		ProbeNodeID: "probe-sz-aliyun",
+		ResolvedIP:  "18.143.237.221",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "11.73.1.132", RTTMs: 1.8},
+			{TTL: 2, IP: "183.2.182.185", RTTMs: 5.2},
+			{TTL: 3, IP: "18.143.237.221", RTTMs: 51.8},
+		},
+	}
+	EnrichTraceroute(&noPrivateSnap, "CN", geo)
+	if noPrivateSnap.IsDetour || !noPrivateSnap.Hops[0].IsPrivate || !reflect.DeepEqual(noPrivateSnap.CountryPath, []string{"CN", "SG"}) {
+		t.Fatalf("unexpected result without RFC1918 cluster: detour=%v path=%v hop0=%+v",
+			noPrivateSnap.IsDetour, noPrivateSnap.CountryPath, noPrivateSnap.Hops[0])
+	}
+}
+
+func TestEnrichTraceroutePrePrivateUnderlayAndNoFalsePositive(t *testing.T) {
+	geo := &stubGeoResolver{
+		byIP: map[string]model.GeoInfo{
+			"9.12.34.56":     {IP: "9.12.34.56", CountryCode: "US", CountryName: "美国", ASN: 199524, Org: "Squatted Corp"},
+			"119.29.29.29":   {IP: "119.29.29.29", CountryCode: "CN", CountryName: "中国", ASN: 45090, Org: "Tencent Cloud", CarrierTag: "Tencent Cloud"},
+			"113.100.1.1":    {IP: "113.100.1.1", CountryCode: "CN", CountryName: "中国", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+			"202.97.33.1":    {IP: "202.97.33.1", CountryCode: "CN", CountryName: "中国", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+			"154.54.1.1":     {IP: "154.54.1.1", CountryCode: "US", CountryName: "美国", ASN: 174, Org: "Cogent", CarrierTag: "Cogent"},
+			"210.130.1.1":    {IP: "210.130.1.1", CountryCode: "JP", CountryName: "日本", ASN: 2497, Org: "IIJ", CarrierTag: "IIJ"},
+			"18.143.237.221": {IP: "18.143.237.221", CountryCode: "SG", CountryName: "新加坡", ASN: 16509, Org: "Amazon.com, Inc.", CarrierTag: "AWS"},
+		},
+	}
+
+	// Layer 2: Non-DoD squatted IP (9.x) before local RFC1918 hop is marked private underlay.
+	squatted := model.TracerouteSnapshot{
+		ResolvedIP: "18.143.237.221",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "9.12.34.56", RTTMs: 1.5},
+			{TTL: 2, IP: "10.200.1.1", RTTMs: 4.0},
+			{TTL: 3, IP: "119.29.29.29", RTTMs: 6.2},
+			{TTL: 4, IP: "18.143.237.221", RTTMs: 48.0},
+		},
+	}
+	EnrichTraceroute(&squatted, "CN", geo)
+	if squatted.IsDetour || !squatted.Hops[0].IsPrivate || squatted.Hops[0].CountryName != HopCountryNameSquatted ||
+		!reflect.DeepEqual(squatted.CountryPath, []string{"CN", "SG"}) {
+		t.Fatalf("Layer 2 failed on pre-private squatted hop: detour=%v path=%v hop0=%+v",
+			squatted.IsDetour, squatted.CountryPath, squatted.Hops[0])
+	}
+
+	// No false positive on legitimate nearby cross-border hop (HK -> CN -> ISP MPLS 10.x -> CN).
+	hkToCN := model.TracerouteSnapshot{
+		ResolvedIP: "119.29.29.29",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "192.168.1.1", RTTMs: 0.8},
+			{TTL: 2, IP: "113.100.1.1", RTTMs: 6.0},
+			{TTL: 3, IP: "10.1.1.1", RTTMs: 9.0},
+			{TTL: 4, IP: "202.97.33.1", RTTMs: 15.0},
+			{TTL: 5, IP: "119.29.29.29", RTTMs: 22.0},
+		},
+	}
+	EnrichTraceroute(&hkToCN, "HK", geo)
+	if hkToCN.Hops[1].IsPrivate || hkToCN.Hops[1].CountryCode != "CN" {
+		t.Fatalf("legitimate HK->CN hop before ISP MPLS should remain public CN, got %+v", hkToCN.Hops[1])
+	}
+
+	// No false negative on real detour followed by remote datacenter private hop (180 ms).
+	realDetour := model.TracerouteSnapshot{
+		ResolvedIP: "210.130.1.1",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "192.168.1.1", RTTMs: 1.0},
+			{TTL: 2, IP: "202.97.33.1", RTTMs: 12.0},
+			{TTL: 3, IP: "154.54.1.1", RTTMs: 145.0},
+			{TTL: 4, IP: "10.0.0.1", RTTMs: 180.0},
+			{TTL: 5, IP: "210.130.1.1", RTTMs: 185.0},
+		},
+	}
+	EnrichTraceroute(&realDetour, "CN", geo)
+	if !realDetour.IsDetour || !reflect.DeepEqual(realDetour.CountryPath, []string{"CN", "US", "JP"}) {
+		t.Fatalf("real detour with remote private hop must still trigger detour: detour=%v path=%v",
+			realDetour.IsDetour, realDetour.CountryPath)
+	}
+}
+
+func TestEnrichTraceroutePhysicalRTTFiltersAnycastKeepsRealDetour(t *testing.T) {
+	geo := &stubGeoResolver{
+		byIP: map[string]model.GeoInfo{
+			"202.97.33.1":    {IP: "202.97.33.1", CountryCode: "CN", CountryName: "中国", ASN: 4134, Org: "Chinanet", CarrierTag: "电信 163"},
+			"52.93.1.1":      {IP: "52.93.1.1", CountryCode: "US", CountryName: "美国", City: "Ashburn", ASN: 16509, Org: "Amazon.com, Inc.", CarrierTag: "AWS"},
+			"18.143.237.221": {IP: "18.143.237.221", CountryCode: "SG", CountryName: "新加坡", ASN: 16509, Org: "Amazon.com, Inc.", CarrierTag: "AWS"},
+			"1.1.1.1":        {IP: "1.1.1.1", CountryCode: "US", CountryName: "美国", ASN: 13335, Org: "Cloudflare, Inc.", CarrierTag: "Cloudflare"},
+		},
+	}
+
+	// Layer 3: US-registered global backbone hop physically located in HK/SG at 32 ms.
+	anycastMid := model.TracerouteSnapshot{
+		ResolvedIP: "18.143.237.221",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "202.97.33.1", RTTMs: 10.0},
+			{TTL: 2, IP: "52.93.1.1", RTTMs: 32.0},
+			{TTL: 3, IP: "18.143.237.221", RTTMs: 50.0},
+		},
+	}
+	EnrichTraceroute(&anycastMid, "CN", geo)
+	if anycastMid.IsDetour {
+		t.Fatalf("expected low-RTT US-registered backbone hop not to trigger detour, got %s", anycastMid.DetourReason)
+	}
+	if !reflect.DeepEqual(anycastMid.CountryPath, []string{"CN", "SG"}) {
+		t.Fatalf("CountryPath = %v, want [CN SG]", anycastMid.CountryPath)
+	}
+	hMid := anycastMid.Hops[1]
+	if hMid.IsPrivate || hMid.CountryCode != "" || hMid.CountryName != HopCountryNameUnlocated || hMid.City != "" ||
+		hMid.ASN != 16509 || hMid.CarrierTag != "AWS" {
+		t.Fatalf("expected Layer 3 hop to drop implausible geo while keeping ASN/Carrier, got %+v", hMid)
+	}
+
+	// Layer 3 handles ICMP rate-limited single-hop RTT spikes via downstream RTT upper bound.
+	rateLimited := model.TracerouteSnapshot{
+		ResolvedIP: "18.143.237.221",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "52.93.1.1", RTTMs: 95.0},
+			{TTL: 2, IP: "202.97.33.1", RTTMs: 8.0},
+			{TTL: 3, IP: "18.143.237.221", RTTMs: 49.0},
+		},
+	}
+	EnrichTraceroute(&rateLimited, "CN", geo)
+	if rateLimited.IsDetour || !reflect.DeepEqual(rateLimited.CountryPath, []string{"CN", "SG"}) {
+		t.Fatalf("rate-limited early hop with 8ms downstream CN hop must not trigger detour: detour=%v path=%v",
+			rateLimited.IsDetour, rateLimited.CountryPath)
+	}
+
+	// Destination target IP itself (e.g. Cloudflare 1.1.1.1 Anycast at 18ms) keeps its target country.
+	anycastTarget := model.TracerouteSnapshot{
+		ResolvedIP: "1.1.1.1",
+		Hops: []model.RouteHop{
+			{TTL: 1, IP: "202.97.33.1", RTTMs: 8.0},
+			{TTL: 2, IP: "1.1.1.1", RTTMs: 18.0},
+		},
+	}
+	EnrichTraceroute(&anycastTarget, "CN", geo)
+	if anycastTarget.IsDetour || anycastTarget.Hops[1].CountryCode != "US" || !reflect.DeepEqual(anycastTarget.CountryPath, []string{"CN", "US"}) {
+		t.Fatalf("Anycast target IP should preserve target country: detour=%v path=%v hop1=%+v",
+			anycastTarget.IsDetour, anycastTarget.CountryPath, anycastTarget.Hops[1])
+	}
+}
+
+func TestMinPhysicalInterRegionRTTMsSymmetry(t *testing.T) {
+	samples := []string{"CN", "SG", "IN", "US", "BR", "DE", "AU", "AE"}
+	for _, a := range samples {
+		for _, b := range samples {
+			ab := minPhysicalInterRegionRTTMs(a, b)
+			ba := minPhysicalInterRegionRTTMs(b, a)
+			if ab != ba {
+				t.Fatalf("minPhysicalInterRegionRTTMs(%s, %s)=%.1f != (%s, %s)=%.1f", a, b, ab, b, a, ba)
+			}
+			if a == b && ab != 0 {
+				t.Fatalf("expected 0 for same country %s, got %.1f", a, ab)
+			}
+		}
+	}
+	if minPhysicalInterRegionRTTMs("CN", "US") < 50 {
+		t.Fatalf("expected CN<->US physical RTT floor >= 50ms, got %.1f", minPhysicalInterRegionRTTMs("CN", "US"))
+	}
+	if minPhysicalInterRegionRTTMs("CN", "DE") < 40 {
+		t.Fatalf("expected CN<->DE physical RTT floor >= 40ms, got %.1f", minPhysicalInterRegionRTTMs("CN", "DE"))
+	}
+}
+
 func isSandboxNetBlocked(err error) bool {
 	if err == nil {
 		return false

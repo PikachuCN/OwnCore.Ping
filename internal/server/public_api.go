@@ -201,8 +201,8 @@ func (s *Server) handleDashboardOverview(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.enrichMonitorNodesGeo(probes)
-	s.enrichServerViewsGeo(servers)
 	syncServerViewsProbeGeo(servers, probes)
+	s.enrichServerViewsGeo(servers)
 
 	probeName := "全部汇聚视图"
 	onlineProbes := 0
@@ -327,11 +327,11 @@ func (s *Server) handleDashboardServerDetail(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusNotFound, "未找到目标服务器")
 		return
 	}
-	s.enrichServerViewGeo(&detail.Summary)
 	if probes, pErr := s.store.ListNodes(ctx, "probers"); pErr == nil {
 		s.enrichMonitorNodesGeo(probes)
 		syncServerViewProbeGeo(&detail.Summary, probes)
 	}
+	s.enrichServerViewGeo(&detail.Summary)
 	detail.PerProbe = detail.Summary.PerProbe
 	s.enrichMonitorNodeGeo(detail.BoundAgent)
 	if isPrivacyEnforced(ctx) {
@@ -383,11 +383,11 @@ func (s *Server) handleDashboardMonitor(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "查询实时服务器列表失败")
 		return
 	}
-	s.enrichServerViewsGeo(servers)
 	if probes, pErr := s.store.ListNodes(ctx, "probers"); pErr == nil {
 		s.enrichMonitorNodesGeo(probes)
 		syncServerViewsProbeGeo(servers, probes)
 	}
+	s.enrichServerViewsGeo(servers)
 
 	var (
 		timeline   []model.TimelinePoint
@@ -1192,7 +1192,7 @@ func syncServerViewProbeGeoFromMap(v *model.AggregatedServerView, byID map[strin
 	}
 }
 
-func (s *Server) enrichTracerouteSnapshotLive(tr *model.TracerouteSnapshot, fallbackPublicIP string) {
+func (s *Server) enrichTracerouteSnapshotLive(tr *model.TracerouteSnapshot, originCountry, fallbackPublicIP string) {
 	if s.geo == nil || tr == nil {
 		return
 	}
@@ -1238,18 +1238,53 @@ func (s *Server) enrichTracerouteSnapshotLive(tr *model.TracerouteSnapshot, fall
 		if h.Timeout || h.IP == "" || h.IsPrivate || !network.IsPublicIP(h.IP) {
 			continue
 		}
-		hInfo := s.geo.LookupIP(h.IP)
-		if hInfo.IsPrivate {
+		if network.IsSquattedUnderlayHop(h.IP, h.ASN, tr.ResolvedIP) {
+			h.IsPrivate = true
+			h.CountryCode = ""
+			h.CountryName = network.HopCountryNameSquatted
+			h.City = ""
+			h.ASN = 0
+			h.Org = ""
+			h.CarrierTag = ""
 			continue
 		}
-		if hInfo.CountryCode != "" {
-			h.CountryCode = hInfo.CountryCode
+		hInfo := s.geo.LookupIP(h.IP)
+		if hInfo.IsPrivate {
+			h.IsPrivate = true
+			h.CountryCode = ""
+			h.CountryName = "内网/保留"
+			h.City = ""
+			h.ASN = 0
+			h.Org = ""
+			h.CarrierTag = ""
+			continue
 		}
-		if hInfo.CountryName != "" {
-			h.CountryName = hInfo.CountryName
+		if network.IsSquattedUnderlayHop(h.IP, hInfo.ASN, tr.ResolvedIP) {
+			h.IsPrivate = true
+			h.CountryCode = ""
+			h.CountryName = network.HopCountryNameSquatted
+			h.City = ""
+			h.ASN = 0
+			h.Org = ""
+			h.CarrierTag = ""
+			continue
 		}
-		if hInfo.City != "" {
-			h.City = hInfo.City
+		implausibleGeo := (h.CountryCode == "" && h.CountryName == network.HopCountryNameUnlocated) ||
+			network.IsPhysicallyImplausibleHopCountry(tr.Hops, i, hInfo.CountryCode, originCountry, tr.ResolvedIP)
+		if implausibleGeo {
+			h.CountryCode = ""
+			h.CountryName = network.HopCountryNameUnlocated
+			h.City = ""
+		} else {
+			if hInfo.CountryCode != "" {
+				h.CountryCode = hInfo.CountryCode
+			}
+			if hInfo.CountryName != "" {
+				h.CountryName = hInfo.CountryName
+			}
+			if hInfo.City != "" {
+				h.City = hInfo.City
+			}
 		}
 		if hInfo.ASN != 0 {
 			h.ASN = hInfo.ASN
@@ -1319,7 +1354,7 @@ func (s *Server) enrichServerViewGeo(v *model.AggregatedServerView) {
 
 	for i := range v.PerProbe {
 		if v.PerProbe[i].LatestTrace != nil {
-			s.enrichTracerouteSnapshotLive(v.PerProbe[i].LatestTrace, boundAgentPublicIP)
+			s.enrichTracerouteSnapshotLive(v.PerProbe[i].LatestTrace, v.PerProbe[i].ProbeRegionCode, boundAgentPublicIP)
 		}
 	}
 }

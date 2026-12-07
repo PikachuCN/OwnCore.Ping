@@ -556,6 +556,18 @@ func (s *Store) walFileSizeBytes() int64 {
 	return 0
 }
 
+// GetMaintenanceInt reads an integer state marker from maintenance_state (returns 0 if absent).
+func (s *Store) GetMaintenanceInt(ctx context.Context, key string) (int64, error) {
+	return s.getMaintenanceInt(ctx, key)
+}
+
+// SetMaintenanceInt writes an integer state marker to maintenance_state under the write lock.
+func (s *Store) SetMaintenanceInt(ctx context.Context, key string, val int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return setMaintenanceIntExec(ctx, s.writeDB, key, val)
+}
+
 func (s *Store) getMaintenanceInt(ctx context.Context, key string) (int64, error) {
 	var val int64
 	err := s.readDB.QueryRowContext(ctx, `SELECT int_value FROM maintenance_state WHERE key = ?`, key).Scan(&val)

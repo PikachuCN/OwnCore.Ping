@@ -72,6 +72,54 @@ func (a *networkProberAdapter) RunTrace(
 	return &snap
 }
 
+const (
+	routeEnrichmentVersionKey = "route_enrichment_v"
+	routeEnrichmentVersion    = 1
+)
+
+func ensureRouteEnrichmentBaseline(st *store.Store, geoResolver *geo.Resolver) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	curVer, err := st.GetMaintenanceInt(ctx, routeEnrichmentVersionKey)
+	if err != nil {
+		log.Printf("check route enrichment version failed: %v", err)
+		return
+	}
+	if curVer >= routeEnrichmentVersion {
+		return
+	}
+
+	nodes, err := st.ListNodes(ctx, "all")
+	if err != nil {
+		log.Printf("list nodes for route enrichment baseline failed: %v", err)
+		return
+	}
+	nodeRegionByID := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		region := strings.TrimSpace(n.RegionCode)
+		if region == "" && geoResolver != nil && network.IsPublicIP(n.PublicIP) {
+			if info := geoResolver.LookupIP(n.PublicIP); !info.IsPrivate && info.CountryCode != "" {
+				region = info.CountryCode
+			}
+		}
+		nodeRegionByID[n.ID] = region
+	}
+
+	updated, err := st.ReenrichTracerouteSnapshots(ctx, geoResolver, nodeRegionByID)
+	if err != nil {
+		log.Printf("route enrichment baseline v%d failed: %v", routeEnrichmentVersion, err)
+		return
+	}
+	if err := st.SetMaintenanceInt(ctx, routeEnrichmentVersionKey, routeEnrichmentVersion); err != nil {
+		log.Printf("record route enrichment version failed: %v", err)
+		return
+	}
+	if updated > 0 {
+		log.Printf("Route enrichment baseline v%d completed: re-evaluated %d traceroute snapshots", routeEnrichmentVersion, updated)
+	}
+}
+
 func envOrDefault(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -151,6 +199,8 @@ func main() {
 	geoStatus := geoResolver.Status()
 	log.Printf("GeoIP status: countryLoaded=%v asnLoaded=%v fallback=%v (%s)",
 		geoStatus.CountryLoaded, geoStatus.ASNLoaded, geoStatus.UsingFallback, geoStatus.Message)
+
+	ensureRouteEnrichmentBaseline(st, geoResolver)
 
 	nodeHub := hub.New(st, geoResolver, nil)
 	alertEngine := alert.NewEngine(st, nodeHub.BroadcastAlertEvent)

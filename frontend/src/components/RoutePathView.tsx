@@ -434,7 +434,14 @@ export function TracerouteTable({
                             {hop.ip ? maskIP(hop.ip) : '—'}
                           </span>
                           {hop.isPrivate && (
-                            <span className="shrink-0 whitespace-nowrap rounded-md border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500 dark:border-white/[0.07] dark:bg-white/[0.06] dark:text-zinc-400">
+                            <span
+                              title={
+                                hop.countryName === '内网/私用'
+                                  ? '云或运营商底层私用内网段（已排除出绕路判定）'
+                                  : '标准私有或保留内网地址'
+                              }
+                              className="shrink-0 whitespace-nowrap rounded-md border border-zinc-200/80 bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-500 dark:border-white/[0.07] dark:bg-white/[0.06] dark:text-zinc-400"
+                            >
                               私网
                             </span>
                           )}
@@ -481,7 +488,14 @@ export function TracerouteTable({
                             cityLabel !== countryLabel &&
                             cityLabel !== `中国${countryLabel}`
                           return (
-                            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-zinc-700 dark:text-zinc-200">
+                            <span
+                              title={
+                                !hop.countryCode && hop.countryName === '未定位'
+                                  ? '延迟低于跨区光速物理下限（Anycast 或归属库偏差），已排除出绕路判定'
+                                  : undefined
+                              }
+                              className="inline-flex items-center gap-1.5 whitespace-nowrap text-zinc-700 dark:text-zinc-200"
+                            >
                               <CountryBadge
                                 code={hop.countryCode}
                                 fallbackName={hop.countryName}

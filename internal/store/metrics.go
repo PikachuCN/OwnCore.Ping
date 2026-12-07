@@ -1403,6 +1403,15 @@ WHERE server_id = ? AND probe_node_id = ?`)
 	}
 
 	// 2. Re-enrich historical traceroute_snapshots in bounded chunks, releasing writeMu between chunks.
+	type reenrichedFullTrace struct {
+		origResolvedIP string
+		origPathSig    string
+		origIsDetour   bool
+		origHopCount   int
+		enriched       model.TracerouteSnapshot
+	}
+	lastFullByPair := make(map[samplePairKey]reenrichedFullTrace)
+
 	updated := 0
 	var lastID int64
 	for {
@@ -1448,15 +1457,43 @@ LIMIT ?`, lastID, chunkSize)
 
 		// Compute enrichment outside writeMu.
 		for i := range snaps {
+			pk := samplePairKey{serverID: snaps[i].ServerID, probeNodeID: snaps[i].ProbeNodeID}
 			originCountry := ""
 			if nodeRegionByID != nil {
 				originCountry = nodeRegionByID[snaps[i].ProbeNodeID]
 			}
 			if hadHops[i] {
+				origResolvedIP := snaps[i].ResolvedIP
+				origPathSig := snaps[i].PathSignature
+				origIsDetour := snaps[i].IsDetour
+				origHopCount := snaps[i].HopCount
 				network.EnrichTraceroute(&snaps[i], originCountry, resolver)
+				lastFullByPair[pk] = reenrichedFullTrace{
+					origResolvedIP: origResolvedIP,
+					origPathSig:    origPathSig,
+					origIsDetour:   origIsDetour,
+					origHopCount:   origHopCount,
+					enriched:       snaps[i],
+				}
 			} else {
-				// Slim unchanged historical row (hops_json == '[]'): preserve slimness while updating entry geo.
-				if lt, ok := latestEnriched[samplePairKey{serverID: snaps[i].ServerID, probeNodeID: snaps[i].ProbeNodeID}]; ok &&
+				// Slim unchanged historical row (hops_json == '[]'): preserve slimness while updating metadata.
+				if prev, ok := lastFullByPair[pk]; ok &&
+					snaps[i].ResolvedIP == prev.origResolvedIP &&
+					snaps[i].HopCount == prev.origHopCount &&
+					snaps[i].PathSignature == prev.origPathSig &&
+					snaps[i].IsDetour == prev.origIsDetour {
+					snaps[i].EntryCountry = prev.enriched.EntryCountry
+					snaps[i].EntryCountryName = prev.enriched.EntryCountryName
+					snaps[i].EntryCity = prev.enriched.EntryCity
+					snaps[i].EntryASN = prev.enriched.EntryASN
+					snaps[i].EntryOrg = prev.enriched.EntryOrg
+					snaps[i].CountryPath = prev.enriched.CountryPath
+					snaps[i].CarrierTags = prev.enriched.CarrierTags
+					snaps[i].PrimaryCarrier = prev.enriched.PrimaryCarrier
+					snaps[i].IsDetour = prev.enriched.IsDetour
+					snaps[i].DetourReason = prev.enriched.DetourReason
+					snaps[i].PathSignature = prev.enriched.PathSignature
+				} else if lt, ok := latestEnriched[pk]; ok &&
 					snaps[i].ResolvedIP == lt.ResolvedIP && snaps[i].HopCount == lt.HopCount {
 					snaps[i].EntryCountry = lt.EntryCountry
 					snaps[i].EntryCountryName = lt.EntryCountryName

@@ -3,10 +3,277 @@ package network
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"strings"
 
 	"owncore.ping/internal/model"
 )
+
+const (
+	// localHopRTTThresholdMs defines the conservative RTT threshold for identifying
+	// local access/VPC underlay hops near the probe origin.
+	localHopRTTThresholdMs = 25.0
+	// localOriginReappearRTTThresholdMs allows slightly higher RTT for the first
+	// local ISP egress hop right after a cloud VPC private cluster.
+	localOriginReappearRTTThresholdMs = 30.0
+	// HopCountryNameSquatted labels intermediate hops inside unrouted/squatted
+	// public IP blocks repurposed as cloud or ISP underlay networks.
+	HopCountryNameSquatted = "内网/私用"
+	// HopCountryNameUnlocated labels intermediate public hops whose GeoIP country
+	// violates inter-region fiber speed-of-light RTT bounds (e.g. Anycast or
+	// mis-geolocated global backbone blocks).
+	HopCountryNameUnlocated = "未定位"
+)
+
+// squattedUnderlayPrefixes lists historically allocated military/unrouted IPv4 /8
+// blocks that do not carry commercial public Internet transit, yet are widely
+// squatted by cloud providers (e.g. Alibaba Cloud 11.0.0.0/8 & 30.0.0.0/8) and
+// private overlays (e.g. 25.0.0.0/8) as internal underlay infrastructure.
+var squattedUnderlayPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("6.0.0.0/8"),
+	netip.MustParsePrefix("7.0.0.0/8"),
+	netip.MustParsePrefix("11.0.0.0/8"),
+	netip.MustParsePrefix("21.0.0.0/8"),
+	netip.MustParsePrefix("22.0.0.0/8"),
+	netip.MustParsePrefix("25.0.0.0/8"),
+	netip.MustParsePrefix("26.0.0.0/8"),
+	netip.MustParsePrefix("28.0.0.0/8"),
+	netip.MustParsePrefix("29.0.0.0/8"),
+	netip.MustParsePrefix("30.0.0.0/8"),
+	netip.MustParsePrefix("33.0.0.0/8"),
+	netip.MustParsePrefix("55.0.0.0/8"),
+	netip.MustParsePrefix("214.0.0.0/8"),
+	netip.MustParsePrefix("215.0.0.0/8"),
+}
+
+func isSquattedUnderlayAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.WithZone("").Unmap()
+	if !addr.Is4() {
+		return false
+	}
+	for _, p := range squattedUnderlayPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSquattedUnderlayASN(asn uint) bool {
+	switch asn {
+	case 668, 721, 749: // US DoD non-commercial military ASNs
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSquattedUnderlayHop reports whether an intermediate traceroute hop belongs to a
+// non-commercial military/unrouted IP block or ASN commonly squatted for cloud/ISP
+// internal underlay routing (such as Alibaba Cloud's 11.0.0.0/8 -> AS749), unless the
+// probe destination itself lies inside that address space.
+func IsSquattedUnderlayHop(hopIP string, hopASN uint, resolvedTargetIP string) bool {
+	hopAddr, err := parseIPAddr(hopIP)
+	if err != nil {
+		return isSquattedUnderlayASN(hopASN)
+	}
+	if targetAddr, tErr := parseIPAddr(resolvedTargetIP); tErr == nil {
+		if hopAddr == targetAddr || isSquattedUnderlayAddr(targetAddr) {
+			return false
+		}
+	}
+	return isSquattedUnderlayAddr(hopAddr) || isSquattedUnderlayASN(hopASN)
+}
+
+func markPrivateUnderlayHop(h *model.RouteHop, countryName string) {
+	h.IsPrivate = true
+	h.CountryCode = ""
+	h.CountryName = countryName
+	h.City = ""
+	h.ASN = 0
+	h.Org = ""
+	h.CarrierTag = ""
+}
+
+// computeHopRTTBounds returns, for each hop index i, the minimum positive RTT
+// observed at hop i or any downstream hop j >= i. Because packets must traverse
+// hop i to reach hop j, a single rate-limited hop cannot mask the true low
+// propagation latency revealed by subsequent hops.
+func computeHopRTTBounds(hops []model.RouteHop) []float64 {
+	bounds := make([]float64, len(hops))
+	minSuffix := 0.0
+	for i := len(hops) - 1; i >= 0; i-- {
+		if !hops[i].Timeout && hops[i].RTTMs > 0 {
+			if minSuffix == 0 || hops[i].RTTMs < minSuffix {
+				minSuffix = hops[i].RTTMs
+			}
+		}
+		bounds[i] = minSuffix
+	}
+	return bounds
+}
+
+func sameIPString(a, b string) bool {
+	addrA, errA := parseIPAddr(a)
+	if errA != nil {
+		return false
+	}
+	addrB, errB := parseIPAddr(b)
+	if errB != nil {
+		return false
+	}
+	return addrA == addrB
+}
+
+// minPhysicalInterRegionRTTMs returns a conservative fiber speed-of-light RTT lower
+// bound (in ms) between two countries in different macro regions. Values are kept
+// well below the shortest real commercial cable RTT so legitimate detours are never
+// dropped, while impossible low-RTT Anycast/GeoIP/squatted-IP hops are filtered out.
+func minPhysicalInterRegionRTTMs(originCountry, hopCountry string) float64 {
+	r1 := countryRegion(originCountry)
+	r2 := countryRegion(hopCountry)
+	if r1 == regionUnknown || r2 == regionUnknown || r1 == r2 {
+		return 0
+	}
+	if r1 > r2 {
+		r1, r2 = r2, r1
+	}
+
+	// Ordered lexicographically by geoRegion string value:
+	// east_asia < europe < middle_east < north_america < oceania < se_asia < south_america < south_asia
+	switch {
+	case r1 == regionEastAsia && r2 == regionNorthAmerica:
+		return 55
+	case r1 == regionNorthAmerica && r2 == regionSEAsia:
+		return 75
+	case r1 == regionNorthAmerica && r2 == regionSouthAsia:
+		return 95
+	case (r1 == regionEastAsia || r1 == regionSEAsia || r1 == regionSouthAsia) && r2 == regionSouthAmerica:
+		return 100
+	case r1 == regionSouthAmerica && (r2 == regionSEAsia || r2 == regionSouthAsia):
+		return 100
+	case r1 == regionEastAsia && r2 == regionEurope:
+		return 45
+	case r1 == regionEurope && r2 == regionSEAsia:
+		return 70
+	case r1 == regionEurope && r2 == regionSouthAsia:
+		return 35
+	case r1 == regionEurope && r2 == regionNorthAmerica:
+		return 35
+	case r1 == regionEurope && r2 == regionSouthAmerica:
+		return 45
+	case r1 == regionEastAsia && r2 == regionOceania:
+		return 50
+	case r1 == regionOceania && r2 == regionSEAsia:
+		return 20
+	case r1 == regionOceania && r2 == regionSouthAsia:
+		return 45
+	case r1 == regionNorthAmerica && r2 == regionOceania:
+		return 75
+	case r1 == regionEurope && r2 == regionOceania:
+		return 100
+	case r1 == regionOceania && r2 == regionSouthAmerica:
+		return 80
+	case r1 == regionMiddleEast && r2 == regionNorthAmerica:
+		return 75
+	case r1 == regionMiddleEast && r2 == regionSouthAmerica:
+		return 85
+	case r1 == regionMiddleEast && r2 == regionOceania:
+		return 75
+	case r1 == regionEastAsia && r2 == regionMiddleEast:
+		return 40
+	default:
+		return 0
+	}
+}
+
+// IsPhysicallyImplausibleHopCountry reports whether hopCountry violates fiber
+// speed-of-light RTT bounds for an intermediate hop at index idx from originCountry.
+func IsPhysicallyImplausibleHopCountry(
+	hops []model.RouteHop,
+	idx int,
+	hopCountry string,
+	originCountry string,
+	resolvedTargetIP string,
+) bool {
+	if idx < 0 || idx >= len(hops) {
+		return false
+	}
+	h := hops[idx]
+	if h.Timeout || h.IsPrivate || h.IP == "" || sameIPString(h.IP, resolvedTargetIP) {
+		return false
+	}
+	origin := normalizeCountryCode(originCountry)
+	cc := normalizeCountryCode(hopCountry)
+	if origin == "" || cc == "" || origin == cc {
+		return false
+	}
+	minRTT := minPhysicalInterRegionRTTMs(origin, cc)
+	if minRTT <= 0 {
+		return false
+	}
+	bounds := computeHopRTTBounds(hops)
+	return bounds[idx] > 0 && bounds[idx] < minRTT
+}
+
+func inferAnchorOriginCountry(
+	originCountry string,
+	hops []model.RouteHop,
+	bounds []float64,
+	lastLocalStdPrivateIdx int,
+	resolvedTargetIP string,
+) string {
+	if norm := normalizeCountryCode(originCountry); norm != "" {
+		return norm
+	}
+
+	// Prefer the first local public egress hop immediately after any local RFC1918/CGNAT cluster.
+	if lastLocalStdPrivateIdx >= 0 {
+		for i := lastLocalStdPrivateIdx + 1; i < len(hops); i++ {
+			h := hops[i]
+			if h.Timeout || h.IsPrivate || h.IP == "" || sameIPString(h.IP, resolvedTargetIP) {
+				continue
+			}
+			if bounds[i] > 0 && bounds[i] <= localOriginReappearRTTThresholdMs {
+				if cc := normalizeCountryCode(h.CountryCode); cc != "" && cc != "ZZ" && cc != "XX" && cc != "PRIVATE" {
+					return cc
+				}
+			}
+		}
+	}
+
+	// Otherwise pick the majority (breaking ties toward the later hop) among low-RTT local hops.
+	counts := make(map[string]int)
+	lastIdx := make(map[string]int)
+	for i, h := range hops {
+		if h.Timeout || h.IsPrivate || h.IP == "" || sameIPString(h.IP, resolvedTargetIP) {
+			continue
+		}
+		if bounds[i] <= 0 || bounds[i] > localHopRTTThresholdMs {
+			continue
+		}
+		cc := normalizeCountryCode(h.CountryCode)
+		if cc == "" || cc == "ZZ" || cc == "XX" || cc == "PRIVATE" {
+			continue
+		}
+		counts[cc]++
+		lastIdx[cc] = i
+	}
+	bestCode := ""
+	bestCount := 0
+	bestPos := -1
+	for cc, cnt := range counts {
+		if cnt > bestCount || (cnt == bestCount && lastIdx[cc] > bestPos) {
+			bestCode = cc
+			bestCount = cnt
+			bestPos = lastIdx[cc]
+		}
+	}
+	return bestCode
+}
 
 // GeoResolver abstracts offline GeoIP/ASN lookup and carrier tagging for route enrichment.
 type GeoResolver interface {
@@ -97,6 +364,109 @@ func PathSignature(countryPath []string, primaryCarrier string) string {
 	}
 }
 
+// sanitizeTracerouteHops applies three complementary defenses against false
+// trans-oceanic detours caused by cloud/ISP squatted underlay IPs, pre-private
+// local routers, and physically impossible Anycast/GeoIP cross-region tags.
+func sanitizeTracerouteHops(
+	hops []model.RouteHop,
+	stdPrivate []bool,
+	originCountry string,
+	resolvedTargetIP string,
+) {
+	if len(hops) == 0 {
+		return
+	}
+
+	bounds := computeHopRTTBounds(hops)
+
+	// Layer 1: Non-commercial military / unrouted /8 blocks (e.g. Alibaba Cloud
+	// 11.0.0.0/8 & 30.0.0.0/8 -> AS749) squatted as internal cloud/ISP underlay.
+	for i := range hops {
+		h := &hops[i]
+		if h.Timeout || h.IsPrivate || h.IP == "" {
+			continue
+		}
+		if IsSquattedUnderlayHop(h.IP, h.ASN, resolvedTargetIP) {
+			markPrivateUnderlayHop(h, HopCountryNameSquatted)
+		}
+	}
+
+	// Locate the last local standard RFC1918/CGNAT hop near the probe origin.
+	lastLocalStdPrivateIdx := -1
+	for i := range hops {
+		if i < len(stdPrivate) && stdPrivate[i] && bounds[i] > 0 && bounds[i] <= localHopRTTThresholdMs {
+			lastLocalStdPrivateIdx = i
+		}
+	}
+
+	anchorOrigin := inferAnchorOriginCountry(originCountry, hops, bounds, lastLocalStdPrivateIdx, resolvedTargetIP)
+	if anchorOrigin == "" {
+		return
+	}
+	anchorReg := countryRegion(anchorOrigin)
+
+	originReappearsLocallyAfter := false
+	if lastLocalStdPrivateIdx >= 0 {
+		for k := lastLocalStdPrivateIdx + 1; k < len(hops); k++ {
+			hk := hops[k]
+			if hk.Timeout || hk.IsPrivate || hk.IP == "" || sameIPString(hk.IP, resolvedTargetIP) {
+				continue
+			}
+			if bounds[k] > 0 && bounds[k] <= localOriginReappearRTTThresholdMs &&
+				normalizeCountryCode(hk.CountryCode) == anchorOrigin {
+				originReappearsLocallyAfter = true
+				break
+			}
+		}
+	}
+
+	// Layer 2: Topological pre-private underlay detection.
+	// Public-looking low-RTT hops appearing strictly before local RFC1918/CGNAT hops
+	// whose GeoIP contradicts the probe's local origin are VPC/access underlay hops.
+	if lastLocalStdPrivateIdx > 0 {
+		for i := 0; i < lastLocalStdPrivateIdx; i++ {
+			h := &hops[i]
+			if h.Timeout || h.IsPrivate || h.IP == "" || sameIPString(h.IP, resolvedTargetIP) {
+				continue
+			}
+			if bounds[i] <= 0 || bounds[i] > localHopRTTThresholdMs {
+				continue
+			}
+			cc := normalizeCountryCode(h.CountryCode)
+			if cc == "" || cc == anchorOrigin {
+				continue
+			}
+			hopReg := countryRegion(cc)
+			crossRegion := anchorReg != regionUnknown && hopReg != regionUnknown && anchorReg != hopReg
+			if crossRegion || originReappearsLocallyAfter {
+				markPrivateUnderlayHop(h, HopCountryNameSquatted)
+			}
+		}
+	}
+
+	// Layer 3: Cross-region fiber speed-of-light RTT sanity check.
+	// Real public Anycast or globally registered backbone routers (e.g. US-registered
+	// NTT/Lumen/AWS/Cloudflare IPs deployed in HK/SG) retain their ASN/Org/CarrierTag,
+	// while physically impossible GeoIP country/city labels are stripped so they never
+	// pollute CountryPath or trigger false trans-oceanic detours.
+	for i := range hops {
+		h := &hops[i]
+		if h.Timeout || h.IsPrivate || h.IP == "" || sameIPString(h.IP, resolvedTargetIP) {
+			continue
+		}
+		cc := normalizeCountryCode(h.CountryCode)
+		if cc == "" || cc == anchorOrigin {
+			continue
+		}
+		minRTT := minPhysicalInterRegionRTTMs(anchorOrigin, cc)
+		if minRTT > 0 && bounds[i] > 0 && bounds[i] < minRTT {
+			h.CountryCode = ""
+			h.CountryName = HopCountryNameUnlocated
+			h.City = ""
+		}
+	}
+}
+
 // EnrichTraceroute applies GeoIP/ASN/carrier enrichment across snap's target IP and hops,
 // and recomputes CountryPath, CarrierTags, PrimaryCarrier, IsDetour, DetourReason, and PathSignature.
 func EnrichTraceroute(snap *model.TracerouteSnapshot, originCountry string, resolver GeoResolver) {
@@ -135,17 +505,23 @@ func EnrichTraceroute(snap *model.TracerouteSnapshot, originCountry string, reso
 		}
 	}
 
+	stdPrivate := make([]bool, len(snap.Hops))
 	for i := range snap.Hops {
 		h := &snap.Hops[i]
 		if h.Timeout || h.IP == "" {
 			continue
 		}
-		h.IsPrivate = isPrivateIP(h.IP)
+		if isPrivateIP(h.IP) {
+			stdPrivate[i] = true
+			markPrivateUnderlayHop(h, "内网/保留")
+			continue
+		}
 		if resolver != nil {
+			h.IsPrivate = false
 			info := resolver.LookupIP(h.IP)
 			if info.IsPrivate {
-				h.IsPrivate = true
-				h.City = ""
+				stdPrivate[i] = true
+				markPrivateUnderlayHop(h, "内网/保留")
 				continue
 			}
 			if info.CountryCode != "" {
@@ -168,8 +544,12 @@ func EnrichTraceroute(snap *model.TracerouteSnapshot, originCountry string, reso
 				carrier = strings.TrimSpace(resolver.IdentifyCarrier(h.IP, h.ASN, h.Org))
 			}
 			h.CarrierTag = carrier
+		} else if h.IsPrivate && h.CountryName != HopCountryNameSquatted {
+			stdPrivate[i] = true
 		}
 	}
+
+	sanitizeTracerouteHops(snap.Hops, stdPrivate, originCountry, snap.ResolvedIP)
 
 	snap.HopCount = len(snap.Hops)
 	path := ExtractCountryPath(snap.Hops)
