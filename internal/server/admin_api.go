@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -241,8 +242,169 @@ func (s *Server) handleAdminDeleteServer(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "删除服务器失败")
 		return
 	}
+	if s.alertEngine != nil {
+		s.alertEngine.ClearTargetStates(id)
+	}
 	s.notifyConfigUpdated(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (s *Server) handleAdminBatchUpdateServers(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		IDs   []string               `json:"ids"`
+		Patch model.ServerBatchPatch `json:"patch"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "批量更新参数格式错误")
+		return
+	}
+
+	ids := normalizeStringIDs(req.IDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请选择至少一台目标服务器")
+		return
+	}
+	if !req.Patch.HasChanges() {
+		writeError(w, http.StatusBadRequest, "请至少选择一项需要批量修改的配置")
+		return
+	}
+	if req.Patch.TCPPort != nil && (*req.Patch.TCPPort < 1 || *req.Patch.TCPPort > 65535) {
+		writeError(w, http.StatusBadRequest, "TCPing 端口必须在 1 到 65535 之间")
+		return
+	}
+	tagsMode := strings.ToLower(strings.TrimSpace(req.Patch.TagsMode))
+	switch tagsMode {
+	case "", "replace", "add", "remove":
+	default:
+		writeError(w, http.StatusBadRequest, "无效的标签更新模式")
+		return
+	}
+
+	updated, err := s.store.UpdateServersBatch(ctx, ids, req.Patch)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "未找到可更新的目标服务器")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.notifyConfigUpdated(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated": updated,
+		"count":   len(updated),
+	})
+}
+
+func (s *Server) handleAdminBatchDeleteServers(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "批量删除参数格式错误")
+		return
+	}
+
+	ids := normalizeStringIDs(req.IDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请选择至少一台要删除的服务器")
+		return
+	}
+
+	deletedIDs, err := s.store.DeleteServersBatch(ctx, ids)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "未找到可删除的目标服务器")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "批量删除服务器失败")
+		return
+	}
+	if s.alertEngine != nil {
+		s.alertEngine.ClearTargetStates(deletedIDs...)
+	}
+	s.notifyConfigUpdated(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"deletedIds": deletedIDs,
+		"count":      len(deletedIDs),
+	})
+}
+
+func (s *Server) handleAdminBatchTriggerTrace(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req struct {
+		IDs         []string `json:"ids"`
+		ProbeNodeID string   `json:"probeNodeId"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "批量追踪参数格式错误")
+		return
+	}
+
+	ids := normalizeStringIDs(req.IDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请选择至少一台要执行路由追踪的服务器")
+		return
+	}
+	targetProbe := strings.TrimSpace(req.ProbeNodeID)
+
+	matchedServers := 0
+	totalDispatched := 0
+	seenProbes := make(map[string]struct{})
+	uniqueProbes := make([]string, 0)
+	for _, id := range ids {
+		srv, err := s.store.GetServer(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询服务器失败")
+			return
+		}
+		matchedServers++
+		_, dispatched := s.dispatchTraceForServer(ctx, *srv, targetProbe)
+		totalDispatched += len(dispatched)
+		for _, pid := range dispatched {
+			if _, ok := seenProbes[pid]; !ok {
+				seenProbes[pid] = struct{}{}
+				uniqueProbes = append(uniqueProbes, pid)
+			}
+		}
+	}
+
+	if matchedServers == 0 {
+		writeError(w, http.StatusNotFound, "未找到目标服务器")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"serverCount":  matchedServers,
+		"dispatched":   totalDispatched,
+		"probeNodeIds": uniqueProbes,
+	})
+}
+
+func normalizeStringIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		if _, exists := seen[clean]; exists {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 func (s *Server) handleAdminBatchServers(w http.ResponseWriter, r *http.Request) {
@@ -388,10 +550,19 @@ func (s *Server) handleAdminTriggerTrace(w http.ResponseWriter, r *http.Request)
 	}
 	targetProbe := strings.TrimSpace(req.ProbeNodeID)
 
+	cmdID, dispatched := s.dispatchTraceForServer(ctx, *srv, targetProbe)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dispatched":   len(dispatched),
+		"probeNodeIds": dispatched,
+		"commandId":    cmdID,
+	})
+}
+
+func (s *Server) dispatchTraceForServer(ctx context.Context, srv model.ServerTarget, targetProbe string) (string, []string) {
 	var cmdID string
 	var dispatched []string
 	if s.hub != nil && targetProbe != model.DefaultCenterNodeID {
-		cmdID, dispatched = s.hub.DispatchRunTrace(ctx, *srv, targetProbe)
+		cmdID, dispatched = s.hub.DispatchRunTrace(ctx, srv, targetProbe)
 	}
 
 	// Trigger local center traceroute if requested (or when "all"/empty and center is assigned).
@@ -406,7 +577,7 @@ func (s *Server) handleAdminTriggerTrace(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if wantCenter && s.scheduler != nil {
-		if s.scheduler.TriggerLocalTrace(ctx, *srv) {
+		if s.scheduler.TriggerLocalTrace(ctx, srv) {
 			dispatched = append(dispatched, model.DefaultCenterNodeID)
 			if cmdID == "" {
 				cmdID = "local-trace-" + strconv.FormatInt(time.Now().UTC().UnixMilli(), 10)
@@ -417,11 +588,7 @@ func (s *Server) handleAdminTriggerTrace(w http.ResponseWriter, r *http.Request)
 	if dispatched == nil {
 		dispatched = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"dispatched":   len(dispatched),
-		"probeNodeIds": dispatched,
-		"commandId":    cmdID,
-	})
+	return cmdID, dispatched
 }
 
 // --- Nodes CRUD + Token Rotation ---

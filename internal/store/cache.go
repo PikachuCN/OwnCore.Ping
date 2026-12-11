@@ -506,7 +506,20 @@ func (c *storeCache) invalidateSparklines() {
 }
 
 func (c *storeCache) dropServer(serverID string) {
-	if c == nil {
+	c.dropServers([]string{serverID})
+}
+
+func (c *storeCache) dropServers(serverIDs []string) {
+	if c == nil || len(serverIDs) == 0 {
+		return
+	}
+	dropSet := make(map[string]struct{}, len(serverIDs))
+	for _, id := range serverIDs {
+		if id != "" {
+			dropSet[id] = struct{}{}
+		}
+	}
+	if len(dropSet) == 0 {
 		return
 	}
 	c.mu.Lock()
@@ -515,12 +528,12 @@ func (c *storeCache) dropServer(serverID string) {
 	c.validServerIDs = nil
 	c.rollup24h = make(map[string]rollup24hEntry)
 	for pk := range c.sparklines {
-		if pk.serverID == serverID {
+		if _, ok := dropSet[pk.serverID]; ok {
 			delete(c.sparklines, pk)
 		}
 	}
 	for pk := range c.latestTraceSigs {
-		if pk.serverID == serverID {
+		if _, ok := dropSet[pk.serverID]; ok {
 			delete(c.latestTraceSigs, pk)
 		}
 	}

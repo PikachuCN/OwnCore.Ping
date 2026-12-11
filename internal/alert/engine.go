@@ -106,6 +106,35 @@ func (e *Engine) ClearRuleState(ruleID string) {
 	}
 }
 
+// ClearTargetStates drops stateful debounce counters and cached route signatures for deleted targets.
+func (e *Engine) ClearTargetStates(targetIDs ...string) {
+	if e == nil || len(targetIDs) == 0 {
+		return
+	}
+	dropSet := make(map[string]struct{}, len(targetIDs))
+	for _, id := range targetIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			dropSet[id] = struct{}{}
+		}
+	}
+	if len(dropSet) == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k := range e.states {
+		if _, ok := dropSet[k.TargetID]; ok {
+			delete(e.states, k)
+		}
+	}
+	for k := range e.lastPaths {
+		if _, ok := dropSet[k.ServerID]; ok {
+			delete(e.lastPaths, k)
+		}
+	}
+}
+
 // ResetAllStates clears all in-memory alert debounce counters and cached route signatures,
 // used when historical alert or monitoring data is cleared.
 func (e *Engine) ResetAllStates() {

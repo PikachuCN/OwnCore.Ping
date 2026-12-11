@@ -178,6 +178,40 @@ export interface ServerTarget {
   updatedAt?: string
 }
 
+export type ServerBatchTagsMode = '' | 'replace' | 'add' | 'remove'
+
+export interface ServerBatchPatch {
+  groupName?: string
+  tcpPort?: number
+  enableTcp?: boolean
+  enableIcmp?: boolean
+  enableTrace?: boolean
+  enableHttp?: boolean
+  enabled?: boolean
+  hidden?: boolean
+  setProbeNodeIds?: boolean
+  probeNodeIds?: string[]
+  tagsMode?: ServerBatchTagsMode
+  tags?: string[]
+}
+
+export interface BatchUpdateServersResponse {
+  updated: ServerTarget[]
+  count: number
+}
+
+export interface BatchDeleteServersResponse {
+  deleted: boolean
+  deletedIds: string[]
+  count: number
+}
+
+export interface BatchTraceServersResponse {
+  serverCount: number
+  dispatched: number
+  probeNodeIds: string[]
+}
+
 export interface ProbeSample {
   id?: number
   serverId: string

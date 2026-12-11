@@ -859,3 +859,175 @@ func TestICPFilingConfigurationBootstrapAndSSE(t *testing.T) {
 		t.Fatalf("expected admin settings to retain stored ICP number when toggled off, got: %d %s", adminGet.Code, adminGet.Body.String())
 	}
 }
+
+func TestAdminServersBatchManageAndDelete(t *testing.T) {
+	ctx := context.Background()
+	srv, st, _, adminPass := newTestServer(t)
+	h := srv.Handler()
+
+	// Seed three servers.
+	s1, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "HK-01",
+		GroupName:   "默认分组",
+		Host:        "1.1.1.1",
+		TCPPort:     443,
+		EnableTCP:   true,
+		EnableICMP:  true,
+		EnableTrace: true,
+		Enabled:     true,
+		Tags:        []string{"香港"},
+	})
+	if err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	s2, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "JP-01",
+		GroupName:   "默认分组",
+		Host:        "8.8.8.8",
+		TCPPort:     443,
+		EnableTCP:   true,
+		EnableICMP:  false,
+		EnableTrace: true,
+		Enabled:     true,
+		Tags:        []string{"日本"},
+	})
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	s3, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "US-01",
+		GroupName:   "美洲分组",
+		Host:        "9.9.9.9",
+		TCPPort:     443,
+		EnableTCP:   true,
+		EnableICMP:  true,
+		EnableTrace: true,
+		Enabled:     true,
+		Tags:        []string{"美国"},
+	})
+	if err != nil {
+		t.Fatalf("create s3: %v", err)
+	}
+
+	// 1. All batch endpoints must enforce admin authentication.
+	for _, ep := range []string{
+		"/api/admin/servers/batch/update",
+		"/api/admin/servers/batch/delete",
+		"/api/admin/servers/batch/trace",
+	} {
+		rec := doReq(t, h, http.MethodPost, ep, map[string]any{"ids": []string{s1.ID}})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated POST %s expected 401, got %d body=%s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	cookie := loginAdmin(t, h, adminPass)
+
+	// 2. Validation checks.
+	emptyPatchRec := doReq(t, h, http.MethodPost, "/api/admin/servers/batch/update", map[string]any{
+		"ids":   []string{s1.ID},
+		"patch": map[string]any{},
+	}, cookie)
+	if emptyPatchRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty batch patch, got %d body=%s", emptyPatchRec.Code, emptyPatchRec.Body.String())
+	}
+
+	emptyIDsRec := doReq(t, h, http.MethodPost, "/api/admin/servers/batch/delete", map[string]any{
+		"ids": []string{},
+	}, cookie)
+	if emptyIDsRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty delete ids, got %d body=%s", emptyIDsRec.Code, emptyIDsRec.Body.String())
+	}
+
+	// 3. Batch update s1 & s2.
+	updRec := doReq(t, h, http.MethodPost, "/api/admin/servers/batch/update", map[string]any{
+		"ids": []string{s1.ID, s2.ID},
+		"patch": map[string]any{
+			"groupName":  "亚太节点",
+			"tcpPort":    8443,
+			"enableIcmp": true,
+			"enabled":    false,
+			"hidden":     true,
+			"tagsMode":   "add",
+			"tags":       []string{"批量标记"},
+		},
+	}, cookie)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("batch update failed: %d body=%s", updRec.Code, updRec.Body.String())
+	}
+	var updPayload struct {
+		Count   int                  `json:"count"`
+		Updated []model.ServerTarget `json:"updated"`
+	}
+	if err := json.Unmarshal(updRec.Body.Bytes(), &updPayload); err != nil {
+		t.Fatalf("unmarshal batch update: %v", err)
+	}
+	if updPayload.Count != 2 || len(updPayload.Updated) != 2 {
+		t.Fatalf("expected 2 updated servers, got %+v", updPayload)
+	}
+	for _, u := range updPayload.Updated {
+		if u.GroupName != "亚太节点" || u.TCPPort != 8443 || !u.EnableICMP || u.Enabled || !u.Hidden {
+			t.Fatalf("unexpected updated server: %+v", u)
+		}
+	}
+
+	// 4. Batch trigger trace on s1 & s3.
+	traceRec := doReq(t, h, http.MethodPost, "/api/admin/servers/batch/trace", map[string]any{
+		"ids": []string{s1.ID, s3.ID},
+	}, cookie)
+	if traceRec.Code != http.StatusOK {
+		t.Fatalf("batch trace failed: %d body=%s", traceRec.Code, traceRec.Body.String())
+	}
+	var tracePayload struct {
+		ServerCount  int      `json:"serverCount"`
+		Dispatched   int      `json:"dispatched"`
+		ProbeNodeIDs []string `json:"probeNodeIds"`
+	}
+	if err := json.Unmarshal(traceRec.Body.Bytes(), &tracePayload); err != nil {
+		t.Fatalf("unmarshal batch trace: %v", err)
+	}
+	if tracePayload.ServerCount != 2 {
+		t.Fatalf("expected serverCount=2, got %+v", tracePayload)
+	}
+
+	// 5. Batch delete s1 & s2; verify s3 remains.
+	delRec := doReq(t, h, http.MethodPost, "/api/admin/servers/batch/delete", map[string]any{
+		"ids": []string{s1.ID, s2.ID},
+	}, cookie)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("batch delete failed: %d body=%s", delRec.Code, delRec.Body.String())
+	}
+	var delPayload struct {
+		Deleted    bool     `json:"deleted"`
+		DeletedIDs []string `json:"deletedIds"`
+		Count      int      `json:"count"`
+	}
+	if err := json.Unmarshal(delRec.Body.Bytes(), &delPayload); err != nil {
+		t.Fatalf("unmarshal batch delete: %v", err)
+	}
+	if !delPayload.Deleted || delPayload.Count != 2 || len(delPayload.DeletedIDs) != 2 {
+		t.Fatalf("unexpected batch delete response: %+v", delPayload)
+	}
+
+	listRec := doReq(t, h, http.MethodGet, "/api/admin/servers", nil, cookie)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list servers after batch delete failed: %d", listRec.Code)
+	}
+	var listPayload struct {
+		Servers []model.ServerTarget `json:"servers"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listPayload); err != nil {
+		t.Fatalf("unmarshal server list: %v", err)
+	}
+	if len(listPayload.Servers) != 1 || listPayload.Servers[0].ID != s3.ID {
+		t.Fatalf("expected only s3 remaining, got %+v", listPayload.Servers)
+	}
+
+	// 6. Re-deleting already deleted servers returns 404.
+	reDelRec := doReq(t, h, http.MethodPost, "/api/admin/servers/batch/delete", map[string]any{
+		"ids": []string{s1.ID, s2.ID},
+	}, cookie)
+	if reDelRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 re-deleting removed servers, got %d body=%s", reDelRec.Code, reDelRec.Body.String())
+	}
+}

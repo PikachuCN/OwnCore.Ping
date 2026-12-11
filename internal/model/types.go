@@ -395,6 +395,37 @@ type ServerTarget struct {
 	UpdatedAt    string   `json:"updatedAt,omitempty"`
 }
 
+// ServerBatchPatch defines optional fields to apply across multiple servers in a single batch operation.
+// Nil pointer fields are left unchanged on each target server.
+type ServerBatchPatch struct {
+	GroupName       *string  `json:"groupName,omitempty"`
+	TCPPort         *int     `json:"tcpPort,omitempty"`
+	EnableTCP       *bool    `json:"enableTcp,omitempty"`
+	EnableICMP      *bool    `json:"enableIcmp,omitempty"`
+	EnableTrace     *bool    `json:"enableTrace,omitempty"`
+	EnableHTTP      *bool    `json:"enableHttp,omitempty"`
+	Enabled         *bool    `json:"enabled,omitempty"`
+	Hidden          *bool    `json:"hidden,omitempty"`
+	SetProbeNodeIDs bool     `json:"setProbeNodeIds,omitempty"`
+	ProbeNodeIDs    []string `json:"probeNodeIds,omitempty"`
+	TagsMode        string   `json:"tagsMode,omitempty"` // "", "replace", "add", "remove"
+	Tags            []string `json:"tags,omitempty"`
+}
+
+// HasChanges reports whether the patch specifies at least one modification.
+func (p ServerBatchPatch) HasChanges() bool {
+	return p.GroupName != nil ||
+		p.TCPPort != nil ||
+		p.EnableTCP != nil ||
+		p.EnableICMP != nil ||
+		p.EnableTrace != nil ||
+		p.EnableHTTP != nil ||
+		p.Enabled != nil ||
+		p.Hidden != nil ||
+		p.SetProbeNodeIDs ||
+		strings.TrimSpace(p.TagsMode) != ""
+}
+
 // ProbeSample holds one raw probe round measurement for (server_id, probe_node_id, ts_unix).
 type ProbeSample struct {
 	ID                int64   `json:"id,omitempty"`

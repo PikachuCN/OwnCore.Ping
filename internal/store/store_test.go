@@ -528,3 +528,199 @@ func TestAlertCRUDAndConcurrentWALAccess(t *testing.T) {
 		t.Fatalf("concurrent WAL access error: %v", e)
 	}
 }
+
+func TestServerBatchUpdateAndDelete(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	probe, _, err := st.CreateNode(ctx, model.MonitorNode{
+		Name:       "东京探针",
+		Role:       model.RoleProbe,
+		RegionCode: "JP",
+		RegionName: "日本",
+	})
+	if err != nil {
+		t.Fatalf("CreateNode failed: %v", err)
+	}
+
+	s1, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "Edge-1",
+		GroupName:   "默认分组",
+		Host:        "1.1.1.1",
+		TCPPort:     443,
+		EnableTCP:   true,
+		EnableICMP:  true,
+		EnableTrace: true,
+		Enabled:     true,
+		Tags:        []string{"核心", "CN2"},
+	})
+	if err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	s2, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "Edge-2",
+		GroupName:   "默认分组",
+		Host:        "8.8.8.8",
+		TCPPort:     53,
+		EnableTCP:   true,
+		EnableICMP:  false,
+		EnableTrace: true,
+		Enabled:     true,
+		Tags:        []string{"CN2", "测试"},
+	})
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	s3, err := st.CreateServer(ctx, model.ServerTarget{
+		Name:        "Untouched-3",
+		GroupName:   "保留分组",
+		Host:        "9.9.9.9",
+		TCPPort:     443,
+		EnableTCP:   true,
+		EnableICMP:  true,
+		EnableTrace: true,
+		Enabled:     true,
+		Tags:        []string{"保持"},
+	})
+	if err != nil {
+		t.Fatalf("create s3: %v", err)
+	}
+
+	// Seed probe samples to verify ON DELETE CASCADE & cache drop during batch delete.
+	nowUnix := time.Now().UTC().Unix()
+	for _, srvID := range []string{s1.ID, s2.ID, s3.ID} {
+		if err := st.InsertProbeSample(ctx, model.ProbeSample{
+			ServerID:    srvID,
+			ProbeNodeID: model.DefaultCenterNodeID,
+			TsUnix:      nowUnix,
+			EffectiveMs: 22.5,
+			Reachable:   true,
+		}); err != nil {
+			t.Fatalf("InsertProbeSample(%s): %v", srvID, err)
+		}
+	}
+
+	// Validation errors.
+	if _, err := st.UpdateServersBatch(ctx, []string{s1.ID}, model.ServerBatchPatch{}); err == nil {
+		t.Fatalf("expected error on empty patch")
+	}
+	badPort := 70000
+	if _, err := st.UpdateServersBatch(ctx, []string{s1.ID}, model.ServerBatchPatch{TCPPort: &badPort}); err == nil {
+		t.Fatalf("expected error on invalid tcpPort")
+	}
+	if _, err := st.UpdateServersBatch(ctx, []string{s1.ID}, model.ServerBatchPatch{TagsMode: "invalid"}); err == nil {
+		t.Fatalf("expected error on invalid tagsMode")
+	}
+
+	// 1. Batch update group, port, flags, probes, and add tags on s1 & s2 (plus a missing ID and duplicate ID).
+	newGroup := "亚太主力"
+	newPort := 8443
+	enableICMP := true
+	enableTrace := false
+	hiddenTrue := true
+	enabledFalse := false
+	updated, err := st.UpdateServersBatch(ctx, []string{s1.ID, s2.ID, s1.ID, "srv-nonexistent"}, model.ServerBatchPatch{
+		GroupName:       &newGroup,
+		TCPPort:         &newPort,
+		EnableICMP:      &enableICMP,
+		EnableTrace:     &enableTrace,
+		Enabled:         &enabledFalse,
+		Hidden:          &hiddenTrue,
+		SetProbeNodeIDs: true,
+		ProbeNodeIDs:    []string{probe.ID, probe.ID},
+		TagsMode:        "add",
+		Tags:            []string{"主力", "CN2"},
+	})
+	if err != nil {
+		t.Fatalf("UpdateServersBatch(add) failed: %v", err)
+	}
+	if len(updated) != 2 {
+		t.Fatalf("expected 2 updated servers, got %d", len(updated))
+	}
+
+	got1, err := st.GetServer(ctx, s1.ID)
+	if err != nil {
+		t.Fatalf("GetServer(s1): %v", err)
+	}
+	if got1.GroupName != "亚太主力" || got1.TCPPort != 8443 || !got1.EnableICMP || got1.EnableTrace || got1.Enabled || !got1.Hidden {
+		t.Fatalf("unexpected s1 after batch update: %+v", got1)
+	}
+	if len(got1.ProbeNodeIDs) != 1 || got1.ProbeNodeIDs[0] != probe.ID {
+		t.Fatalf("unexpected s1 probeNodeIds: %+v", got1.ProbeNodeIDs)
+	}
+	if len(got1.Tags) != 3 || got1.Tags[0] != "核心" || got1.Tags[1] != "CN2" || got1.Tags[2] != "主力" {
+		t.Fatalf("unexpected s1 tags after add: %+v", got1.Tags)
+	}
+
+	// 2. Remove tag and reset probes to all.
+	if _, err := st.UpdateServersBatch(ctx, []string{s1.ID, s2.ID}, model.ServerBatchPatch{
+		SetProbeNodeIDs: true,
+		ProbeNodeIDs:    []string{},
+		TagsMode:        "remove",
+		Tags:            []string{"CN2"},
+	}); err != nil {
+		t.Fatalf("UpdateServersBatch(remove) failed: %v", err)
+	}
+	got2, err := st.GetServer(ctx, s2.ID)
+	if err != nil {
+		t.Fatalf("GetServer(s2): %v", err)
+	}
+	if len(got2.ProbeNodeIDs) != 0 {
+		t.Fatalf("expected empty probeNodeIds after reset, got %+v", got2.ProbeNodeIDs)
+	}
+	if len(got2.Tags) != 2 || got2.Tags[0] != "测试" || got2.Tags[1] != "主力" {
+		t.Fatalf("unexpected s2 tags after remove: %+v", got2.Tags)
+	}
+
+	// 3. Replace tags on s2.
+	if _, err := st.UpdateServersBatch(ctx, []string{s2.ID}, model.ServerBatchPatch{
+		TagsMode: "replace",
+		Tags:     []string{"全新标签"},
+	}); err != nil {
+		t.Fatalf("UpdateServersBatch(replace) failed: %v", err)
+	}
+	got2, _ = st.GetServer(ctx, s2.ID)
+	if len(got2.Tags) != 1 || got2.Tags[0] != "全新标签" {
+		t.Fatalf("unexpected s2 tags after replace: %+v", got2.Tags)
+	}
+
+	// Verify s3 was untouched.
+	got3, err := st.GetServer(ctx, s3.ID)
+	if err != nil {
+		t.Fatalf("GetServer(s3): %v", err)
+	}
+	if got3.GroupName != "保留分组" || !got3.Enabled || got3.Hidden || len(got3.Tags) != 1 || got3.Tags[0] != "保持" {
+		t.Fatalf("s3 should remain untouched: %+v", got3)
+	}
+
+	// 4. Batch delete s1 and s2 (with duplicate & missing ID).
+	deletedIDs, err := st.DeleteServersBatch(ctx, []string{s1.ID, s2.ID, s1.ID, "srv-missing"})
+	if err != nil {
+		t.Fatalf("DeleteServersBatch failed: %v", err)
+	}
+	if len(deletedIDs) != 2 {
+		t.Fatalf("expected 2 deleted IDs, got %+v", deletedIDs)
+	}
+
+	remaining, err := st.ListServers(ctx, false)
+	if err != nil {
+		t.Fatalf("ListServers after batch delete: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].ID != s3.ID {
+		t.Fatalf("expected only s3 remaining, got %+v", remaining)
+	}
+
+	// Verify samples for s1 and s2 cascaded away while s3's remain.
+	var sampleCount int
+	if err := st.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM probe_samples`).Scan(&sampleCount); err != nil {
+		t.Fatalf("count probe_samples: %v", err)
+	}
+	if sampleCount != 1 {
+		t.Fatalf("expected 1 remaining probe_sample after cascade delete, got %d", sampleCount)
+	}
+
+	// Deleting already deleted IDs returns ErrNotFound.
+	if _, err := st.DeleteServersBatch(ctx, []string{s1.ID, s2.ID}); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound on re-delete, got %v", err)
+	}
+}

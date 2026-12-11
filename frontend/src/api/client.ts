@@ -10,6 +10,9 @@ import type {
   BackupRecord,
   BackupRestoreResponse,
   BackupScope,
+  BatchDeleteServersResponse,
+  BatchTraceServersResponse,
+  BatchUpdateServersResponse,
   BootstrapResponse,
   CreateNodeResponse,
   DashboardMonitorResponse,
@@ -26,6 +29,7 @@ import type {
   ResolvedAppearanceState,
   RestoreMode,
   RotateTokenResponse,
+  ServerBatchPatch,
   ServerDetailView,
   ServerTarget,
   SkinExportRequest,
@@ -835,6 +839,126 @@ export const api = {
     return request(`/api/admin/servers/${encodeURIComponent(serverId)}/trace`, {
       method: 'POST',
       body: JSON.stringify(probeNodeId ? { probeNodeId } : {}),
+    })
+  },
+
+  async batchUpdateServers(
+    ids: string[],
+    patch: ServerBatchPatch,
+  ): Promise<BatchUpdateServersResponse> {
+    if (isDemoMode()) {
+      const idSet = new Set(ids.map((v) => v.trim()).filter(Boolean))
+      const cleanProbes = Array.from(
+        new Set((patch.probeNodeIds ?? []).map((v) => v.trim()).filter(Boolean)),
+      )
+      const cleanTags = Array.from(
+        new Set((patch.tags ?? []).map((v) => v.trim()).filter(Boolean)),
+      )
+      const removeSet = new Set(cleanTags)
+      const updated: ServerTarget[] = []
+      const nowIso = new Date().toISOString()
+
+      demoServers = demoServers.map((srv) => {
+        if (!idSet.has(srv.id)) return srv
+        const next: ServerTarget = {
+          ...srv,
+          groupName:
+            patch.groupName !== undefined
+              ? patch.groupName.trim()
+              : srv.groupName,
+          tcpPort:
+            patch.tcpPort !== undefined &&
+            patch.tcpPort >= 1 &&
+            patch.tcpPort <= 65535
+              ? patch.tcpPort
+              : srv.tcpPort,
+          enableTcp:
+            patch.enableTcp !== undefined ? patch.enableTcp : srv.enableTcp,
+          enableIcmp:
+            patch.enableIcmp !== undefined ? patch.enableIcmp : srv.enableIcmp,
+          enableTrace:
+            patch.enableTrace !== undefined
+              ? patch.enableTrace
+              : srv.enableTrace,
+          enableHttp:
+            patch.enableHttp !== undefined ? patch.enableHttp : srv.enableHttp,
+          enabled: patch.enabled !== undefined ? patch.enabled : srv.enabled,
+          hidden:
+            patch.hidden !== undefined
+              ? Boolean(patch.hidden)
+              : Boolean(srv.hidden),
+          probeNodeIds: patch.setProbeNodeIds
+            ? [...cleanProbes]
+            : [...(srv.probeNodeIds ?? [])],
+          tags: (() => {
+            const cur = Array.from(
+              new Set((srv.tags ?? []).map((t) => t.trim()).filter(Boolean)),
+            )
+            if (patch.tagsMode === 'replace') return [...cleanTags]
+            if (patch.tagsMode === 'add') {
+              const merged = [...cur]
+              for (const t of cleanTags) {
+                if (!merged.includes(t)) merged.push(t)
+              }
+              return merged
+            }
+            if (patch.tagsMode === 'remove') {
+              return cur.filter((t) => !removeSet.has(t))
+            }
+            return cur
+          })(),
+          updatedAt: nowIso,
+        }
+        updated.push(next)
+        return next
+      })
+      return { updated, count: updated.length }
+    }
+    return request<BatchUpdateServersResponse>('/api/admin/servers/batch/update', {
+      method: 'POST',
+      body: JSON.stringify({ ids, patch }),
+    })
+  },
+
+  async batchDeleteServers(ids: string[]): Promise<BatchDeleteServersResponse> {
+    if (isDemoMode()) {
+      const idSet = new Set(ids.map((v) => v.trim()).filter(Boolean))
+      const deletedIds: string[] = []
+      demoServers = demoServers.filter((srv) => {
+        if (idSet.has(srv.id)) {
+          deletedIds.push(srv.id)
+          return false
+        }
+        return true
+      })
+      return { deleted: true, deletedIds, count: deletedIds.length }
+    }
+    return request<BatchDeleteServersResponse>('/api/admin/servers/batch/delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    })
+  },
+
+  async batchTriggerServerTrace(
+    ids: string[],
+    probeNodeId?: string,
+  ): Promise<BatchTraceServersResponse> {
+    if (isDemoMode()) {
+      const idSet = new Set(ids.map((v) => v.trim()).filter(Boolean))
+      const matched = demoServers.filter((s) => idSet.has(s.id))
+      const probes = [probeNodeId || 'center']
+      return {
+        serverCount: matched.length,
+        dispatched: matched.length * probes.length,
+        probeNodeIds: probes,
+      }
+    }
+    return request<BatchTraceServersResponse>('/api/admin/servers/batch/trace', {
+      method: 'POST',
+      body: JSON.stringify({
+        ids,
+        ...(probeNodeId ? { probeNodeId } : {}),
+      }),
     })
   },
 

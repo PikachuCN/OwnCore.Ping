@@ -276,6 +276,212 @@ func (s *Store) DeleteServer(ctx context.Context, id string) error {
 	return nil
 }
 
+// UpdateServersBatch applies a partial patch to multiple target servers inside a single transaction.
+func (s *Store) UpdateServersBatch(ctx context.Context, ids []string, patch model.ServerBatchPatch) ([]model.ServerTarget, error) {
+	cleanIDs := dedupeTrimStrings(ids)
+	if len(cleanIDs) == 0 {
+		return nil, errors.New("server ids are required")
+	}
+	if !patch.HasChanges() {
+		return nil, errors.New("at least one batch update field is required")
+	}
+	if patch.TCPPort != nil && (*patch.TCPPort < 1 || *patch.TCPPort > 65535) {
+		return nil, errors.New("tcpPort must be between 1 and 65535")
+	}
+	tagsMode := strings.ToLower(strings.TrimSpace(patch.TagsMode))
+	switch tagsMode {
+	case "", "replace", "add", "remove":
+	default:
+		return nil, fmt.Errorf("invalid tagsMode %q", patch.TagsMode)
+	}
+
+	cleanProbes := dedupeTrimStrings(patch.ProbeNodeIDs)
+	cleanTags := dedupeTrimStrings(patch.Tags)
+	removeTagSet := make(map[string]struct{}, len(cleanTags))
+	if tagsMode == "remove" {
+		for _, t := range cleanTags {
+			removeTagSet[t] = struct{}{}
+		}
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := nowRFC3339()
+	updated := make([]model.ServerTarget, 0, len(cleanIDs))
+	for _, id := range cleanIDs {
+		row := tx.QueryRowContext(ctx, `
+SELECT id, name, group_name, host, tcp_port, http_url,
+       enable_tcp, enable_icmp, enable_trace, enable_http,
+       probe_node_ids_json, bound_agent_id, enabled, hidden, sort_order, tags_json,
+       created_at, updated_at
+FROM servers WHERE id = ?`, id)
+		srv, scanErr := scanServerTarget(row)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			continue
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("load server %s for batch update: %w", id, scanErr)
+		}
+
+		if patch.GroupName != nil {
+			srv.GroupName = strings.TrimSpace(*patch.GroupName)
+		}
+		if patch.TCPPort != nil {
+			srv.TCPPort = *patch.TCPPort
+		}
+		if patch.EnableTCP != nil {
+			srv.EnableTCP = *patch.EnableTCP
+		}
+		if patch.EnableICMP != nil {
+			srv.EnableICMP = *patch.EnableICMP
+		}
+		if patch.EnableTrace != nil {
+			srv.EnableTrace = *patch.EnableTrace
+		}
+		if patch.EnableHTTP != nil {
+			srv.EnableHTTP = *patch.EnableHTTP
+		}
+		if patch.Enabled != nil {
+			srv.Enabled = *patch.Enabled
+		}
+		if patch.Hidden != nil {
+			srv.Hidden = *patch.Hidden
+		}
+		if patch.SetProbeNodeIDs {
+			srv.ProbeNodeIDs = append([]string{}, cleanProbes...)
+		}
+		switch tagsMode {
+		case "replace":
+			srv.Tags = append([]string{}, cleanTags...)
+		case "add":
+			merged := dedupeTrimStrings(srv.Tags)
+			seen := make(map[string]struct{}, len(merged))
+			for _, t := range merged {
+				seen[t] = struct{}{}
+			}
+			for _, t := range cleanTags {
+				if _, exists := seen[t]; !exists {
+					seen[t] = struct{}{}
+					merged = append(merged, t)
+				}
+			}
+			srv.Tags = merged
+		case "remove":
+			kept := make([]string, 0, len(srv.Tags))
+			for _, t := range dedupeTrimStrings(srv.Tags) {
+				if _, drop := removeTagSet[t]; !drop {
+					kept = append(kept, t)
+				}
+			}
+			srv.Tags = kept
+		}
+
+		srv = normalizeServerTarget(srv)
+		srv.UpdatedAt = nowStr
+
+		if _, execErr := tx.ExecContext(ctx, `
+UPDATE servers
+SET name = ?, group_name = ?, host = ?, tcp_port = ?, http_url = ?,
+    enable_tcp = ?, enable_icmp = ?, enable_trace = ?, enable_http = ?,
+    probe_node_ids_json = ?, bound_agent_id = ?, enabled = ?, hidden = ?, sort_order = ?, tags_json = ?,
+    updated_at = ?
+WHERE id = ?`,
+			srv.Name, srv.GroupName, srv.Host, srv.TCPPort, srv.HTTPURL,
+			boolToInt(srv.EnableTCP), boolToInt(srv.EnableICMP), boolToInt(srv.EnableTrace), boolToInt(srv.EnableHTTP),
+			marshalJSONOrDefault(srv.ProbeNodeIDs, "[]"),
+			nullIfEmpty(srv.BoundAgentID),
+			boolToInt(srv.Enabled),
+			boolToInt(srv.Hidden),
+			srv.SortOrder,
+			marshalJSONOrDefault(srv.Tags, "[]"),
+			srv.UpdatedAt,
+			srv.ID,
+		); execErr != nil {
+			return nil, fmt.Errorf("batch update server %s: %w", srv.ID, execErr)
+		}
+		updated = append(updated, srv)
+	}
+
+	if len(updated) == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.cache.invalidateServers()
+	return updated, nil
+}
+
+// DeleteServersBatch removes multiple target servers and cascades their samples/rollups/traces in a single transaction.
+func (s *Store) DeleteServersBatch(ctx context.Context, ids []string) ([]string, error) {
+	cleanIDs := dedupeTrimStrings(ids)
+	if len(cleanIDs) == 0 {
+		return nil, errors.New("server ids are required")
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM servers WHERE id = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+
+	deletedIDs := make([]string, 0, len(cleanIDs))
+	for _, id := range cleanIDs {
+		res, execErr := stmt.ExecContext(ctx, id)
+		if execErr != nil {
+			return nil, fmt.Errorf("batch delete server %s: %w", id, execErr)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			deletedIDs = append(deletedIDs, id)
+		}
+	}
+
+	if len(deletedIDs) == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.cache.dropServers(deletedIDs)
+	return deletedIDs, nil
+}
+
+func dedupeTrimStrings(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		if _, exists := seen[clean]; exists {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
 type sqlExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
